@@ -51,7 +51,7 @@ fn main() -> i32 {
     println_bool((42 % 2) == 0)
 
     print("gcd(48, 18) = ")
-    println_i64(math_gcd(48, 18))
+    println_i64(gcd_i64(48, 18))
 
     return 0
 }

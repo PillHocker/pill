@@ -1,0 +1,16 @@
+// benchmarks/probes/collatz.pill: not used to tune the compiler; see README.md here
+fn main() -> i32 {
+    var best: i64 = 0
+    var n: i64 = 1
+    while n < 300000 {
+        var x = n
+        var s: i64 = 0
+        while x != 1 {
+            if (x & 1) == 0 { x = x / 2 } else { x = x * 3 + 1 }
+            s += 1
+        }
+        if s > best { best = s }
+        n += 1
+    }
+    return i32(best % 251)
+}

@@ -1,0 +1,3 @@
+// benchmarks/linux/empty.blood: process startup only
+namespace app
+pub fn main() -> u8 { 0 }

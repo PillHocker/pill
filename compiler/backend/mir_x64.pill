@@ -1,7 +1,10 @@
 // compiler/backend/mir_x64.pill — Full-parity optimizing SSA MIR -> x86-64 native backend
 // Features:
-//   - Scalar alloca promotion (mem2reg) into callee-saved GPRs + direct stack slots
-//   - Loop-weighted linear-scan register allocation (7 callee-saved GPRs) + spill-slot reuse
+//   - Scalar alloca promotion (mem2reg) into GPRs + direct stack slots
+//   - Loop-weighted linear-scan register allocation (callee-saved GPRs, plus volatile GPRs for
+//     values that do not live across a call) + spill-slot reuse
+//   - Block layout: side blocks behind `x == const` tests move out of line
+//   - Loop rotation: small loop-header tests are re-emitted at the back edge; loop bodies are 32-byte aligned
 //   - On-demand constant propagation, immediate/shift ALU folding, strength reduction
 //   - Intra-block peepholes: RMW on promoted GPRs, fused cmp+br_cond, fallthrough skip, gep+load/store
 //   - Microsoft x64 ABI (sret, inout/agg ptrs, >4 stack args, XMM float C ABI, 16-byte align, __chkstk)
@@ -57,6 +60,27 @@ fn mx_callee_reg_ex(slot: i32, is_linux: bool) -> i32 {
 fn mx_max_callee_regs(is_linux: bool) -> i32 {
     if is_linux { return 5 }
     return 7
+}
+
+// Call-clobbered GPRs the emitter never uses as scratch (scratch = RAX, RCX, RDX, R10, R11).
+// They can hold any value that is not live across a call.
+fn mx_volatile_reg(k: i32, is_linux: bool) -> i32 {
+    if k == 0 { return REG_R8() }
+    if k == 1 { return REG_R9() }
+    if is_linux and k == 2 { return REG_RSI() }
+    if is_linux and k == 3 { return REG_RDI() }
+    return -1
+}
+
+// Incoming-argument slot carried by mx_volatile_reg(k)
+fn mx_volatile_arg_slot(k: i32, is_linux: bool) -> i32 {
+    if is_linux {
+        if k == 0 { return 4 }
+        if k == 1 { return 5 }
+        if k == 2 { return 1 }
+        return 0
+    }
+    return k + 2
 }
 
 fn mx_align_up(n: i32, a: i32) -> i32 {
@@ -223,7 +247,7 @@ fn mx_find_fn_lbl(env: let TypeEnv, lbls: let IntPool, name: [u8]) -> i32 {
 
 // Per-function analysis & allocation state (owned inside mx_emit_func)
 struct MxFnAlloc {
-    val_reg: IntPool,       // callee-saved GPR for SSA value, or -1
+    val_reg: IntPool,       // GPR for SSA value, or -1
     val_slot: IntPool,      // reusable spill slot index, or -1
     val_off: IntPool,       // [rbp - val_off] byte offset for spilled value
     used_regs: IntPool,     // callee-saved GPRs to push/pop in prologue/epilogue
@@ -237,6 +261,8 @@ struct MxFnAlloc {
     promo_sig: *mut u8,     // 1 if signed
     num_spill: i32,
     num_promo_stack: i32,
+    num_params: i32,        // incoming argument slots
+    is_linux: bool,
 }
 
 fn mx_mark_escape(promo_cand: *mut u8, nv: usize, v: i32) {
@@ -269,6 +295,26 @@ fn mx_record_use(
     }
 }
 
+// First pool index >= `lo` whose register is free from position `p` on, or -1. The pool is callee-saved then
+// volatile in functions with calls; there a value live across a call needs the former and others try the latter first.
+fn mx_pick_reg(reg_end: let IntPool, p: i32, lo: i32, total_callee: i32, num_calls: i32, crosses: bool) -> i32 {
+    let total = i32(reg_end.len)
+    var s = lo
+    if num_calls > 0 and not crosses {
+        if s < total_callee { s = total_callee }
+        while s < total {
+            if reg_end.ptr[usize(s)] < p { return s }
+            s += 1
+        }
+        s = lo
+    }
+    while s < total and (num_calls == 0 or s < total_callee) {
+        if reg_end.ptr[usize(s)] < p { return s }
+        s += 1
+    }
+    return -1
+}
+
 fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool) -> MxFnAlloc {
     let fe = m.funcs[usize(fn_id)]
     let nv = usize(fe.next_val)
@@ -287,6 +333,8 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
         promo_sig: mem_alloc(nv + 1),
         num_spill: 0,
         num_promo_stack: 0,
+        num_params: 0,
+        is_linux: is_linux,
     }
     if nv == 0 {
         return fa
@@ -552,10 +600,56 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
         }
     }
 
-    // Promote non-escaping scalar allocas: hottest non-float allocas get permanent callee-saved GPRs
+    // calls_upto[p] = number of calls at positions <= p, so a value crosses a call
+    // iff calls_upto[end] > calls_upto[def]. Also find how many argument slots arrive.
+    var calls_upto = intpool_new(usize(pos) + 1)
+    var num_calls: i32 = 0
+    var num_params: i32 = 0
+    oi = 0
+    while oi < rpo.len {
+        var ccur = m.blocks[usize(fe.blocks_start + rpo.ptr[oi])].insts_start
+        while ccur >= 0 {
+            let cins = m.insts[usize(ccur)]
+            ccur = cins.pad
+            if cins.dead == 0 {
+                if cins.op == MOP_CALL() or cins.op == MOP_CALL_INDIRECT() { num_calls += 1 }
+                if cins.op == MOP_BLOCK_PARAM() and cins.a >= num_params { num_params = cins.a + 1 }
+                intpool_push(inout calls_upto, num_calls)
+            }
+        }
+        oi += 1
+    }
+
+    fa.num_params = num_params
+
+    // Allocatable GPRs: callee-saved ones, and volatile ones that do not carry an incoming argument.
+    // Leaf functions use the volatile ones first, since those need no save and restore.
     let total_callee = mx_max_callee_regs(is_linux)
+    var regs = intpool_new(16)
+    var rk: i32 = 0
+    while num_calls > 0 and rk < total_callee {
+        intpool_push(inout regs, mx_callee_reg_ex(rk, is_linux))
+        rk += 1
+    }
+    rk = 0
+    while mx_volatile_reg(rk, is_linux) >= 0 {
+        if mx_volatile_arg_slot(rk, is_linux) >= num_params {
+            intpool_push(inout regs, mx_volatile_reg(rk, is_linux))
+        }
+        rk += 1
+    }
+    rk = 0
+    while num_calls == 0 and rk < total_callee {
+        intpool_push(inout regs, mx_callee_reg_ex(rk, is_linux))
+        rk += 1
+    }
+    let total_regs = i32(regs.len)
+
+    // Promote non-escaping scalar allocas: hottest non-float allocas get permanent GPRs
+    // (volatile ones only in leaf functions, since a promoted alloca lives for the whole function)
     var num_pinned: i32 = 0
     var max_promo_regs: i32 = total_callee
+    if num_calls == 0 { max_promo_regs = total_regs }
     if nv > 512 and max_promo_regs > 4 { max_promo_regs = 4 }
     var ri_pick: i32 = 0
     while ri_pick < max_promo_regs {
@@ -573,7 +667,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
         }
         if best_v < 0 { break }
         fa.promo_kind[usize(best_v)] = 1
-        fa.promo_reg.ptr[usize(best_v)] = mx_callee_reg_ex(num_pinned, is_linux)
+        fa.promo_reg.ptr[usize(best_v)] = regs.ptr[usize(num_pinned)]
         num_pinned += 1
         ri_pick += 1
     }
@@ -593,6 +687,33 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             }
         }
         i += 1
+    }
+
+    // A parameter whose first stop is a promoted 8-byte alloca arrives straight in that alloca's register,
+    // provided every use of the parameter is in the entry block with no other store to the alloca there.
+    if num_pinned > 0 and rpo.len > 0 {
+        var entry_end: i32 = pos
+        if rpo.len > 1 { entry_end = blk_start.ptr[usize(rpo.ptr[1])] }
+        let entry_head = m.blocks[usize(fe.blocks_start + rpo.ptr[0])].insts_start
+        var ecur = entry_head
+        while ecur >= 0 {
+            let est = m.insts[usize(ecur)]
+            ecur = est.pad
+            if est.dead == 0 and est.op == MOP_STORE() and est.a >= 0 and est.b >= 0 and fa.promo_kind[usize(est.a)] == 1 and fa.promo_sz.ptr[usize(est.a)] == 8 and bannable.ptr[usize(est.b)] == 0 and end_pos.ptr[usize(est.b)] < entry_end and fa.val_reg.ptr[usize(est.b)] < 0 {
+                var is_param = false
+                var stores: i32 = 0
+                var pcur = entry_head
+                while pcur >= 0 {
+                    let pi = m.insts[usize(pcur)]
+                    pcur = pi.pad
+                    if pi.dead == 0 {
+                        if pi.op == MOP_BLOCK_PARAM() and pi.dst == est.b and pi.a < mx_max_arg_regs(is_linux) { is_param = true }
+                        if pi.op == MOP_STORE() and pi.a == est.a { stores += 1 }
+                    }
+                }
+                if is_param and stores == 1 { fa.val_reg.ptr[usize(est.b)] = fa.promo_reg.ptr[usize(est.a)] }
+            }
+        }
     }
 
     // Zero-cost register alias forwarding for MOP_LOAD of promoted GPR allocas!
@@ -660,41 +781,63 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
         mem_free(blk_of_pos.ptr as *mut u8)
     }
 
-    // Assign remaining callee-saved GPRs to hottest loop-live non-promoted SSA values (e.g. nodes, mask, raw.ptr)
-    var max_reg_used = num_pinned
-    var reg_end = intpool_new(8)
+    // Call results and integer ops are always produced in RAX; mark those that never leave it (slot -2)
+    oi = 0
+    while oi < rpo.len {
+        var rcur = m.blocks[usize(fe.blocks_start + rpo.ptr[oi])].insts_start
+        while rcur >= 0 {
+            let ins = m.insts[usize(rcur)]
+            rcur = ins.pad
+            if ins.dead == 0 and ins.dst >= 0 and usize(ins.dst) < nv {
+                let v = usize(ins.dst)
+                let in_rax = ins.op == MOP_CALL() or (ins.op >= MOP_ADD() and ins.op <= MOP_GE() and not mx_is_float(ins.ty_id) and not mx_is_float(ins.c))
+                if in_rax and bannable.ptr[v] == 0 and fa.is_const[v] == 0 and fa.val_reg.ptr[v] < 0 and mx_rax_only(m, ins.dst, rcur, fa) {
+                    fa.val_slot.ptr[v] = -2
+                }
+            }
+        }
+        oi += 1
+    }
+
+    // Assign remaining GPRs to hottest loop-live non-promoted SSA values (e.g. nodes, mask, raw.ptr)
+    var reg_end = intpool_new(16)
     var s: i32 = 0
-    while s < 7 {
+    while s < total_regs {
         intpool_push(inout reg_end, -1)
         s += 1
     }
-    if num_pinned < total_callee and nv <= 512 {
-        var avail_pick = num_pinned
-        while avail_pick < total_callee {
-            var best_v: i32 = -1
-            var best_w: i32 = 9 // only pin values with loop-weighted score >= 10 (used in a loop!)
-            i = 0
-            while i < nv {
-                if fa.val_reg.ptr[i] < 0 and fa.promo_kind[i] == 0 and fa.is_const[i] == 0 and bannable.ptr[i] == 0 and def_pos.ptr[i] >= 0 and end_pos.ptr[i] > def_pos.ptr[i] {
-                    if val_weight.ptr[i] > best_w {
-                        best_w = val_weight.ptr[i]
-                        best_v = i32(i)
-                    }
+    var pinning = num_pinned < total_regs and nv <= 512
+    while pinning {
+        var best_v: i32 = -1
+        var best_r: i32 = -1
+        var best_w: i32 = 9 // only pin values with loop-weighted score >= 10 (used in a loop!)
+        // Each pinned value gets a register of its own
+        let free_across = mx_pick_reg(reg_end, 0, num_pinned, total_callee, num_calls, true)
+        let free_local = mx_pick_reg(reg_end, 0, num_pinned, total_callee, num_calls, false)
+        i = 0
+        while i < nv {
+            if val_weight.ptr[i] > best_w and fa.val_reg.ptr[i] < 0 and fa.val_slot.ptr[i] == -1 and fa.promo_kind[i] == 0 and fa.is_const[i] == 0 and bannable.ptr[i] == 0 and def_pos.ptr[i] >= 0 and end_pos.ptr[i] > def_pos.ptr[i] {
+                var r = free_local
+                if calls_upto.ptr[usize(end_pos.ptr[i])] > calls_upto.ptr[usize(def_pos.ptr[i])] { r = free_across }
+                if r >= 0 {
+                    best_w = val_weight.ptr[i]
+                    best_v = i32(i)
+                    best_r = r
                 }
-                i += 1
             }
-            if best_v < 0 { break }
-            // Check that no earlier pinned value in this register conflicts — each gets its own register
-            fa.val_reg.ptr[usize(best_v)] = mx_callee_reg_ex(avail_pick, is_linux)
-            reg_end.ptr[usize(avail_pick)] = end_pos.ptr[usize(best_v)]
-            avail_pick += 1
-            max_reg_used = avail_pick
+            i += 1
+        }
+        if best_v < 0 {
+            pinning = false
+        } else {
+            fa.val_reg.ptr[usize(best_v)] = regs.ptr[usize(best_r)]
+            reg_end.ptr[usize(best_r)] = end_pos.ptr[usize(best_v)]
         }
     }
 
     // Single linear-scan pass in instruction order for remaining non-promoted, non-const SSA values
     var spill_end = intpool_new(32)
-    let allow_regs = nv <= 512 and num_pinned < total_callee
+    let allow_regs = nv <= 512 and num_pinned < total_regs
 
     var p: i32 = 0
     oi = 0
@@ -708,25 +851,14 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             if ins.dead == 0 {
                 if ins.dst >= 0 and usize(ins.dst) < nv {
                     let v = usize(ins.dst)
-                    if def_pos.ptr[v] == p and fa.promo_kind[v] == 0 and fa.is_const[v] == 0 and fa.val_reg.ptr[v] < 0 and fa.val_slot.ptr[v] < 0 {
+                    if def_pos.ptr[v] == p and fa.promo_kind[v] == 0 and fa.is_const[v] == 0 and fa.val_reg.ptr[v] < 0 and fa.val_slot.ptr[v] == -1 {
                         let ban = bannable.ptr[v]
                         let ev = end_pos.ptr[v]
                         if allow_regs and ban == 0 and ev > p {
-                            var chosen: i32 = -1
-                            s = num_pinned
-                            while s < total_callee {
-                                if reg_end.ptr[usize(s)] < p {
-                                    chosen = s
-                                    break
-                                }
-                                s += 1
-                            }
+                            let chosen = mx_pick_reg(reg_end, p, num_pinned, total_callee, num_calls, calls_upto.ptr[usize(ev)] > calls_upto.ptr[usize(p)])
                             if chosen >= 0 {
                                 reg_end.ptr[usize(chosen)] = ev
-                                fa.val_reg.ptr[v] = mx_callee_reg_ex(chosen, is_linux)
-                                if chosen + 1 > max_reg_used {
-                                    max_reg_used = chosen + 1
-                                }
+                                fa.val_reg.ptr[v] = regs.ptr[usize(chosen)]
                             }
                         }
                         if fa.val_reg.ptr[v] < 0 {
@@ -765,7 +897,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
     // Any value used without a visible live def gets its own safe slot
     i = 0
     while i < nv {
-        if fa.promo_kind[i] == 0 and fa.is_const[i] == 0 and fa.val_reg.ptr[i] < 0 and fa.val_slot.ptr[i] < 0 and end_pos.ptr[i] >= 0 {
+        if fa.promo_kind[i] == 0 and fa.is_const[i] == 0 and fa.val_reg.ptr[i] < 0 and fa.val_slot.ptr[i] == -1 and end_pos.ptr[i] >= 0 {
             let sidx = i32(spill_end.len)
             intpool_push(inout spill_end, pos + 1)
             fa.val_slot.ptr[i] = sidx
@@ -773,9 +905,17 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
         i += 1
     }
 
+    // Save exactly the callee-saved registers that something was assigned to
     s = 0
-    while s < max_reg_used {
-        intpool_push(inout fa.used_regs, mx_callee_reg_ex(s, is_linux))
+    while s < total_callee {
+        let cr = mx_callee_reg_ex(s, is_linux)
+        var used = false
+        i = 0
+        while i < nv and not used {
+            if fa.val_reg.ptr[i] == cr or (fa.promo_kind[i] == 1 and fa.promo_reg.ptr[i] == cr) { used = true }
+            i += 1
+        }
+        if used { intpool_push(inout fa.used_regs, cr) }
         s += 1
     }
     fa.num_spill = i32(spill_end.len)
@@ -783,6 +923,8 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
     mem_free(rpo.ptr as *mut u8)
     mem_free(rpo_ord.ptr as *mut u8)
     mem_free(reg_end.ptr as *mut u8)
+    mem_free(regs.ptr as *mut u8)
+    mem_free(calls_upto.ptr as *mut u8)
     mem_free(spill_end.ptr as *mut u8)
     mem_free(be_lstart.ptr as *mut u8)
     mem_free(be_pos.ptr as *mut u8)
@@ -895,19 +1037,35 @@ fn mx_next_consumes_rax(n1: let MirInst, v: i32, fa: let MxFnAlloc) -> bool {
     return false
 }
 
+// True if `v` is a register argument of direct call `n1` and marshalling the other arguments leaves RAX alone.
+fn mx_call_takes_rax(m: let MirModule, n1: let MirInst, v: i32, is_linux: bool) -> bool {
+    if n1.op != MOP_CALL() or n1.b > mx_max_arg_regs(is_linux) { return false }
+    var ai: i32 = 0
+    while ai < n1.b {
+        if m.args.ptr[usize(n1.a + ai)] == v { return true }
+        ai += 1
+    }
+    return false
+}
+
+// True if the sole use of `v`, defined just before `cur`, is the next emitted instruction and reads it from RAX.
+fn mx_rax_only(m: let MirModule, v: i32, cur: i32, fa: let MxFnAlloc) -> bool {
+    if fa.use_cnt.ptr[usize(v)] != 1 { return false }
+    let n1_idx = mx_next_emitting_idx(m, cur, fa)
+    if n1_idx < 0 { return false }
+    let n1 = m.insts[usize(n1_idx)]
+    return mx_next_consumes_rax(n1, v, fa) or mx_call_takes_rax(m, n1, v, fa.is_linux)
+}
+
 fn mx_store_rax_v(cb: inout CodeBuf, v: i32, cur: i32, m: let MirModule, fa: let MxFnAlloc) -> i32 {
     if v < 0 { return -1 }
     let uv = usize(v)
+    // Sole use is the next instruction, which reads RAX: no home location needed
+    if mx_rax_only(m, v, cur, fa) { return v }
     let vr = fa.val_reg.ptr[uv]
     if vr >= 0 {
         cb_mov_rr(inout cb, vr, REG_RAX())
         return v
-    }
-    if fa.use_cnt.ptr[uv] == 1 {
-        let n1_idx = mx_next_emitting_idx(m, cur, fa)
-        if n1_idx >= 0 and mx_next_consumes_rax(m.insts[usize(n1_idx)], v, fa) {
-            return v
-        }
     }
     let off = fa.val_off.ptr[uv]
     if off > 0 {
@@ -1014,6 +1172,10 @@ fn mx_emit_cmp_branch(
         cb_jcc(inout cb, cc, blk_lbls.ptr[usize(then_rel)])
     } else if then_rel == next_bi {
         cb_jcc(inout cb, mx_inv_cc(cc), blk_lbls.ptr[usize(else_rel)])
+    } else if cb.labels.ptr[usize(blk_lbls.ptr[usize(else_rel)])] >= 0 {
+        // `else` is behind us, so this is a loop's back edge: make it the single taken jump
+        cb_jcc(inout cb, mx_inv_cc(cc), blk_lbls.ptr[usize(else_rel)])
+        cb_jmp(inout cb, blk_lbls.ptr[usize(then_rel)])
     } else {
         cb_jcc(inout cb, cc, blk_lbls.ptr[usize(then_rel)])
         cb_jmp(inout cb, blk_lbls.ptr[usize(else_rel)])
@@ -1103,9 +1265,28 @@ fn mx_compute_rpo(m: let MirModule, fn_id: i32) -> IntPool {
 
 // ---------- Automatic AVX2 Byte-Count Loop Vectorizer ----------
 // Matches canonical scalar loop:
-//   while i < len { if buf[i] == needle { cnt += 1 }; i += 1 }
+//   while i < len { if buf[i] <cmp> needle { cnt += 1 }; i += 1 }     (<cmp> is any of == != < <= > >=)
 // Lowers to 128 B/iter unrolled AVX2 (4x vpcmpeqb + vpsubb + 255-iter vpsadbw flush)
-// plus a branchless scalar tail (sete + add) — zero intrinsics required!
+// plus a branchless scalar tail (setcc + add) — zero intrinsics required!
+
+fn mx_count_preds(m: let MirModule, fe: let MirFunc, rel_bi: i32) -> i32 {
+    let target = fe.blocks_start + rel_bi
+    var n: i32 = 0
+    var bi: i32 = 0
+    while bi < fe.blocks_count {
+        var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead == 0 {
+                if ins.op == MOP_BR() and ins.a == target { n += 1 }
+                if ins.op == MOP_BR_COND() and (ins.b == target or ins.c == target) { n += 1 }
+            }
+        }
+        bi += 1
+    }
+    return n
+}
 
 fn mx_blk_live_inst(m: let MirModule, fe: let MirFunc, rel_bi: i32, nth: i32, fa: let MxFnAlloc) -> i32 {
     if rel_bi < 0 or rel_bi >= fe.blocks_count { return -1 }
@@ -1171,6 +1352,20 @@ fn mx_is_inc1_blk(m: let MirModule, fe: let MirFunc, rel_bi: i32, fa: let MxFnAl
     return true
 }
 
+// ymm[dst] = 0xFF in each byte of [r10 + disp] that satisfies `byte <kind> needle`, with the needle in ymm0
+// (for != the mask of the equal bytes).
+fn mx_emit_byte_mask(cb: inout CodeBuf, dst: i32, kind: i32, disp: i32) {
+    if kind == MOP_LE() {
+        cb_vpminub_rm(inout cb, dst, 0, REG_R10(), disp)
+        cb_vpcmpeqb_rm(inout cb, dst, dst, REG_R10(), disp)
+    } else if kind == MOP_GE() {
+        cb_vpmaxub_rm(inout cb, dst, 0, REG_R10(), disp)
+        cb_vpcmpeqb_rm(inout cb, dst, dst, REG_R10(), disp)
+    } else {
+        cb_vpcmpeqb_rm(inout cb, dst, 0, REG_R10(), disp)
+    }
+}
+
 fn mx_try_emit_avx2_byte_count(
     cb: inout CodeBuf,
     m: let MirModule,
@@ -1204,7 +1399,7 @@ fn mx_try_emit_avx2_byte_count(
     let b3 = m.insts[usize(mx_blk_live_inst(m, fe, body_bi, 3, fa))]
     let b4 = m.insts[usize(mx_blk_live_inst(m, fe, body_bi, 4, fa))]
     let b5 = m.insts[usize(mx_blk_live_inst(m, fe, body_bi, 5, fa))]
-    if b0.op != MOP_LOAD() or b1.op != MOP_LOAD() or b2.op != MOP_GEP() or b3.op != MOP_LOAD() or b4.op != MOP_EQ() or b5.op != MOP_BR_COND() { return false }
+    if b0.op != MOP_LOAD() or b1.op != MOP_LOAD() or b2.op != MOP_GEP() or b3.op != MOP_LOAD() or b4.op < MOP_EQ() or b4.op > MOP_GE() or b5.op != MOP_BR_COND() { return false }
     let buf_a = b0.a
     if buf_a < 0 or fa.promo_kind[usize(buf_a)] != 1 or b1.a != idx_a { return false }
     if b2.a != b0.dst or b2.b != b1.dst { return false }
@@ -1230,7 +1425,26 @@ fn mx_try_emit_avx2_byte_count(
 
     // Only constant needle (0..255) for ultra-clean zero-spill broadcast (or extend to GPR later)
     if fa.is_const[usize(needle_v)] == 0 { return false }
-    let needle_b = i32(fa.const_val[usize(needle_v)] & 0xFF)
+    let needle_full = fa.const_val[usize(needle_v)]
+    var needle_b = i32(needle_full & 0xFF)
+    // Reduce to one of ==, !=, <= (vpminub), >= (vpmaxub) on unsigned bytes
+    var kind = b4.op
+    if b4.a != b3.dst {
+        if kind == MOP_LT() { kind = MOP_GT() } else if kind == MOP_LE() { kind = MOP_GE() }
+        else if kind == MOP_GT() { kind = MOP_LT() } else if kind == MOP_GE() { kind = MOP_LE() }
+    }
+    if kind != MOP_EQ() and kind != MOP_NE() {
+        if mx_ty_signed(env, b3.ty_id) or needle_full > 255 { return false }
+        if kind == MOP_LT() {
+            if needle_b == 0 { return false }
+            needle_b -= 1
+            kind = MOP_LE()
+        } else if kind == MOP_GT() {
+            if needle_b == 255 { return false }
+            needle_b += 1
+            kind = MOP_GE()
+        }
+    }
 
     let r_buf = fa.promo_reg.ptr[usize(buf_a)]
     let r_idx = fa.promo_reg.ptr[usize(idx_a)]
@@ -1320,16 +1534,17 @@ fn mx_try_emit_avx2_byte_count(
     cb_shl_ri(inout cb, REG_RAX(), 7)
     cb_sub_rr(inout cb, REG_RCX(), REG_RAX())
     cb_add_rr(inout cb, r_idx, REG_RAX())
+    if kind == MOP_NE() { cb_add_rr(inout cb, r_cnt, REG_RAX()) } // != counts every byte, then subtracts the == ones
 
     // Hot inner loop: 128 bytes/iteration across 4 independent ymm accumulators
     cb_bind_label(inout cb, lbl_inner)
-    cb_vpcmpeqb_rm(inout cb, 6, 0, REG_R10(), 0)
+    mx_emit_byte_mask(inout cb, 6, kind, 0)
     cb_vpsubb(inout cb, 1, 1, 6)
-    cb_vpcmpeqb_rm(inout cb, 7, 0, REG_R10(), 32)
+    mx_emit_byte_mask(inout cb, 7, kind, 32)
     cb_vpsubb(inout cb, 2, 2, 7)
-    cb_vpcmpeqb_rm(inout cb, 6, 0, REG_R10(), 64)
+    mx_emit_byte_mask(inout cb, 6, kind, 64)
     cb_vpsubb(inout cb, 3, 3, 6)
-    cb_vpcmpeqb_rm(inout cb, 7, 0, REG_R10(), 96)
+    mx_emit_byte_mask(inout cb, 7, kind, 96)
     cb_vpsubb(inout cb, 4, 4, 7)
     cb_add_ri(inout cb, REG_R10(), 128)
     cb_sub_ri(inout cb, REG_R11(), 1)
@@ -1346,7 +1561,7 @@ fn mx_try_emit_avx2_byte_count(
     cb_vpaddq(inout cb, 3, 3, 4)
     cb_vpaddq(inout cb, 1, 1, 3)
     cb_avx2_hsum_u64x4(inout cb, 1)
-    cb_add_rr(inout cb, r_cnt, REG_RAX())
+    if kind == MOP_NE() { cb_sub_rr(inout cb, r_cnt, REG_RAX()) } else { cb_add_rr(inout cb, r_cnt, REG_RAX()) }
 
     cb_cmp_ri(inout cb, REG_RCX(), 128)
     cb_jcc(inout cb, CC_AE(), lbl_outer)
@@ -1360,7 +1575,7 @@ fn mx_try_emit_avx2_byte_count(
     cb_bind_label(inout cb, lbl_tail_loop)
     cb_load(inout cb, REG_RAX(), REG_R10(), 0, 1, false)
     cb_cmp_ri(inout cb, REG_RAX(), needle_b)
-    cb_setcc_rax(inout cb, CC_E())
+    cb_setcc_rax(inout cb, mx_cmp_cc(kind, false))
     cb_add_rr(inout cb, r_cnt, REG_RAX())
     cb_add_ri(inout cb, REG_R10(), 1)
     cb_add_ri(inout cb, r_idx, 1)
@@ -2009,6 +2224,347 @@ fn mx_emit_avx2(cb: inout CodeBuf, m: let MirModule, fn_id: i32, ins: let MirIns
     }
 }
 
+// True if `x == const` guards the then-edge of block `rel_bi`. Such tests are usually false, except for
+// parity-style tests on a mask or remainder, which are left alone.
+fn mx_then_is_unlikely(m: let MirModule, fe: let MirFunc, rel_bi: i32, term: let MirInst, fa: let MxFnAlloc) -> bool {
+    var cmp_a: i32 = -1
+    var cur = m.blocks[usize(fe.blocks_start + rel_bi)].insts_start
+    while cur >= 0 {
+        let ins = m.insts[usize(cur)]
+        cur = ins.pad
+        if ins.dead == 0 and ins.dst == term.a and ins.op == MOP_EQ() and ins.b >= 0 and fa.is_const[usize(ins.b)] != 0 { cmp_a = ins.a }
+    }
+    if cmp_a < 0 { return false }
+    cur = m.blocks[usize(fe.blocks_start + rel_bi)].insts_start
+    while cur >= 0 {
+        let ins = m.insts[usize(cur)]
+        cur = ins.pad
+        if ins.dead == 0 and ins.dst == cmp_a { return ins.op != MOP_AND() and ins.op != MOP_MOD() }
+    }
+    return true
+}
+
+// Emission order: RPO, with unlikely side blocks moved to the end of the function so the likely path falls
+// through. Register allocation is still computed over RPO; it does not depend on where blocks are placed.
+fn mx_layout_blocks(m: let MirModule, fn_id: i32, rpo: let IntPool, fa: let MxFnAlloc) -> IntPool {
+    let fe = m.funcs[usize(fn_id)]
+    let bc = usize(fe.blocks_count)
+    var out = intpool_new(bc + 1)
+    var preds = intpool_new(bc + 1)
+    var terms = intpool_new(bc + 1)
+    var i: usize = 0
+    while i < bc {
+        intpool_push(inout preds, 0)
+        intpool_push(inout terms, -1)
+        i += 1
+    }
+    i = 0
+    while i < bc {
+        var cur = m.blocks[usize(fe.blocks_start) + i].insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            if ins.dead == 0 {
+                if ins.op == MOP_BR() {
+                    terms.ptr[i] = cur
+                    preds.ptr[usize(ins.a - fe.blocks_start)] += 1
+                } else if ins.op == MOP_BR_COND() {
+                    terms.ptr[i] = cur
+                    preds.ptr[usize(ins.b - fe.blocks_start)] += 1
+                    preds.ptr[usize(ins.c - fe.blocks_start)] += 1
+                }
+            }
+            cur = ins.pad
+        }
+        i += 1
+    }
+    var cold = intpool_new(8)
+    i = 0
+    while i < rpo.len {
+        let b = rpo.ptr[i]
+        intpool_push(inout out, b)
+        i += 1
+        let tb = terms.ptr[usize(b)]
+        if tb >= 0 and i + 1 < rpo.len and m.insts[usize(tb)].op == MOP_BR_COND() {
+            let term = m.insts[usize(tb)]
+            let c = term.b - fe.blocks_start
+            // Side block: entered only from b, laid out between b and b's else block, and
+            // leaving only to blocks that are also reached some other way.
+            if rpo.ptr[i] == c and rpo.ptr[i + 1] == term.c - fe.blocks_start and preds.ptr[usize(c)] == 1 and terms.ptr[usize(c)] >= 0 {
+                let ct = m.insts[usize(terms.ptr[usize(c)])]
+                var side = false
+                if ct.op == MOP_BR() {
+                    side = preds.ptr[usize(ct.a - fe.blocks_start)] > 1
+                } else {
+                    side = preds.ptr[usize(ct.b - fe.blocks_start)] > 1 and preds.ptr[usize(ct.c - fe.blocks_start)] > 1
+                }
+                if side and mx_then_is_unlikely(m, fe, b, term, fa) {
+                    intpool_push(inout cold, c)
+                    i += 1
+                }
+            } else if rpo.ptr[i] == c and rpo.ptr[i + 1] == term.c - fe.blocks_start and preds.ptr[usize(c)] == 1 and preds.ptr[usize(b)] > 1 and terms.ptr[usize(c)] < 0 and terms.ptr[usize(term.c - fe.blocks_start)] >= 0 {
+                // Loop header whose `then` side returns: keep the loop body next to the header
+                intpool_push(inout cold, c)
+                i += 1
+            }
+        }
+    }
+    i = 0
+    while i < cold.len {
+        intpool_push(inout out, cold.ptr[i])
+        i += 1
+    }
+    mem_free(cold.ptr as *mut u8)
+    mem_free(preds.ptr as *mut u8)
+    mem_free(terms.ptr as *mut u8)
+    return out
+}
+
+// True if block `rel_bi` is a small, side-effect-free test ending in br_cond. Such a loop header can be
+// emitted again at a back edge in place of `jmp header`: the machine state afterwards is identical.
+fn mx_can_dup_header(m: let MirModule, fe: let MirFunc, rel_bi: i32, fa: let MxFnAlloc) -> bool {
+    var cur = m.blocks[usize(fe.blocks_start + rel_bi)].insts_start
+    var n: i32 = 0
+    while cur >= 0 {
+        let ins = m.insts[usize(cur)]
+        cur = ins.pad
+        if ins.dead == 0 {
+            let op = ins.op
+            if op == MOP_BR_COND() { return true }
+            let pure_op = op == MOP_CONST() or op == MOP_LOAD() or op == MOP_GEP() or op == MOP_CAST() or op == MOP_COPY() or (op >= MOP_ADD() and op <= MOP_GE() and op != MOP_DIV() and op != MOP_MOD())
+            if not pure_op { return false }
+            n += 1
+            if n > 10 { return false }
+        }
+    }
+    return false
+}
+
+// Pad with multi-byte NOPs so the next instruction starts on an `a`-byte boundary (a = power of two <= 64;
+// .text itself is page-aligned).
+fn mx_align_code(cb: inout CodeBuf, a: i32) {
+    var n = (a - (i32(cb.bytes.len) & (a - 1))) & (a - 1)
+    while n > 0 {
+        if n >= 8 {
+            cb_emit3(inout cb, 0x0F, 0x1F, 0x84) // nop dword [rax + rax + disp32]
+            cb_emit(inout cb, 0)
+            cb_emit32(inout cb, 0)
+            n -= 8
+        } else if n >= 4 {
+            cb_emit3(inout cb, 0x0F, 0x1F, 0x40) // nop dword [rax + disp8]
+            cb_emit(inout cb, 0)
+            n -= 4
+        } else if n == 3 {
+            cb_emit3(inout cb, 0x0F, 0x1F, 0x00) // nop dword [rax]
+            n = 0
+        } else if n == 2 {
+            cb_emit2(inout cb, 0x66, 0x90)
+            n = 0
+        } else {
+            cb_emit(inout cb, 0x90)
+            n = 0
+        }
+    }
+}
+
+// What value `v` holds before anything but the entry block has run: returns an argument slot, -1 for a constant
+// (in `out_const`), or -2 if unknown. Sees through loads of locals that the entry block stores exactly once.
+fn mx_entry_value(m: let MirModule, fe: let MirFunc, fa: let MxFnAlloc, v: i32, out_const: inout u64, out_ty: inout i32) -> i32 {
+    if v < 0 { return -2 }
+    var want = v
+    var hops: i32 = 0
+    while hops < 2 {
+        if fa.is_const[usize(want)] != 0 {
+            out_const = fa.const_val[usize(want)]
+            return -1
+        }
+        var local: i32 = -1
+        var bi: i32 = 0
+        while bi < fe.blocks_count {
+            var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+            while cur >= 0 {
+                let ins = m.insts[usize(cur)]
+                cur = ins.pad
+                if ins.dead == 0 and ins.dst == want {
+                    if hops == 0 { out_ty = ins.ty_id }
+                    if ins.op == MOP_BLOCK_PARAM() { return ins.a }
+                    if ins.op != MOP_LOAD() or hops > 0 { return -2 }
+                    local = ins.a
+                }
+            }
+            bi += 1
+        }
+        if local < 0 or fa.promo_kind[usize(local)] == 0 { return -2 }
+        var stores: i32 = 0
+        var cur = m.blocks[usize(fe.blocks_start)].insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead == 0 and ins.op == MOP_STORE() and ins.a == local {
+                stores += 1
+                want = ins.b
+                if ins.ty_id != out_ty { return -2 }
+            }
+        }
+        if stores != 1 { return -2 }
+        hops += 1
+    }
+    return -2
+}
+
+fn mx_is_int_ty(env: let TypeEnv, tid: i32) -> bool {
+    return tid >= 0 and usize(tid) < env.types_len and env.types[usize(tid)].kind == TY_INT()
+}
+
+// Guard clause: when a function starts with `if param <cmp> const { return param-or-const }`, test and return
+// before the prologue, so the early exit saves no registers and sets up no frame. The test may also sit in a
+// loop header that the entry block falls into.
+fn mx_emit_early_exit(cb: inout CodeBuf, m: let MirModule, env: let TypeEnv, fe: let MirFunc, fa: let MxFnAlloc) {
+    if fe.blocks_count < 3 or fa.num_params == 0 { return }
+    let max_reg = mx_max_arg_regs(fa.is_linux)
+    // Up to the test, only moving parameters and constants into locals is allowed
+    var cmp_i: i32 = -1
+    var br_i: i32 = -1
+    var in_entry = true
+    var cur = m.blocks[usize(fe.blocks_start)].insts_start
+    while cur >= 0 {
+        let ins = m.insts[usize(cur)]
+        let at = cur
+        cur = ins.pad
+        if ins.dead == 0 {
+            let op = ins.op
+            if op >= MOP_EQ() and op <= MOP_GE() {
+                if cmp_i >= 0 { return }
+                cmp_i = at
+            } else if op == MOP_BR_COND() {
+                br_i = at
+            } else if op == MOP_BR() {
+                if not in_entry or cmp_i >= 0 { return }
+                in_entry = false
+                cur = m.blocks[usize(ins.a)].insts_start
+            } else if op == MOP_STORE() {
+                if not in_entry or ins.a < 0 or fa.promo_kind[usize(ins.a)] == 0 { return }
+            } else if op != MOP_BLOCK_PARAM() and op != MOP_ALLOCA() and op != MOP_CONST() and op != MOP_LOAD() {
+                return
+            }
+        }
+    }
+    if cmp_i < 0 or br_i < 0 { return }
+    let cmp = m.insts[usize(cmp_i)]
+    let br = m.insts[usize(br_i)]
+    if br.a != cmp.dst or cmp.a < 0 or cmp.b < 0 { return }
+    if fa.is_const[usize(cmp.b)] == 0 or not mx_fits_i32(fa.const_val[usize(cmp.b)]) { return }
+    if mx_count_preds(m, fe, 0) != 0 { return }
+    var ty: i32 = -1
+    var cv: u64 = 0
+    let slot = mx_entry_value(m, fe, fa, cmp.a, inout cv, inout ty)
+    if slot < 0 or slot >= max_reg or not mx_is_int_ty(env, ty) { return }
+
+    var side: i32 = 0
+    while side < 2 {
+        var target = br.b
+        if side == 1 { target = br.c }
+        side += 1
+        let rel = mx_blk_follow_empty(m, fe, target - fe.blocks_start, fa)
+        // The side block may only load locals, add an accumulator that is still zero, and return
+        var ok = true
+        var sum_i: i32 = -1
+        var ret_i: i32 = -1
+        cur = m.blocks[usize(fe.blocks_start + rel)].insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            if ins.dead == 0 {
+                if ins.op == MOP_ADD() and sum_i < 0 { sum_i = cur }
+                else if ins.op == MOP_RET() { ret_i = cur }
+                else if ins.op != MOP_LOAD() and ins.op != MOP_CONST() { ok = false }
+            }
+            cur = ins.pad
+        }
+        if ok and ret_i >= 0 {
+            var rv = m.insts[usize(ret_i)].a
+            var rc: u64 = 0
+            var rty: i32 = -1
+            if sum_i >= 0 {
+                let sum = m.insts[usize(sum_i)]
+                ok = sum.dst == rv
+                if ok and mx_entry_value(m, fe, fa, sum.b, inout rc, inout rty) == -1 and rc == 0 { rv = sum.a }
+                else if ok and mx_entry_value(m, fe, fa, sum.a, inout rc, inout rty) == -1 and rc == 0 { rv = sum.b }
+                else { ok = false }
+            }
+            var ret_slot: i32 = -1
+            if ok and rv >= 0 {
+                ret_slot = mx_entry_value(m, fe, fa, rv, inout rc, inout rty)
+                ok = ret_slot == -1 or (ret_slot >= 0 and ret_slot < max_reg and mx_is_int_ty(env, rty))
+            }
+            if ok {
+                let lbl_full = cb_new_label(inout cb)
+                let sig = mx_ty_signed(env, ty)
+                let ar = mx_arg_reg_ex(slot, fa.is_linux)
+                mx_cast_gpr(inout cb, ar, mx_ty_size(env, ty), sig)
+                cb_cmp_ri(inout cb, ar, i32(fa.const_val[usize(cmp.b)]))
+                var cc = mx_cmp_cc(cmp.op, sig)
+                if side == 1 { cc = mx_inv_cc(cc) }
+                cb_jcc(inout cb, cc, lbl_full)
+                if rv >= 0 and ret_slot < 0 {
+                    cb_mov_ri64(inout cb, REG_RAX(), rc)
+                } else if rv >= 0 {
+                    cb_mov_rr(inout cb, REG_RAX(), mx_arg_reg_ex(ret_slot, fa.is_linux))
+                    mx_cast_gpr(inout cb, REG_RAX(), mx_ty_size(env, rty), mx_ty_signed(env, rty))
+                }
+                cb_ret(inout cb)
+                cb_bind_label(inout cb, lbl_full)
+                return
+            }
+        }
+    }
+}
+
+// `if cond { n += 1 }` with `n` in a register becomes flag arithmetic instead of a jump around the increment.
+// Only for a side block that would sit in the fall-through path. Returns false if nothing was emitted.
+fn mx_try_emit_cond_inc(
+    cb: inout CodeBuf,
+    m: let MirModule,
+    fe: let MirFunc,
+    fa: let MxFnAlloc,
+    bi: i32,
+    lhs_r: i32,
+    rhs: i32,
+    op: i32,
+    sig: bool,
+    next_bi: i32,
+    after_next_bi: i32,
+    then_rel: i32,
+    else_rel: i32,
+    blk_lbls: let IntPool,
+    skip_blk: *mut u8,
+) -> bool {
+    if then_rel != next_bi or then_rel == bi or rhs < 0 or skip_blk[usize(then_rel)] != 0 { return false }
+    var cnt_a: i32 = -1
+    var tgt: i32 = -1
+    if not mx_is_inc1_blk(m, fe, then_rel, fa, inout cnt_a, inout tgt) { return false }
+    if fa.promo_sz.ptr[usize(cnt_a)] != 8 or mx_count_preds(m, fe, then_rel) != 1 { return false }
+    if mx_blk_follow_empty(m, fe, tgt, fa) != mx_blk_follow_empty(m, fe, else_rel, fa) { return false }
+    // A loop header can be emitted twice, but its side block only once
+    if mx_count_preds(m, fe, bi) > 1 and mx_can_dup_header(m, fe, bi, fa) { return false }
+    let cnt_r = fa.promo_reg.ptr[usize(cnt_a)]
+    if fa.is_const[usize(rhs)] != 0 and mx_fits_i32(fa.const_val[usize(rhs)]) {
+        cb_cmp_ri(inout cb, lhs_r, i32(fa.const_val[usize(rhs)]))
+    } else {
+        cb_cmp_rr(inout cb, lhs_r, mx_get_reg(inout cb, rhs, REG_RCX(), fa))
+    }
+    let cc = mx_cmp_cc(op, sig)
+    if cc == CC_B() {
+        cb_adc_ri8(inout cb, cnt_r, 0)
+    } else if cc == CC_AE() {
+        cb_sbb_ri8(inout cb, cnt_r, -1)
+    } else {
+        cb_setcc_rax(inout cb, cc)
+        cb_add_rr(inout cb, cnt_r, REG_RAX())
+    }
+    skip_blk[usize(then_rel)] = 1
+    if else_rel != after_next_bi { cb_jmp(inout cb, blk_lbls.ptr[usize(else_rel)]) }
+    return true
+}
+
 fn mx_emit_func(
     cb: inout CodeBuf,
     m: let MirModule,
@@ -2058,11 +2614,16 @@ fn mx_emit_func(
         ebi += 1
     }
     let use_chkstk = not is_linux and est_stack >= 4096
-    let skip_sub_rsp = not use_chkstk and fa.num_spill == 0 and fa.num_promo_stack == 0 and not has_unpromo_alloca and (not has_calls or (is_linux and max_out_pre <= 6 and (saved_regs % 2) == 0))
+    let no_locals = not use_chkstk and fa.num_spill == 0 and fa.num_promo_stack == 0 and not has_unpromo_alloca and (not has_calls or (is_linux and max_out_pre <= 6))
+    // Nothing is addressed through RBP: skip the frame. RBP is still pushed if calls need the 8-byte padding.
+    let omit_rbp = no_locals and fa.num_params <= mx_max_arg_regs(is_linux)
+    let push_rbp = not omit_rbp or (has_calls and (saved_regs % 2) == 0)
+    let skip_sub_rsp = omit_rbp or (no_locals and (not has_calls or (saved_regs % 2) == 0))
 
     cb_bind_label(inout cb, mir_fn_lbls.ptr[usize(fn_id)])
-    cb_push(inout cb, REG_RBP())
-    cb_mov_rr(inout cb, REG_RBP(), REG_RSP())
+    if saved_regs > 0 or push_rbp { mx_emit_early_exit(inout cb, m, env, fe, fa) }
+    if push_rbp { cb_push(inout cb, REG_RBP()) }
+    if not omit_rbp { cb_mov_rr(inout cb, REG_RBP(), REG_RSP()) }
     var ri: i32 = 0
     while ri < saved_regs {
         cb_push(inout cb, fa.used_regs.ptr[usize(ri)])
@@ -2104,10 +2665,36 @@ fn mx_emit_func(
         bi += 1
     }
 
-    var rpo = mx_compute_rpo(m, fn_id)
+    var base_rpo = mx_compute_rpo(m, fn_id)
+    var rpo = mx_layout_blocks(m, fn_id, base_rpo, fa)
+    mem_free(base_rpo.ptr as *mut u8)
     let skip_blk = mem_alloc(usize(fe.blocks_count) + 1)
     var sbz: i32 = 0
-    while sbz <= fe.blocks_count { skip_blk[usize(sbz)] = 0; sbz += 1 }
+    let hdr_done = mem_alloc(usize(fe.blocks_count) + 1) // 1 once a block was emitted by the main loop below
+    while sbz <= fe.blocks_count { skip_blk[usize(sbz)] = 0; hdr_done[usize(sbz)] = 0; sbz += 1 }
+    // Loop bodies that a rotated back edge jumps to start on their own 32-byte boundary
+    let align_blk = mem_alloc(usize(fe.blocks_count) + 1)
+    var lay_pos = intpool_new(usize(fe.blocks_count) + 1)
+    sbz = 0
+    while sbz <= fe.blocks_count { align_blk[usize(sbz)] = 0; intpool_push(inout lay_pos, -1); sbz += 1 }
+    var li: usize = 0
+    while li < rpo.len {
+        let lb = rpo.ptr[li]
+        lay_pos.ptr[usize(lb)] = i32(li)
+        var lcur = m.blocks[usize(fe.blocks_start + lb)].insts_start
+        while lcur >= 0 {
+            let lins = m.insts[usize(lcur)]
+            lcur = lins.pad
+            if lins.dead == 0 and lins.op == MOP_BR() {
+                let hp = lay_pos.ptr[usize(lins.a - fe.blocks_start)]
+                if hp >= 0 and usize(hp) + 1 < rpo.len and mx_can_dup_header(m, fe, lins.a - fe.blocks_start, fa) {
+                    align_blk[usize(rpo.ptr[usize(hp) + 1])] = 1
+                }
+            }
+        }
+        li += 1
+    }
+    mem_free(lay_pos.ptr as *mut u8)
     var max_out_args: i32 = 4
     var oi: usize = 0
     while oi < rpo.len {
@@ -2118,7 +2705,10 @@ fn mx_emit_func(
         }
         var next_bi: i32 = -1
         if oi + 1 < rpo.len { next_bi = rpo.ptr[oi + 1] }
+        var after_next: i32 = -1
+        if oi + 2 < rpo.len { after_next = rpo.ptr[oi + 2] }
         let blk = m.blocks[usize(fe.blocks_start + bi)]
+        if align_blk[usize(bi)] != 0 { mx_align_code(inout cb, 32) }
         cb_bind_label(inout cb, blk_lbls.ptr[usize(bi)])
         if mx_try_emit_avx2_byte_count(inout cb, m, env, fe, bi, fa, blk_lbls, skip_blk) {
             oi += 1
@@ -2128,6 +2718,7 @@ fn mx_emit_func(
             oi += 1
             continue
         }
+        hdr_done[usize(bi)] = 1
         var rax_val: i32 = -1
         var cur = blk.insts_start
         while cur >= 0 {
@@ -2244,7 +2835,9 @@ fn mx_emit_func(
                                 var cmp_ty = n1.ty_id
                                 if n1.c > 0 { cmp_ty = n1.c }
                                 let sig = mx_ty_signed(env, cmp_ty)
-                                mx_emit_cmp_branch(inout cb, p_reg, n1.b, n1.op, sig, next_bi, n2.b - fe.blocks_start, n2.c - fe.blocks_start, blk_lbls, fa)
+                                if not mx_try_emit_cond_inc(inout cb, m, fe, fa, bi, p_reg, n1.b, n1.op, sig, next_bi, after_next, n2.b - fe.blocks_start, n2.c - fe.blocks_start, blk_lbls, skip_blk) {
+                                    mx_emit_cmp_branch(inout cb, p_reg, n1.b, n1.op, sig, next_bi, n2.b - fe.blocks_start, n2.c - fe.blocks_start, blk_lbls, fa)
+                                }
                                 rax_val = -1
                                 cur = n2.pad
                                 continue
@@ -2369,7 +2962,9 @@ fn mx_emit_func(
                                                     var cmp_ty = n3.ty_id
                                                     if n3.c > 0 { cmp_ty = n3.c }
                                                     let csig = mx_ty_signed(env, cmp_ty)
-                                                    mx_emit_cmp_branch(inout cb, REG_RAX(), n3.b, n3.op, csig, next_bi, n4.b - fe.blocks_start, n4.c - fe.blocks_start, blk_lbls, fa)
+                                                    if not mx_try_emit_cond_inc(inout cb, m, fe, fa, bi, REG_RAX(), n3.b, n3.op, csig, next_bi, after_next, n4.b - fe.blocks_start, n4.c - fe.blocks_start, blk_lbls, skip_blk) {
+                                                        mx_emit_cmp_branch(inout cb, REG_RAX(), n3.b, n3.op, csig, next_bi, n4.b - fe.blocks_start, n4.c - fe.blocks_start, blk_lbls, fa)
+                                                    }
                                                     rax_val = -1
                                                     cur = n4.pad
                                                     continue
@@ -2415,7 +3010,9 @@ fn mx_emit_func(
                                                 var cmp_ty = n2.ty_id
                                                 if n2.c > 0 { cmp_ty = n2.c }
                                                 let csig = mx_ty_signed(env, cmp_ty)
-                                                mx_emit_cmp_branch(inout cb, REG_RAX(), n2.b, n2.op, csig, next_bi, n3.b - fe.blocks_start, n3.c - fe.blocks_start, blk_lbls, fa)
+                                                if not mx_try_emit_cond_inc(inout cb, m, fe, fa, bi, REG_RAX(), n2.b, n2.op, csig, next_bi, after_next, n3.b - fe.blocks_start, n3.c - fe.blocks_start, blk_lbls, skip_blk) {
+                                                    mx_emit_cmp_branch(inout cb, REG_RAX(), n2.b, n2.op, csig, next_bi, n3.b - fe.blocks_start, n3.c - fe.blocks_start, blk_lbls, fa)
+                                                }
                                                 rax_val = -1
                                                 cur = n3.pad
                                                 continue
@@ -2471,7 +3068,9 @@ fn mx_emit_func(
                                             var cmp_ty = n2.ty_id
                                             if n2.c > 0 { cmp_ty = n2.c }
                                             let csig = mx_ty_signed(env, cmp_ty)
-                                            mx_emit_cmp_branch(inout cb, REG_RAX(), n2.b, n2.op, csig, next_bi, n3.b - fe.blocks_start, n3.c - fe.blocks_start, blk_lbls, fa)
+                                            if not mx_try_emit_cond_inc(inout cb, m, fe, fa, bi, REG_RAX(), n2.b, n2.op, csig, next_bi, after_next, n3.b - fe.blocks_start, n3.c - fe.blocks_start, blk_lbls, skip_blk) {
+                                                mx_emit_cmp_branch(inout cb, REG_RAX(), n2.b, n2.op, csig, next_bi, n3.b - fe.blocks_start, n3.c - fe.blocks_start, blk_lbls, fa)
+                                            }
                                             rax_val = -1
                                             cur = n3.pad
                                             continue
@@ -2524,7 +3123,9 @@ fn mx_emit_func(
                         if ins.a != rax_val {
                             lhs_r = mx_get_reg(inout cb, ins.a, REG_RAX(), fa)
                         }
-                        mx_emit_cmp_branch(inout cb, lhs_r, ins.b, op, sig, next_bi, n1.b - fe.blocks_start, n1.c - fe.blocks_start, blk_lbls, fa)
+                        if not mx_try_emit_cond_inc(inout cb, m, fe, fa, bi, lhs_r, ins.b, op, sig, next_bi, after_next, n1.b - fe.blocks_start, n1.c - fe.blocks_start, blk_lbls, skip_blk) {
+                            mx_emit_cmp_branch(inout cb, lhs_r, ins.b, op, sig, next_bi, n1.b - fe.blocks_start, n1.c - fe.blocks_start, blk_lbls, fa)
+                        }
                         rax_val = -1
                         cur = n1.pad
                         continue
@@ -2740,9 +3341,22 @@ fn mx_emit_func(
                         lhs_v = ins.b
                         rhs_v = ins.a
                     }
-                    mx_load_rax_v(inout cb, lhs_v, rax_val, fa)
                     let rhs_is_imm = rhs_v >= 0 and fa.is_const[usize(rhs_v)] != 0 and mx_fits_i32(fa.const_val[usize(rhs_v)])
-                    var did_pow2_divmod = false
+                    // lhs already in a GPR: x + imm and x * {3,5,9} are one lea instead of mov + op
+                    var did_lea = false
+                    if rhs_is_imm and lhs_v != rax_val and fa.is_const[usize(lhs_v)] == 0 and fa.val_reg.ptr[usize(lhs_v)] >= 0 {
+                        let lea_r = fa.val_reg.ptr[usize(lhs_v)]
+                        let lea_c = fa.const_val[usize(rhs_v)]
+                        did_lea = true
+                        if op == MOP_ADD() { cb_lea_mem(inout cb, REG_RAX(), lea_r, i32(lea_c)) }
+                        else if op == MOP_SUB() and i64(lea_c) > -2147483648 { cb_lea_mem(inout cb, REG_RAX(), lea_r, 0 - i32(lea_c)) }
+                        else if op == MOP_MUL() and lea_c == 3 { cb_lea_mul_pow2_plus1(inout cb, REG_RAX(), lea_r, 1) }
+                        else if op == MOP_MUL() and lea_c == 5 { cb_lea_mul_pow2_plus1(inout cb, REG_RAX(), lea_r, 2) }
+                        else if op == MOP_MUL() and lea_c == 9 { cb_lea_mul_pow2_plus1(inout cb, REG_RAX(), lea_r, 3) }
+                        else { did_lea = false }
+                    }
+                    if not did_lea { mx_load_rax_v(inout cb, lhs_v, rax_val, fa) }
+                    var op_done = did_lea
                     if rhs_is_imm and (op == MOP_DIV() or op == MOP_MOD()) and not sig {
                         let cv_dm = fa.const_val[usize(rhs_v)]
                         let sh_dm = mx_pow2_shift(cv_dm)
@@ -2752,11 +3366,11 @@ fn mx_emit_func(
                             } else {
                                 cb_and_ri(inout cb, REG_RAX(), i32(cv_dm - 1))
                             }
-                            did_pow2_divmod = true
+                            op_done = true
                         }
                     }
-                    if did_pow2_divmod {
-                        // already emitted 1-cycle shr/and
+                    if op_done {
+                        // already emitted as a single lea / shr / and
                     } else if rhs_is_imm and op != MOP_DIV() and op != MOP_MOD() {
                         let cv = fa.const_val[usize(rhs_v)]
                         let imm = i32(cv)
@@ -2815,7 +3429,9 @@ fn mx_emit_func(
                 var ai: i32 = 0
                 while ai < ins.b {
                     let arg_v = m.args.ptr[usize(ins.a + ai)]
-                    if ai < max_reg_a {
+                    if ai < max_reg_a and arg_v == rax_val and mx_call_takes_rax(m, ins, arg_v, is_linux) {
+                        cb_mov_rr(inout cb, mx_arg_reg_ex(ai, is_linux), REG_RAX())
+                    } else if ai < max_reg_a {
                         mx_load_v(inout cb, mx_arg_reg_ex(ai, is_linux), arg_v, fa)
                     } else {
                         let ar_r = mx_get_reg(inout cb, arg_v, REG_RAX(), fa)
@@ -2858,7 +3474,10 @@ fn mx_emit_func(
                 rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
             } else if op == MOP_BR() {
                 let target_rel = ins.a - fe.blocks_start
-                if target_rel != next_bi {
+                if target_rel != next_bi and hdr_done[usize(target_rel)] != 0 and mx_can_dup_header(m, fe, target_rel, fa) {
+                    // Back edge: continue straight into a second copy of the loop test
+                    cur = m.blocks[usize(ins.a)].insts_start
+                } else if target_rel != next_bi {
                     cb_jmp(inout cb, blk_lbls.ptr[usize(target_rel)])
                 }
                 rax_val = -1
@@ -2883,15 +3502,21 @@ fn mx_emit_func(
                 if ins.a >= 0 {
                     mx_load_rax_v(inout cb, ins.a, rax_val, fa)
                 }
-                if oi + 1 < rpo.len or cur >= 0 {
-                    cb_jmp(inout cb, epi)
+                var at_end = true
+                var ej = oi + 1
+                while ej < rpo.len {
+                    if skip_blk[usize(rpo.ptr[ej])] == 0 and m.blocks[usize(fe.blocks_start + rpo.ptr[ej])].insts_start >= 0 and mx_blk_live_count(m, fe, rpo.ptr[ej], fa) > 0 { at_end = false }
+                    ej += 1
                 }
+                if not at_end { cb_jmp(inout cb, epi) }
                 rax_val = -1
             }
         }
         oi += 1
     }
     mem_free(skip_blk)
+    mem_free(hdr_done)
+    mem_free(align_blk)
     mem_free(rpo.ptr as *mut u8)
 
     cb_bind_label(inout cb, epi)
@@ -2907,7 +3532,7 @@ fn mx_emit_func(
     } else if not skip_sub_rsp {
         cb_mov_rr(inout cb, REG_RSP(), REG_RBP())
     }
-    cb_pop(inout cb, REG_RBP())
+    if push_rbp { cb_pop(inout cb, REG_RBP()) }
     cb_ret(inout cb)
 
     if not skip_sub_rsp {

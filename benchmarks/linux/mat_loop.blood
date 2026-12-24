@@ -1,0 +1,17 @@
+// benchmarks/linux/mat_loop.blood: 200 x 256 x 256 integer multiply-accumulate
+namespace app
+pub fn main() -> u8 {
+    let lr: i64 = 200
+    let li: i64 = 256
+    let lj: i64 = 256
+    let er = lr.black_box()
+    let ei = li.black_box()
+    let ej = lj.black_box()
+    let acc: i64 = 0
+    for r in 0..er { for i in 0..ei { for j in 0..ej {
+        let a = (i * 3 + r) & 127
+        let b = (j * 5 + r) & 127
+        acc += a * b + (a ^ b)
+    } } }
+    (acc % 251).to_u8()
+}

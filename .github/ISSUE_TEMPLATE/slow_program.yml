@@ -1,0 +1,23 @@
+name: Slow program
+description: Pill is slower than another language on the same work
+labels: [performance]
+body:
+  - type: textarea
+    id: pill
+    attributes:
+      label: Pill program
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: other
+    attributes:
+      label: The same program in the other language, with compiler version and flags
+    validations:
+      required: true
+  - type: textarea
+    id: times
+    attributes:
+      label: Times for both, and your processor
+    validations:
+      required: true

@@ -1,0 +1,28 @@
+// benchmarks/probes/mandel.pill: not used to tune the compiler; see README.md here
+fn iters(cr: f64, ci: f64) -> i64 {
+    var zr: f64 = 0.0
+    var zi: f64 = 0.0
+    var n: i64 = 0
+    while n < 200 {
+        let r2 = zr * zr
+        let i2 = zi * zi
+        if r2 + i2 > 4.0 { return n }
+        zi = 2.0 * zr * zi + ci
+        zr = r2 - i2 + cr
+        n += 1
+    }
+    return n
+}
+fn main() -> i32 {
+    var t: i64 = 0
+    var y: i64 = 0
+    while y < 400 {
+        var x: i64 = 0
+        while x < 400 {
+            t += iters(f64(x) * 0.0075 - 2.0, f64(y) * 0.0075 - 1.5)
+            x += 1
+        }
+        y += 1
+    }
+    return i32(t % 251)
+}

@@ -1,0 +1,73 @@
+{
+    "versions":  "AMD Ryzen 5 5500GT with Radeon Graphics - go1.26.5 - rustc 1.100.1",
+    "ms":  {
+               "http_parse":  {
+                                  "compile":  {
+                                                  "pill":  14.4,
+                                                  "go":  278.3,
+                                                  "rust":  193.6
+                                              },
+                                  "run":  {
+                                              "pill":  44.61,
+                                              "go":  53.68,
+                                              "rust":  46.29
+                                          },
+                                  "bytes":  {
+                                                "pill":  2560,
+                                                "go":  2213888,
+                                                "rust":  124928
+                                            }
+                              },
+               "arena_graph":  {
+                                   "compile":  {
+                                                   "pill":  13.12,
+                                                   "go":  271.88,
+                                                   "rust":  209
+                                               },
+                                   "run":  {
+                                               "pill":  51.12,
+                                               "go":  50.19,
+                                               "rust":  70.56
+                                           },
+                                   "bytes":  {
+                                                 "pill":  2560,
+                                                 "go":  2213888,
+                                                 "rust":  124416
+                                             }
+                               },
+               "mat_loop":  {
+                                "compile":  {
+                                                "pill":  13.26,
+                                                "go":  266.14,
+                                                "rust":  190.14
+                                            },
+                                "run":  {
+                                            "pill":  17.58,
+                                            "go":  29.6,
+                                            "rust":  16.95
+                                        },
+                                "bytes":  {
+                                              "pill":  2048,
+                                              "go":  2212864,
+                                              "rust":  124416
+                                          }
+                            },
+               "simd_dot":  {
+                                "compile":  {
+                                                "pill":  13.42,
+                                                "go":  269.46,
+                                                "rust":  219.39
+                                            },
+                                "run":  {
+                                            "pill":  14.86,
+                                            "go":  25.05,
+                                            "rust":  17.91
+                                        },
+                                "bytes":  {
+                                              "pill":  2560,
+                                              "go":  2213888,
+                                              "rust":  125440
+                                          }
+                            }
+           }
+}

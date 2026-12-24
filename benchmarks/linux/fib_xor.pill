@@ -1,0 +1,6 @@
+// benchmarks/linux/fib_xor.pill: fib(38) with one extra xor; checks that a fib win is not one matched code shape
+fn fib(n: i64) -> i64 {
+    if n < 2 { return n }
+    return (fib(n - 1) ^ 1) + fib(n - 2)
+}
+fn main() -> i32 { return i32(fib(38) % 251) }

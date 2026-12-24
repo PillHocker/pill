@@ -19,7 +19,7 @@ pub fn write_fd(std_handle_id: i32, s: [u8]) {
     if s.len == 0 { return }
     let h = GetStdHandle(std_handle_id)
     var written: u32 = 0
-    WriteFile(h, s.ptr, u32(s.len), inout written, 0 as *mut u8)
+    WriteFile(h, s.ptr, u32(s.len), &written, 0 as *mut u8)
 }
 
 pub fn print(s: [u8]) {

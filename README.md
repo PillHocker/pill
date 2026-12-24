@@ -10,10 +10,17 @@
 
 <p align="center">
   <a href="https://github.com/PillHocker/pill/actions/workflows/ci.yml"><img src="https://github.com/PillHocker/pill/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="#status--roadmap"><img src="https://img.shields.io/badge/status-self--hosted%20(stage%203)-6492B8?style=flat-square" alt="Status: Self-Hosted (Stage 3)" /></a>
+  <a href="#status"><img src="https://img.shields.io/badge/status-self--hosted%20(stage%203)-6492B8?style=flat-square" alt="Status: Self-Hosted (Stage 3)" /></a>
   <a href="#editor-support"><img src="https://img.shields.io/badge/extension-.pill-6492B8?style=flat-square" alt="File Extension: .pill" /></a>
   <a href="#compiler-architecture"><img src="https://img.shields.io/badge/backend-native%20x86--64%20(no%20LLVM)-6492B8?style=flat-square" alt="Backend: Native x86-64" /></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-Apache--2.0-6492B8?style=flat-square" alt="License: Apache-2.0" /></a>
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#a-quick-taste-of-pill">Language tour</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#compiler-architecture">Architecture</a>
 </p>
 
 ---
@@ -29,6 +36,27 @@ Pill aims to collapse those cliffs into a single coherent language:
 * **First-class `comptime`:** Compile-time blocks and `@size_of` / `@align_of` execute on an embedded stack-based bytecode VM and fold directly into native machine-code immediates.
 * **Generics & zero-overhead projections:** Built-in `Vec[T]`, `Option[T]`, `Result[T, E]`, user-defined generic `struct` / `enum` / `fn` monomorphization, and inlined `subscript` / `yield` projections.
 * **Hardware-first, zero external dependencies:** Self-hosted compiler with its own x86-64 / AVX2 / FMA3 encoder, RPO loop-weighted linear-scan register allocator, optimizing SSA MIR pipeline, direct Windows PE32+ (with dynamic multi-DLL C ABI FFI) and static Linux ELF64 emitters, and a built-in LSP server — no LLVM, no C/C++ toolchain, and no external linker.
+
+---
+
+## Quick Start
+
+You need Windows x64 and [Go](https://go.dev/dl/) 1.22 or newer to build the first stage.
+
+```powershell
+git clone https://github.com/PillHocker/pill.git
+cd pill
+.github/scripts/bootstrap.ps1 -Out pillc.exe
+./pillc.exe run examples/hello.pill
+```
+
+To build a Linux program from Windows:
+
+```powershell
+./pillc.exe build --target linux examples/hello_linux.pill -o hello
+```
+
+> Pill is at version 0.2 and changes often. One known problem: float literals currently have only 32-bit precision, even in `f64` code.
 
 ---
 
@@ -115,14 +143,21 @@ fn main() -> i32 / no_alloc {
 
 ## Benchmarks
 
-Median compile and run times from [`benchmarks/run.ps1`](benchmarks/run.ps1) on Windows x64 (all checksums match Go and Rust identically):
+### Linux, against Blood, GCC, Clang and Go
 
-| Benchmark | Pill compile | Go compile | Rust (`-O`) compile | Pill run | Go run | Rust run | Pill bin | Go bin | Rust bin |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `http_parse` | **40.28 ms** | 350.85 ms | 1,934.78 ms | 87.64 ms | 52.22 ms | 56.14 ms | **2,560 B** | 2,213,888 B | 124,928 B |
-| `arena_graph` | **125.06 ms** | 328.37 ms | 292.10 ms | 64.12 ms | 54.17 ms | 93.31 ms | **2,560 B** | 2,213,888 B | 124,416 B |
-| `mat_loop` | **60.20 ms** | 269.74 ms | 211.34 ms | 24.92 ms | 26.98 ms | 11.13 ms | **2,048 B** | 2,212,864 B | 124,416 B |
-| `simd_dot` (AVX2) | **9.19 ms** | 318.36 ms | 258.32 ms | **9.29 ms** | 19.25 ms | 12.48 ms | **2,560 B** | 2,213,888 B | 125,440 B |
+![Run times of six benchmarks. Pill is fastest on count_bytes (4.5 ms), simd_dot (2.3 ms) and http_parse (27.6 ms), second on fib and arena_graph, and fourth on mat_loop.](benchmarks/images/linux-suite.png)
+
+### Where Pill is behind
+
+Pill has been tuned on some of those programs, so here are altered versions of them, and programs it was never tuned on. Closing this gap is the goal of the next release.
+
+![Pill beats every other compiler on one of three altered programs, and is slower than C on all eight untuned programs, from 1.1 times on nqueens to 10.2 times on structs.](benchmarks/images/linux-gaps.png)
+
+### Windows, against Go and Rust
+
+![Pill compiles each program in about 14 ms, against roughly 200 ms for Rust and 270 ms for Go. Run times are close to the faster of the two.](benchmarks/images/windows.png)
+
+Numbers: [Linux](benchmarks/results/linux.json), [Windows](benchmarks/results/windows.json). To reproduce them, see [Contributing](CONTRIBUTING.md#updating-the-benchmark-images).
 
 ---
 
@@ -144,7 +179,7 @@ compiler/
 │   └── mvs.pill              Local Mutable Value Semantics exclusivity & move checker (103 tests)
 ├── vm/bytecode.pill          Embedded stack bytecode VM & comptime AST folder
 ├── effects/lower.pill        Evidence-passing & / no_alloc MIR lowering helpers
-├── mir/ir.pill               SSA MIR builder, const fold & algebraic ids, mem2mem forwarding, copy prop, CFG opt, DCE, verifier
+├── mir/ir.pill               SSA MIR builder, const fold & algebraic ids, mem2mem forwarding, copy prop, tail recursion, CFG opt, DCE, verifier
 ├── tooling/lsp.pill          Built-in zero-dependency LSP server over stdio (initialize, didOpen/Change/Save, publishDiagnostics)
 └── backend/
     ├── x64.pill              Direct x86-64 / SSE / AVX2 / FMA3 machine-code encoder
@@ -173,27 +208,22 @@ pillc version                                   # Print compiler version & suppo
 
 ---
 
-## Status & Roadmap
+## Status
 
-### Implemented & Verified
-- Bit-for-bit 3-stage self-hosted bootstrap (`SHA256=59f76af5587abea6ff84d22599d12c4ff015853d14717595217460c2fcb51b63`)
-- Self-check across 18 compiler files (759 functions, 143,500 tokens, 109,612 AST nodes, 9,797 MVS call checks, 19,511 move checks, 0 errors)
-- Compiler self-MIR lowering & optimization (745 funcs, 10,973 blocks, 108,150 insts, 12,530 folded, 8,609 DCE removed, 0 verify errors)
-- 103/103 MVS exclusivity & move-checking tests
-- Default optimizing SSA MIR → x86-64/AVX2/FMA3 backend (`mir_x64.pill`) with scalar alloca promotion (`mem2reg`), RPO loop-weighted linear-scan register allocation with spill-slot reuse, algebraic identities, constant `br_cond` folding, local store-to-load/load-to-load forwarding (`mir_mem_opt`), copy propagation, CFG jump threading & dead-block elimination (`mir_opt_cfg`), DCE, and peepholes
-- Windows PE32+ emitter with dynamic multi-DLL C ABI FFI (`extern "dll"` / `extern "C" from "dll"`, XMM float args/returns)
-- Static zero-libc Linux ELF64 backend (`--target linux`, SysV AMD64 ABI & raw syscall trampolines, verified executing on WSL Ubuntu)
-- Compound bitwise & modulo assignments (`%=`, `&=`, `|=`, `^=`)
-- Built-in zero-dependency LSP server (`pillc lsp`) with real-time `textDocument/publishDiagnostics`
-- Built-in generics (`Vec[T]`, `Option[T]`, `Result[T, E]`), user-defined generic `struct`/`enum`/`fn` monomorphization, named/reordered variant args, `?` error propagation, `effect`/`with`/`/ no_alloc`, staged `comptime { ... }`, `@size_of`/`@align_of`, `subscript`/`yield`, `f32`/`f64`, and 256-bit AVX2/FMA3 intrinsics
-- Standard library modules in [`stdlib/`](stdlib/): `std.core.arena`, `std.core.math`, `std.core.simd`, `std.core.sort`, `std.core.str`, `std.alloc.vec`, `std.alloc.hashmap`
+**Works today**
 
-### Next Up
-- **LSP & editor integration:** Add `hover`, `gotoDefinition`, and `documentSymbol` to `compiler/tooling/lsp.pill`, and wire `editors/vscode-pill/` to launch `pillc lsp`.
-- **More targets & optimizer passes:** ARM64 (AArch64) backend, Linux `pillc run` / dynamic ELF64 linking, interprocedural inlining, and loop-invariant code motion (LICM).
-- **Language & stdlib growth:** `for i in lo..hi` ranges, cross-platform `std.io.fs`, and formatted string/CLI helpers.
+- The compiler builds itself, and stages 2 and 3 are byte-identical. CI checks this on every change.
+- Windows PE32+ and static Linux ELF64 output, with no external linker or C library
+- Optimizer: constant folding, copy propagation, load/store forwarding, dead code removal, small-function inlining, tail calls to loops, linear-scan register allocation
+- Generics, `Option`, `Result` and `?`, effects and handlers, `/ no_alloc`, `comptime`, `subscript`/`yield`, `f32`/`f64`, AVX2 and FMA3 intrinsics
+- Exclusivity and move checking for `let`, `inout` and `sink`
+- C functions from DLLs, through `extern "dll"`
+- Language server with live error messages
+- [Standard library](stdlib/): arena, math, SIMD, sort, strings, I/O, `Vec` and `HashMap`
 
-### Running Tests
+Changes are listed in the [changelog](CHANGELOG.md).
+
+### Running the Tests
 
 ```powershell
 cd bootstrap
@@ -209,6 +239,12 @@ go test -count=1 -v ./...
 
 ---
 
+## Contributing
+
+Bug reports, slow programs and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md); report security problems as described in [SECURITY.md](SECURITY.md).
+
+---
+
 ## License
 
-Licensed under **Apache-2.0**.
+Licensed under [Apache-2.0](LICENSE).

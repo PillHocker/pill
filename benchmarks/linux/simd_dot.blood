@@ -1,0 +1,17 @@
+// benchmarks/linux/simd_dot.blood: 2,000 dot products of 16,384 i32 (Pill uses AVX2 intrinsics, the others plain loops)
+namespace app
+@inline(never) @overflow(wrap)
+pub fn dot(x: [i32], y: [i32]) -> i64 {
+    let s: i32 = 0
+    for i in 0..x.len() { s += x[i] * y[i] }
+    s.to_i64()
+}
+pub fn main() -> u8 {
+    let n: u64 = 16384
+    let x = Vec.with_capacity<i32>(n)
+    let y = Vec.with_capacity<i32>(n)
+    for i in 0..n { x.push(((i * 3 + 1) & 31).to_i32()); y.push(((i * 5 + 2) & 31).to_i32()) }
+    let acc: i64 = 0
+    for r in 0..2000u64 { acc += dot(x.view_of()[0..n.black_box()], y.view_of()[0..n.black_box()]) }
+    (acc % 251).to_u8()
+}

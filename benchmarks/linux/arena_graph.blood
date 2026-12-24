@@ -1,0 +1,26 @@
+// benchmarks/linux/arena_graph.blood: 10,240,000 hops through a 16,384-node graph
+namespace app
+@derive(Copy)
+pub struct Node { val: i64, next: u64, alt: u64, gen: i64 }
+pub fn walk(nodes: [Node]) -> i64 {
+    let mask: u64 = 16383
+    let acc: i64 = 0
+    for round in 0..20u64 { for s in 0..2000u64 {
+        let cur: u64 = (s * 37 + round) & mask
+        for h in 0..256u64 {
+            let v = nodes[cur].val
+            acc += v
+            cur = if v & 1 == 0 { nodes[cur].next } else { nodes[cur].alt }
+        }
+    } }
+    acc
+}
+pub fn main() -> u8 {
+    let n: u64 = 16384
+    let mask = n - 1
+    let nodes = Vec.with_capacity<Node>(n)
+    for i in 0..n {
+        nodes.push(Node { val: (i & 255).to_i64(), next: (i * 1103515245 + 12345) & mask, alt: (i * 214013 + 2531011) & mask, gen: i.to_i64() })
+    }
+    (walk(nodes.view_of()[0..n.black_box()]) % 251).to_u8()
+}

@@ -1,6 +1,10 @@
 // stdlib/alloc/vec.pill — Growable contiguous vectors (VecI64, VecI32, VecU8)
 // Zero GC; explicit deterministic memory cleanup.
 
+extern "C" fn GetProcessHeap() -> i64
+extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
+extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
+
 pub struct VecI64 {
     ptr: *mut i64,
     len: usize,

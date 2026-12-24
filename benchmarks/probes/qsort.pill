@@ -1,0 +1,40 @@
+// benchmarks/probes/qsort.pill: not used to tune the compiler; see README.md here
+extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut i64
+fn qs(a: *mut i64, lo: i64, hi: i64) -> i64 {
+    if lo >= hi { return 0 }
+    let p = a[usize((lo + hi) >> 1)]
+    var i = lo
+    var j = hi
+    while i <= j {
+        while a[usize(i)] < p { i += 1 }
+        while a[usize(j)] > p { j -= 1 }
+        if i <= j {
+            let t = a[usize(i)]
+            a[usize(i)] = a[usize(j)]
+            a[usize(j)] = t
+            i += 1
+            j -= 1
+        }
+    }
+    qs(a, lo, j)
+    qs(a, i, hi)
+    return 0
+}
+fn main() -> i32 {
+    let n: i64 = 1000000
+    let a = mmap(0, u64(n * 8), 3, 34, -1, 0)
+    var x: i64 = 88172645463325252
+    var i: i64 = 0
+    while i < n {
+        x = (x * 6364136 + 1013904223) & 1152921504606846975
+        a[usize(i)] = x
+        i += 1
+    }
+    qs(a, 0, n - 1)
+    i = 1
+    while i < n {
+        if a[usize(i - 1)] > a[usize(i)] { return 1 }
+        i += 1
+    }
+    return i32((a[0] ^ a[usize(n / 2)] ^ a[usize(n - 1)]) & 127)
+}

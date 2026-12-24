@@ -1,0 +1,21 @@
+// benchmarks/probes/mix.pill: not used to tune the compiler; see README.md here
+fn rotl(x: u64, k: u64) -> u64 { return (x << k) | (x >> (64 - k)) }
+fn main() -> i32 {
+    var a: u64 = 1
+    var b: u64 = 2
+    var c: u64 = 3
+    var d: u64 = 4
+    var i: i64 = 0
+    while i < 20000000 {
+        a = a + b
+        d = rotl(d ^ a, 32)
+        c = c + d
+        b = rotl(b ^ c, 24)
+        a = a + b
+        d = rotl(d ^ a, 16)
+        c = c + d
+        b = rotl(b ^ c, 63)
+        i += 1
+    }
+    return i32((a ^ b ^ c ^ d) & 127)
+}

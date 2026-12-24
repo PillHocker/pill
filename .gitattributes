@@ -1,0 +1,7 @@
+# LF everywhere: gofmt and the bootstrap hash depend on it.
+* text=auto eol=lf
+*.png binary
+# GitHub doesn't know Pill yet: borrow Rust's colours, but don't count it as Rust.
+*.pill linguist-language=Rust linguist-detectable=false
+benchmarks/blood_vs_pill.html linguist-generated
+benchmarks/results/*.json linguist-generated

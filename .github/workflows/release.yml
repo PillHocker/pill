@@ -1,0 +1,43 @@
+# Pushing a tag such as v0.3.0 creates a draft release. Someone still has to publish it.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: bootstrap/go.mod
+          cache: false
+      - name: Test suite
+        working-directory: bootstrap
+        run: go test -count=1 ./...
+      - name: Build and verify the bootstrap
+        run: ./.github/scripts/bootstrap.ps1 -Out pillc.exe
+      - name: The tag matches the compiler version
+        run: |
+          $version = "$(./pillc.exe version)".Split(" ")[1]
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "tag $env:GITHUB_REF_NAME does not match pillc $version"
+          }
+      - name: Package
+        run: |
+          $name = "pill-$env:GITHUB_REF_NAME-windows-x64"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item pillc.exe, README.md, LICENSE, CHANGELOG.md $name
+          Copy-Item stdlib, examples $name -Recurse
+          Compress-Archive $name "$name.zip"
+          "$((Get-FileHash "$name.zip").Hash.ToLower())  $name.zip" | Set-Content SHA256SUMS
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME (Get-Item pill-*.zip) SHA256SUMS --draft --verify-tag --generate-notes

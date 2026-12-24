@@ -1,0 +1,35 @@
+name: Bug report
+description: A crash, a wrong answer or a bad error message
+labels: [bug]
+body:
+  - type: textarea
+    id: program
+    attributes:
+      label: Smallest program that shows it
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command
+      placeholder: pillc build --target linux bug.pill
+    validations:
+      required: true
+  - type: dropdown
+    id: ast
+    attributes:
+      label: Does it also happen with --ast (the older backend)?
+      options: ["Yes", "No", "Not tried"]
+  - type: input
+    id: version
+    attributes:
+      label: Output of `pillc version`
+    validations:
+      required: true

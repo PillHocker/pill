@@ -481,7 +481,7 @@ fn main() -> i32 {
             out_str("mir_funcs: ")
             out_i64(i64(mod.funcs_len))
             out_str("\nmir_blocks: ")
-            out_i64(i64(mod.blocks_len))
+            out_i64(i64(mir_live_blocks(mod)))
             out_str("\nmir_insts: ")
             out_i64(i64(mod.insts_len))
             out_str("\nmir_folded: ")

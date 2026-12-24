@@ -1,0 +1,131 @@
+{
+ "versions": "AMD Ryzen 5 5500GT with Radeon Graphics \u00b7 blood 0.0.21 \u00b7 gcc 15.2.0 \u00b7 clang 21.1.8 \u00b7 go1.26.8",
+ "runs": 20,
+ "ms": {
+  "empty": {
+   "pill": 0.289,
+   "blood": 0.701,
+   "bloodwrap": 0.707,
+   "gcc": 0.703,
+   "clang": 0.685,
+   "go": 1.644
+  },
+  "fib": {
+   "pill": 81.543,
+   "blood": 138.275,
+   "bloodwrap": 89.563,
+   "gcc": 50.665,
+   "clang": 84.951,
+   "go": 157.859
+  },
+  "count_bytes": {
+   "pill": 4.482,
+   "blood": 43.066,
+   "bloodwrap": 16.812,
+   "gcc": 28.238,
+   "clang": 14.934,
+   "go": 70.352
+  },
+  "arena_graph": {
+   "pill": 57.85,
+   "blood": 68.082,
+   "bloodwrap": 68.347,
+   "gcc": 68.269,
+   "clang": 80.01,
+   "go": 55.855
+  },
+  "mat_loop": {
+   "pill": 6.636,
+   "blood": 8.71,
+   "bloodwrap": 2.385,
+   "gcc": 4.565,
+   "clang": 2.325,
+   "go": 14.195
+  },
+  "simd_dot": {
+   "pill": 2.316,
+   "blood": 2.785,
+   "bloodwrap": 2.776,
+   "gcc": 2.708,
+   "clang": 2.754,
+   "go": 17.438
+  },
+  "http_parse": {
+   "pill": 27.561,
+   "blood": 43.824,
+   "bloodwrap": 34.295,
+   "gcc": 36.88,
+   "clang": 29.285,
+   "go": 43.877
+  },
+  "fib_xor": {
+   "pill": 97.343,
+   "blood": 138.033,
+   "bloodwrap": 90.993,
+   "gcc": 51.541,
+   "clang": 85.014,
+   "go": 155.703
+  },
+  "count_bytes_lt11": {
+   "pill": 4.469,
+   "blood": 43.67,
+   "bloodwrap": 20.941,
+   "gcc": 28.952,
+   "clang": 19.521,
+   "go": 70.591
+  },
+  "count_bytes_two": {
+   "pill": 75.998,
+   "blood": 52.866,
+   "bloodwrap": 17.897,
+   "gcc": 28.671,
+   "clang": 15.995,
+   "go": 80.834
+  }
+ },
+ "probes": {
+  "collatz": {
+   "pill": 81.14,
+   "gcc": 33.507,
+   "clang": 27.414
+  },
+  "mandel": {
+   "pill": 50.025,
+   "gcc": 14.396,
+   "clang": 14.418
+  },
+  "mix": {
+   "pill": 82.233,
+   "gcc": 55.974,
+   "clang": 56.052
+  },
+  "nqueens": {
+   "pill": 5.433,
+   "gcc": 5.19,
+   "clang": 5.034
+  },
+  "qsort": {
+   "pill": 20.654,
+   "gcc": 17.44,
+   "clang": 15.155
+  },
+  "saxpy": {
+   "pill": 81.286,
+   "gcc": 8.961,
+   "clang": 8.433
+  },
+  "sieve": {
+   "pill": 34.567,
+   "gcc": 27.725,
+   "clang": 23.607
+  },
+  "structs": {
+   "pill": 83.23,
+   "gcc": 8.971,
+   "clang": 8.199
+  }
+ },
+ "wrong": [
+  "mandel"
+ ]
+}

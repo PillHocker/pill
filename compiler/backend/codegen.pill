@@ -861,7 +861,15 @@ fn cg_emit_stmt(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, sid: i32,
                 if signed { cb_cqo(inout cg.cb); cb_idiv_r(inout cg.cb, REG_RCX()) }
                 else { cb_mov_ri64(inout cg.cb, REG_RDX(), 0); cb_div_r(inout cg.cb, REG_RCX()) }
                 cb_mov_rr(inout cg.cb, treg, REG_RAX())
-            }
+            } else if s.b == TK_PERCENTEQ() {
+                cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+                cb_mov_rr(inout cg.cb, REG_RAX(), treg)
+                if signed { cb_cqo(inout cg.cb); cb_idiv_r(inout cg.cb, REG_RCX()) }
+                else { cb_mov_ri64(inout cg.cb, REG_RDX(), 0); cb_div_r(inout cg.cb, REG_RCX()) }
+                cb_mov_rr(inout cg.cb, treg, REG_RDX())
+            } else if s.b == TK_AMPEQ() { cb_and_rr(inout cg.cb, treg, REG_RAX()) }
+            else if s.b == TK_PIPEEQ() { cb_or_rr(inout cg.cb, treg, REG_RAX()) }
+            else if s.b == TK_CARETEQ() { cb_xor_rr(inout cg.cb, treg, REG_RAX()) }
             return
         }
         let saved = cg.stack_cur

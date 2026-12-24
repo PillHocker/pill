@@ -1,0 +1,2 @@
+// benchmarks/linux/empty.pill: process startup only
+fn main() -> i32 { return 0 }

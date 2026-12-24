@@ -1,0 +1,16 @@
+// benchmarks/linux/count_bytes_lt11.blood: count_bytes with '< 11' instead of '== 10'; same answer on this data
+namespace app
+@inline(never)
+pub fn count_nl(b: [u8]) -> i64 {
+    let c: i64 = 0
+    for x in b { if x < 11 { c += 1 } }
+    c
+}
+pub fn main() -> u8 {
+    let n: u64 = 4194304
+    let v = Vec.with_capacity<u8>(n)
+    for i in 0..n { v.push(if i % 64 == 63 { 10u8 } else { 97u8 }) }
+    let t: i64 = 0
+    for r in 0..32u64 { t += count_nl(v.view_of()[0..n.black_box()]) }
+    (t % 251).to_u8()
+}

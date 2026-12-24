@@ -444,6 +444,17 @@ pub fn cb_xor_ri(cb: inout CodeBuf, r: i32, imm: i32) {
     cb_emit32(inout cb, u32(i64(imm) & 0xFFFFFFFF))
 }
 
+// adc / sbb r64, imm8
+pub fn cb_adc_ri8(cb: inout CodeBuf, r: i32, imm: i32) {
+    cb_emit3(inout cb, x64_rex(1, 0, 0, (r >> 3) & 1), 0x83, x64_modrm(3, 2, r))
+    cb_emit(inout cb, u8(i64(imm) & 0xFF))
+}
+
+pub fn cb_sbb_ri8(cb: inout CodeBuf, r: i32, imm: i32) {
+    cb_emit3(inout cb, x64_rex(1, 0, 0, (r >> 3) & 1), 0x83, x64_modrm(3, 3, r))
+    cb_emit(inout cb, u8(i64(imm) & 0xFF))
+}
+
 pub fn cb_add_ri(cb: inout CodeBuf, r: i32, imm: i32) {
     if imm == 0 {
         return
@@ -884,6 +895,19 @@ pub fn cb_vmovdqu_store_disp(cb: inout CodeBuf, base: i32, disp: i32, src: i32) 
 pub fn cb_vpcmpeqb_rm(cb: inout CodeBuf, dst: i32, src: i32, base: i32, disp: i32) {
     cb_vex3(inout cb, 1, 1, 0, 1, src, (dst >> 3) & 1, 0, (base >> 3) & 1)
     cb_emit(inout cb, 0x74)
+    cb_emit_mem_disp(inout cb, dst, base, disp)
+}
+
+// vpminub / vpmaxub ymm[dst], ymm[src], [base + disp] (unsigned byte min / max)
+pub fn cb_vpminub_rm(cb: inout CodeBuf, dst: i32, src: i32, base: i32, disp: i32) {
+    cb_vex3(inout cb, 1, 1, 0, 1, src, (dst >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0xDA)
+    cb_emit_mem_disp(inout cb, dst, base, disp)
+}
+
+pub fn cb_vpmaxub_rm(cb: inout CodeBuf, dst: i32, src: i32, base: i32, disp: i32) {
+    cb_vex3(inout cb, 1, 1, 0, 1, src, (dst >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0xDE)
     cb_emit_mem_disp(inout cb, dst, base, disp)
 }
 

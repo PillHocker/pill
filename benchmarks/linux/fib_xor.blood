@@ -1,0 +1,5 @@
+// benchmarks/linux/fib_xor.blood: fib(38) with one extra xor; checks that a fib win is not one matched code shape
+namespace app
+pub fn fib(n: i64) -> i64 { if n < 2 { n } else { (fib(n - 1) ^ 1) + fib(n - 2) } }
+pub fn main() -> u8 { let n: i64 = 38
+    (fib(n.black_box()) % 251).to_u8() }

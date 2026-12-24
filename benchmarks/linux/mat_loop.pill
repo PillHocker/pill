@@ -1,0 +1,21 @@
+// benchmarks/linux/mat_loop.pill: 200 x 256 x 256 integer multiply-accumulate
+
+fn main() -> i32 {
+    var acc: i64 = 0
+    var r: i64 = 0
+    while r < 200 {
+        var i: i64 = 0
+        while i < 256 {
+            var j: i64 = 0
+            while j < 256 {
+                let a = (i * 3 + r) & 127
+                let b = (j * 5 + r) & 127
+                acc += a * b + (a ^ b)
+                j += 1
+            }
+            i += 1
+        }
+        r += 1
+    }
+    return i32(acc % 251)
+}

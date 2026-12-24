@@ -1,0 +1,49 @@
+// benchmarks/linux/simd_dot.pill: 2,000 dot products of 16,384 i32 (Pill uses AVX2 intrinsics, the others plain loops)
+extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8
+fn GetProcessHeap() -> i64 { return 0 }
+fn HeapAlloc(h: i64, f: u32, n: u64) -> *mut u8 { return mmap(0, n, 3, 34, -1, 0) }
+fn HeapFree(h: i64, f: u32, p: *mut u8) -> i32 { return 1 }
+
+fn dot_round(xs: *mut i32, ys: *mut i32, n: usize) -> i64 {
+    var xp = xs
+    var yp = ys
+    var i: usize = 0
+    avx2_zero(0)
+    while i < n {
+        avx2_load_i32x8(xp, 1)
+        avx2_load_i32x8(yp, 2)
+        avx2_mul_i32x8(1, 1, 2)
+        avx2_add_i32x8(0, 0, 1)
+        xp = ((xp as usize) + 32) as *mut i32
+        yp = ((yp as usize) + 32) as *mut i32
+        i += 8
+    }
+    let sum = avx2_hsum_i32x8(0)
+    avx2_zeroupper()
+    return sum
+}
+
+fn main() -> i32 {
+    let n: usize = 16384
+    let heap = GetProcessHeap()
+    let xs = HeapAlloc(heap, 0, u64(n * 4)) as *mut i32
+    let ys = HeapAlloc(heap, 0, u64(n * 4)) as *mut i32
+
+    var i: usize = 0
+    while i < n {
+        xs[i] = i32((i * 3 + 1) & 31)
+        ys[i] = i32((i * 5 + 2) & 31)
+        i += 1
+    }
+
+    var acc: i64 = 0
+    var r: i64 = 0
+    while r < 2000 {
+        acc += dot_round(xs, ys, n)
+        r += 1
+    }
+
+    HeapFree(heap, 0, xs as *mut u8)
+    HeapFree(heap, 0, ys as *mut u8)
+    return i32(acc % 251)
+}

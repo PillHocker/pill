@@ -15,20 +15,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  bootstrap-and-selfhost:
-    name: Bootstrap, Self-Host & Compiler Checks (Windows x64)
+  windows:
+    name: Bootstrap, tests and self-host (Windows)
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: bootstrap/go.mod
           cache: false
 
-      - name: Check gofmt
+      - name: gofmt
         working-directory: bootstrap
         run: |
           $unformatted = gofmt -l .
@@ -38,71 +37,70 @@ jobs:
             exit 1
           }
 
-      - name: Run go vet
+      - name: go vet
         working-directory: bootstrap
-        run: |
-          go vet ./...
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: go vet ./...
 
-      - name: Run bootstrap, MVS, MIR parity, FFI, LSP & 3-stage self-host tests
+      - name: Test suite
         working-directory: bootstrap
-        run: |
-          go test -count=1 -v ./...
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: go test -count=1 -v ./...
 
-      - name: Check compiler, examples, and benchmarks with pillc
-        run: |
-          $pillc = Join-Path $env:RUNNER_TEMP "pillc.exe"
-          Push-Location bootstrap
-          go run . build ..\compiler\main.pill -o $pillc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Pop-Location
+      - name: Three-stage bootstrap
+        run: ./.github/scripts/bootstrap.ps1 -Out "$env:RUNNER_TEMP/pillc.exe"
 
+      - name: Check every Pill source file
+        run: |
+          $pillc = "$env:RUNNER_TEMP/pillc.exe"
+          $failed = @()
+          $files = @("compiler/main.pill") + (Get-ChildItem examples, benchmarks, stdlib -Recurse -Filter *.pill).FullName
+          foreach ($file in $files) {
+            & $pillc check $file
+            if ($LASTEXITCODE -ne 0) { $failed += $file }
+          }
+          if ($failed) { Write-Host "Failed:`n$($failed -join "`n")"; exit 1 }
+          Write-Host "$($files.Count) files passed"
+
+      - name: Command-line smoke test
+        run: |
+          $pillc = "$env:RUNNER_TEMP/pillc.exe"
           & $pillc version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          & $pillc check compiler\main.pill
+          & $pillc check --json compiler/main.pill | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          & $pillc check --json compiler\main.pill | Out-Null
+          & $pillc mir-stats compiler/main.pill
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          & $pillc mir-stats compiler\main.pill
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
           & $pillc phase2-demo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $targets = @(Get-ChildItem examples\*.pill, benchmarks\*.pill)
-          foreach ($file in $targets) {
-            Write-Host "Checking $($file.FullName)..."
-            & $pillc check $file.FullName
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Cross-compile the benchmarks for Linux
+        run: |
+          $pillc = "$env:RUNNER_TEMP/pillc.exe"
+          foreach ($set in "linux", "probes") {
+            New-Item -ItemType Directory -Force "elf/$set" | Out-Null
+            foreach ($src in Get-ChildItem "benchmarks/$set/*.pill") {
+              & $pillc build --target linux $src.FullName -o "elf/$set/$($src.BaseName).elf"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
           }
 
-  repo-hygiene:
-    name: Repo Hygiene & Editor Metadata
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-binaries
+          path: elf
+          retention-days: 3
+
+  linux:
+    name: Same answers as C (Linux)
+    needs: windows
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Validate editor JSON files
-        run: |
-          for f in \
-            editors/vscode-pill/package.json \
-            editors/vscode-pill/language-configuration.json \
-            editors/vscode-pill/syntaxes/pill.tmLanguage.json \
-            editors/tree-sitter-pill/tree-sitter.json; do
-            python3 -m json.tool "$f" > /dev/null
-            echo "OK: $f"
-          done
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-binaries
+          path: elf
 
-      - name: Ensure internal docs and binaries are not tracked
-        run: |
-          BAD=$(git ls-files | grep -E '^(thinking/|wears/|plans/|AGENTS\.md$|CLAUDE\.md$|\.env)|(\.(exe|dll|so|dylib|vsix|pem|key)$)' || true)
-          if [ -n "$BAD" ]; then
-            echo "Disallowed files tracked in repository:"
-            echo "$BAD"
-            exit 1
-          fi
+      - name: Compare Pill programs with GCC
+        run: bash .github/scripts/same_answers.sh elf

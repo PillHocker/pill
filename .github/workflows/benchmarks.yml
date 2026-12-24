@@ -1,0 +1,64 @@
+# Shared runners are noisy, so this reports numbers and never fails on speed.
+name: Benchmarks
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Linux binaries
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: bootstrap/go.mod
+          cache: false
+      - run: ./.github/scripts/bootstrap.ps1 -Out "$env:RUNNER_TEMP/pillc.exe"
+      - name: Cross-compile
+        run: |
+          New-Item -ItemType Directory -Force elf/probes | Out-Null
+          foreach ($src in Get-ChildItem benchmarks/linux/*.pill) {
+            & "$env:RUNNER_TEMP/pillc.exe" build --target linux $src.FullName -o "elf/$($src.BaseName).pill.elf"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          foreach ($src in Get-ChildItem benchmarks/probes/*.pill) {
+            & "$env:RUNNER_TEMP/pillc.exe" build --target linux $src.FullName -o "elf/probes/$($src.BaseName).pill.elf"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-binaries
+          path: elf
+          retention-days: 3
+
+  run:
+    name: Pill, GCC, Clang and Go
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: benchmark-binaries
+          path: elf
+      - name: Measure
+        run: |
+          set -o pipefail
+          python3 benchmarks/linux/bench.py --no-blood --pill-dir elf --probe-src benchmarks/probes --json results.json | tee table.txt
+          { echo '```'; cat table.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-results
+          path: results.json
