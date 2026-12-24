@@ -1,0 +1,133 @@
+// stdlib/core/arena.pill — Zero-GC bump Arena & generational Handle[T]
+// Solves graph/DOM/ECS ownership cleanly under Mutable Value Semantics:
+//   - O(1) allocation & O(1) reset
+//   - Generational handles catch use-after-free statically/dynamically without lifetimes
+
+extern "C" fn GetProcessHeap() -> i64
+extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
+extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
+
+pub struct Arena {
+    base: *mut u8,
+    offset: usize,
+    cap: usize,
+}
+
+pub fn arena_new(capacity: usize) -> Arena {
+    let heap = GetProcessHeap()
+    var cap = capacity
+    if cap < 64 { cap = 64 }
+    return Arena {
+        base: HeapAlloc(heap, 8, u64(cap)),
+        offset: 0,
+        cap: cap,
+    }
+}
+
+pub fn arena_alloc_aligned(a: inout Arena, size: usize, align: usize) -> *mut u8 {
+    var mask: usize = 0
+    if align > 1 { mask = align - 1 }
+    let aligned = (a.offset + mask) & (usize(0) - align)
+    if aligned + size > a.cap {
+        return 0 as *mut u8
+    }
+    let ptr = ((a.base as usize) + aligned) as *mut u8
+    a.offset = aligned + size
+    return ptr
+}
+
+pub fn arena_reset(a: inout Arena) {
+    a.offset = 0
+}
+
+pub fn arena_destroy(a: inout Arena) {
+    if (a.base as usize) != 0 {
+        HeapFree(GetProcessHeap(), 0, a.base)
+        a.base = 0 as *mut u8
+    }
+    a.offset = 0
+    a.cap = 0
+}
+
+// Generational handle (64-bit value: 32-bit slot index + 32-bit generation)
+pub struct Handle {
+    idx: u32,
+    gen: u32,
+}
+
+// Slot pool for generational i64 nodes (zero GC, zero lifetimes, O(1) validation)
+pub struct SlotEntryI64 {
+    val: i64,
+    gen: u32,
+    alive: u32,
+}
+
+pub struct HandlePoolI64 {
+    slots: *mut SlotEntryI64,
+    len: usize,
+    cap: usize,
+}
+
+pub fn pool_i64_new(cap: usize) -> HandlePoolI64 {
+    let heap = GetProcessHeap()
+    var c = cap
+    if c < 16 { c = 16 }
+    // sizeof(SlotEntryI64) = 16 bytes
+    return HandlePoolI64 {
+        slots: HeapAlloc(heap, 8, u64(c * 16)) as *mut SlotEntryI64,
+        len: 0,
+        cap: c,
+    }
+}
+
+pub fn pool_i64_insert(p: inout HandlePoolI64, val: i64) -> Handle {
+    // Reuse a dead slot if one exists (bumping its generation)
+    var i: usize = 0
+    while i < p.len {
+        if p.slots[i].alive == 0 {
+            let ng = p.slots[i].gen + 1
+            p.slots[i] = SlotEntryI64 { val: val, gen: ng, alive: 1 }
+            return Handle { idx: u32(i), gen: ng }
+        }
+        i += 1
+    }
+    if p.len >= p.cap {
+        return Handle { idx: 0, gen: 0 }
+    }
+    let idx = p.len
+    p.slots[idx] = SlotEntryI64 { val: val, gen: 1, alive: 1 }
+    p.len += 1
+    return Handle { idx: u32(idx), gen: 1 }
+}
+
+pub fn pool_i64_is_valid(p: let HandlePoolI64, h: Handle) -> bool {
+    if h.gen == 0 or usize(h.idx) >= p.len {
+        return false
+    }
+    let s = p.slots[usize(h.idx)]
+    return s.alive != 0 and s.gen == h.gen
+}
+
+pub fn pool_i64_get(p: let HandlePoolI64, h: Handle) -> i64 {
+    if not pool_i64_is_valid(p, h) {
+        return 0
+    }
+    return p.slots[usize(h.idx)].val
+}
+
+pub fn pool_i64_remove(p: inout HandlePoolI64, h: Handle) -> bool {
+    if not pool_i64_is_valid(p, h) {
+        return false
+    }
+    p.slots[usize(h.idx)].alive = 0
+    return true
+}
+
+pub fn pool_i64_destroy(p: inout HandlePoolI64) {
+    if (p.slots as usize) != 0 {
+        HeapFree(GetProcessHeap(), 0, p.slots as *mut u8)
+        p.slots = 0 as *mut SlotEntryI64
+    }
+    p.len = 0
+    p.cap = 0
+}

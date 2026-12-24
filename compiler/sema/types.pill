@@ -1,0 +1,2394 @@
+// compiler/sema/types.pill — Symbol tables, layout calculation, and bidirectional type checker
+
+// TypeKind constants
+pub fn TY_VOID() -> i32   { return 0 }
+pub fn TY_BOOL() -> i32   { return 1 }
+pub fn TY_INT() -> i32    { return 2 }
+pub fn TY_PTR() -> i32    { return 3 }
+pub fn TY_SLICE() -> i32  { return 4 }
+pub fn TY_STRUCT() -> i32 { return 5 }
+pub fn TY_ENUM() -> i32   { return 6 }
+pub fn TY_ERROR() -> i32  { return 7 }
+pub fn TY_FLOAT() -> i32  { return 8 }
+
+// Fixed primitive TypeId indices
+pub fn TID_VOID() -> i32  { return 0 }
+pub fn TID_BOOL() -> i32  { return 1 }
+pub fn TID_I8() -> i32    { return 2 }
+pub fn TID_I16() -> i32   { return 3 }
+pub fn TID_I32() -> i32   { return 4 }
+pub fn TID_I64() -> i32   { return 5 }
+pub fn TID_U8() -> i32    { return 6 }
+pub fn TID_U16() -> i32   { return 7 }
+pub fn TID_U32() -> i32   { return 8 }
+pub fn TID_U64() -> i32   { return 9 }
+pub fn TID_USIZE() -> i32 { return 10 }
+pub fn TID_ISIZE() -> i32 { return 11 }
+pub fn TID_ERROR() -> i32 { return 12 }
+pub fn TID_F32() -> i32   { return 13 }
+pub fn TID_F64() -> i32   { return 14 }
+
+// sizeof(TypeEntry) = 24 bytes (6 * i32)
+pub struct TypeEntry {
+    kind: i32,
+    size: i32,
+    align: i32,
+    signed_or_mut: i32, // signed for TY_INT, mutable for TY_PTR
+    elem_or_sym: i32,   // elem tid for PTR/SLICE; struct_id/enum_id for STRUCT/ENUM
+    pad: i32,
+}
+
+// sizeof(FieldEntry) = 24 bytes
+pub struct FieldEntry {
+    name: [u8],
+    ty_id: i32,
+    offset: i32,
+}
+
+// sizeof(StructEntry) = 32 bytes
+pub struct StructEntry {
+    name: [u8],
+    fields_start: i32,
+    fields_count: i32,
+    ty_id: i32,
+    decl_id: i32,
+}
+
+// sizeof(VariantEntry) = 32 bytes
+pub struct VariantEntry {
+    name: [u8],
+    enum_id: i32,
+    tag: i32,
+    types_start: i32,
+    types_count: i32,
+}
+
+// sizeof(EnumEntry) = 32 bytes
+pub struct EnumEntry {
+    name: [u8],
+    vars_start: i32,
+    vars_count: i32,
+    ty_id: i32,
+    decl_id: i32,
+}
+
+// sizeof(ParamEntry) = 24 bytes
+pub struct ParamEntry {
+    name: [u8],
+    mode: i32,
+    ty_id: i32,
+}
+
+// sizeof(FnEntry) = 40 bytes
+pub struct FnEntry {
+    name: [u8],
+    params_start: i32,
+    params_count: i32,
+    ret_ty_id: i32,
+    is_extern: i32,
+    decl_id: i32,
+    pad: i32,
+}
+
+// sizeof(LocalEntry) = 32 bytes
+pub struct LocalEntry {
+    name: [u8],
+    ty_id: i32,
+    is_mut: i32,
+    scope_depth: i32,
+    is_param: i32,
+}
+
+// sizeof(EffectEntry) = 24 bytes (16 + 2 * i32)
+pub struct EffectEntry {
+    name: [u8],
+    ops_start: i32,
+    ops_count: i32,
+}
+
+// sizeof(EffectOpEntry) = 40 bytes (16 + 6 * i32)
+pub struct EffectOpEntry {
+    name: [u8],
+    eff_id: i32,
+    op_idx: i32,
+    params_start: i32,
+    params_count: i32,
+    ret_ty_id: i32,
+    pad: i32,
+}
+
+// sizeof(GenDecl) = 40 bytes (16 + 6 * i32)
+pub struct GenDecl {
+    name: [u8],
+    kind: i32,          // NK_STRUCT, NK_ENUM, or NK_GENERIC_FN
+    decl_id: i32,       // NK_STRUCT / NK_ENUM / NK_FN (inner fn for generic fn)
+    tparams_start: i32,
+    tparams_count: i32,
+    pad: i32,
+    pad2: i32,
+}
+
+pub struct TypeEnv {
+    types: *mut TypeEntry,
+    types_len: usize,
+    types_cap: usize,
+
+    fields: *mut FieldEntry,
+    fields_len: usize,
+    fields_cap: usize,
+
+    structs: *mut StructEntry,
+    structs_len: usize,
+    structs_cap: usize,
+
+    variants: *mut VariantEntry,
+    variants_len: usize,
+    variants_cap: usize,
+
+    enums: *mut EnumEntry,
+    enums_len: usize,
+    enums_cap: usize,
+
+    var_tys: IntPool,
+    var_field_names: ArgList,
+
+    params: *mut ParamEntry,
+    params_len: usize,
+    params_cap: usize,
+
+    funcs: *mut FnEntry,
+    funcs_len: usize,
+    funcs_cap: usize,
+    fn_dlls: ArgList,
+
+    locals: *mut LocalEntry,
+    locals_len: usize,
+    locals_cap: usize,
+
+    effects: *mut EffectEntry,
+    effects_len: usize,
+    effects_cap: usize,
+
+    eff_ops: *mut EffectOpEntry,
+    eff_ops_len: usize,
+    eff_ops_cap: usize,
+
+    gen_decls: *mut GenDecl,
+    gen_decls_len: usize,
+    gen_decls_cap: usize,
+
+    subscripts: IntPool,
+
+    subst_names: ArgList,
+    subst_tids: IntPool,
+
+    scope_depth: i32,
+    cur_ret_ty: i32,
+    loop_depth: i32,
+    checked_fns: i32,
+}
+
+pub fn ty_env_new() -> TypeEnv {
+    var env = TypeEnv {
+        types: mem_alloc(usize(128 * 24)) as *mut TypeEntry,
+        types_len: 0,
+        types_cap: 128,
+
+        fields: mem_alloc(usize(128 * 24)) as *mut FieldEntry,
+        fields_len: 0,
+        fields_cap: 128,
+
+        structs: mem_alloc(usize(64 * 32)) as *mut StructEntry,
+        structs_len: 0,
+        structs_cap: 64,
+
+        variants: mem_alloc(usize(128 * 32)) as *mut VariantEntry,
+        variants_len: 0,
+        variants_cap: 128,
+
+        enums: mem_alloc(usize(64 * 32)) as *mut EnumEntry,
+        enums_len: 0,
+        enums_cap: 64,
+
+        var_tys: intpool_new(128),
+        var_field_names: ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 },
+
+        params: mem_alloc(usize(256 * 24)) as *mut ParamEntry,
+        params_len: 0,
+        params_cap: 256,
+
+        funcs: mem_alloc(usize(128 * 40)) as *mut FnEntry,
+        funcs_len: 0,
+        funcs_cap: 128,
+        fn_dlls: ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 },
+
+        locals: mem_alloc(usize(256 * 32)) as *mut LocalEntry,
+        locals_len: 0,
+        locals_cap: 256,
+
+        effects: mem_alloc(usize(16 * 24)) as *mut EffectEntry,
+        effects_len: 0,
+        effects_cap: 16,
+
+        eff_ops: mem_alloc(usize(64 * 40)) as *mut EffectOpEntry,
+        eff_ops_len: 0,
+        eff_ops_cap: 64,
+
+        gen_decls: mem_alloc(usize(32 * 40)) as *mut GenDecl,
+        gen_decls_len: 0,
+        gen_decls_cap: 32,
+
+        subscripts: intpool_new(16),
+
+        subst_names: ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 },
+        subst_tids: intpool_new(16),
+
+        scope_depth: 0,
+        cur_ret_ty: 0,
+        loop_depth: 0,
+        checked_fns: 0,
+    }
+    // Seed primitive types in exact TID_* order
+    ty_add_type(inout env, TypeEntry { kind: TY_VOID(), size: 0, align: 1, signed_or_mut: 0, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_BOOL(), size: 1, align: 1, signed_or_mut: 0, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_INT(), size: 1, align: 1, signed_or_mut: 1, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_INT(), size: 2, align: 2, signed_or_mut: 1, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_INT(), size: 4, align: 4, signed_or_mut: 1, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_INT(), size: 8, align: 8, signed_or_mut: 1, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_INT(), size: 1, align: 1, signed_or_mut: 0, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_INT(), size: 2, align: 2, signed_or_mut: 0, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_INT(), size: 4, align: 4, signed_or_mut: 0, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_INT(), size: 8, align: 8, signed_or_mut: 0, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_INT(), size: 8, align: 8, signed_or_mut: 0, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_INT(), size: 8, align: 8, signed_or_mut: 1, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_ERROR(), size: 0, align: 1, signed_or_mut: 0, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_FLOAT(), size: 4, align: 4, signed_or_mut: 1, elem_or_sym: 0, pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_FLOAT(), size: 8, align: 8, signed_or_mut: 1, elem_or_sym: 0, pad: 0 })
+    return env
+}
+
+pub fn ty_add_type(env: inout TypeEnv, te: TypeEntry) -> i32 {
+    if env.types_len >= env.types_cap {
+        let ncap = env.types_cap * 2
+        let np = mem_alloc(ncap * 24) as *mut TypeEntry
+        mem_copy(np as *mut u8, env.types as *u8, env.types_len * 24)
+        mem_free(env.types as *mut u8)
+        env.types = np
+        env.types_cap = ncap
+    }
+    let id = i32(env.types_len)
+    env.types[env.types_len] = te
+    env.types_len += 1
+    return id
+}
+
+fn ty_add_field(env: inout TypeEnv, fe: FieldEntry) {
+    if env.fields_len >= env.fields_cap {
+        let ncap = env.fields_cap * 2
+        let np = mem_alloc(ncap * 24) as *mut FieldEntry
+        mem_copy(np as *mut u8, env.fields as *u8, env.fields_len * 24)
+        mem_free(env.fields as *mut u8)
+        env.fields = np
+        env.fields_cap = ncap
+    }
+    env.fields[env.fields_len] = fe
+    env.fields_len += 1
+}
+
+fn ty_add_struct(env: inout TypeEnv, se: StructEntry) -> i32 {
+    if env.structs_len >= env.structs_cap {
+        let ncap = env.structs_cap * 2
+        let np = mem_alloc(ncap * 32) as *mut StructEntry
+        mem_copy(np as *mut u8, env.structs as *u8, env.structs_len * 32)
+        mem_free(env.structs as *mut u8)
+        env.structs = np
+        env.structs_cap = ncap
+    }
+    let id = i32(env.structs_len)
+    env.structs[env.structs_len] = se
+    env.structs_len += 1
+    return id
+}
+
+fn ty_add_variant(env: inout TypeEnv, ve: VariantEntry) -> i32 {
+    if env.variants_len >= env.variants_cap {
+        let ncap = env.variants_cap * 2
+        let np = mem_alloc(ncap * 32) as *mut VariantEntry
+        mem_copy(np as *mut u8, env.variants as *u8, env.variants_len * 32)
+        mem_free(env.variants as *mut u8)
+        env.variants = np
+        env.variants_cap = ncap
+    }
+    let id = i32(env.variants_len)
+    env.variants[env.variants_len] = ve
+    env.variants_len += 1
+    return id
+}
+
+fn ty_add_enum(env: inout TypeEnv, ee: EnumEntry) -> i32 {
+    if env.enums_len >= env.enums_cap {
+        let ncap = env.enums_cap * 2
+        let np = mem_alloc(ncap * 32) as *mut EnumEntry
+        mem_copy(np as *mut u8, env.enums as *u8, env.enums_len * 32)
+        mem_free(env.enums as *mut u8)
+        env.enums = np
+        env.enums_cap = ncap
+    }
+    let id = i32(env.enums_len)
+    env.enums[env.enums_len] = ee
+    env.enums_len += 1
+    return id
+}
+
+fn ty_add_param(env: inout TypeEnv, pe: ParamEntry) {
+    if env.params_len >= env.params_cap {
+        let ncap = env.params_cap * 2
+        let np = mem_alloc(ncap * 24) as *mut ParamEntry
+        mem_copy(np as *mut u8, env.params as *u8, env.params_len * 24)
+        mem_free(env.params as *mut u8)
+        env.params = np
+        env.params_cap = ncap
+    }
+    env.params[env.params_len] = pe
+    env.params_len += 1
+}
+
+fn ty_add_fn(env: inout TypeEnv, fe: FnEntry) -> i32 {
+    if env.funcs_len >= env.funcs_cap {
+        let ncap = env.funcs_cap * 2
+        let np = mem_alloc(ncap * 40) as *mut FnEntry
+        mem_copy(np as *mut u8, env.funcs as *u8, env.funcs_len * 40)
+        mem_free(env.funcs as *mut u8)
+        env.funcs = np
+        env.funcs_cap = ncap
+    }
+    let id = i32(env.funcs_len)
+    env.funcs[env.funcs_len] = fe
+    env.funcs_len += 1
+    arglist_push(inout env.fn_dlls, "")
+    return id
+}
+
+pub fn ty_fn_dll(env: let TypeEnv, fidx: i32) -> [u8] {
+    if fidx >= 0 and usize(fidx) < env.fn_dlls.len {
+        let d = env.fn_dlls.ptr[usize(fidx)]
+        if d.len > 0 {
+            return d
+        }
+    }
+    return "kernel32.dll"
+}
+
+fn ty_push_local(env: inout TypeEnv, name: [u8], ty_id: i32, is_mut: i32, is_param: i32) -> i32 {
+    if env.locals_len >= env.locals_cap {
+        let ncap = env.locals_cap * 2
+        let np = mem_alloc(ncap * 32) as *mut LocalEntry
+        mem_copy(np as *mut u8, env.locals as *u8, env.locals_len * 32)
+        mem_free(env.locals as *mut u8)
+        env.locals = np
+        env.locals_cap = ncap
+    }
+    let id = i32(env.locals_len)
+    env.locals[env.locals_len] = LocalEntry {
+        name: name, ty_id: ty_id, is_mut: is_mut,
+        scope_depth: env.scope_depth, is_param: is_param,
+    }
+    env.locals_len += 1
+    return id
+}
+
+fn ty_pop_scope(env: inout TypeEnv) {
+    while env.locals_len > 0 and env.locals[env.locals_len - 1].scope_depth == env.scope_depth {
+        env.locals_len -= 1
+    }
+    env.scope_depth -= 1
+}
+
+pub fn ty_lookup_local(env: let TypeEnv, name: [u8]) -> i32 {
+    var i = isize(env.locals_len) - 1
+    while i >= 0 {
+        if bytes_eq(env.locals[usize(i)].name, name) {
+            return i32(i)
+        }
+        i -= 1
+    }
+    return -1
+}
+
+pub fn ty_lookup_prim(name: [u8]) -> i32 {
+    if bytes_eq(name, "void") { return TID_VOID() }
+    if bytes_eq(name, "bool") { return TID_BOOL() }
+    if bytes_eq(name, "i8") { return TID_I8() }
+    if bytes_eq(name, "i16") { return TID_I16() }
+    if bytes_eq(name, "i32") { return TID_I32() }
+    if bytes_eq(name, "i64") { return TID_I64() }
+    if bytes_eq(name, "u8") { return TID_U8() }
+    if bytes_eq(name, "u16") { return TID_U16() }
+    if bytes_eq(name, "u32") { return TID_U32() }
+    if bytes_eq(name, "u64") { return TID_U64() }
+    if bytes_eq(name, "usize") { return TID_USIZE() }
+    if bytes_eq(name, "isize") { return TID_ISIZE() }
+    if bytes_eq(name, "f32") { return TID_F32() }
+    if bytes_eq(name, "f64") { return TID_F64() }
+    return -1
+}
+
+pub fn ty_find_struct(env: let TypeEnv, name: [u8]) -> i32 {
+    var i: usize = 0
+    while i < env.structs_len {
+        if bytes_eq(env.structs[i].name, name) {
+            return i32(i)
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub fn ty_find_enum(env: let TypeEnv, name: [u8]) -> i32 {
+    var i: usize = 0
+    while i < env.enums_len {
+        if bytes_eq(env.enums[i].name, name) {
+            return i32(i)
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub fn ty_find_fn(env: let TypeEnv, name: [u8]) -> i32 {
+    var i: usize = 0
+    while i < env.funcs_len {
+        if bytes_eq(env.funcs[i].name, name) {
+            return i32(i)
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub fn ty_find_variant(env: let TypeEnv, name: [u8]) -> i32 {
+    var i: usize = 0
+    while i < env.variants_len {
+        if bytes_eq(env.variants[i].name, name) {
+            return i32(i)
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Prefer matching a variant inside `expected` enum type when resolving overloaded names like Ok/Err/Some/None.
+pub fn ty_find_variant_for(env: let TypeEnv, name: [u8], expected: i32) -> i32 {
+    if expected >= 0 and usize(expected) < env.types_len {
+        let t = env.types[usize(expected)]
+        if t.kind == TY_ENUM() {
+            let ee = env.enums[usize(t.elem_or_sym)]
+            var vi: i32 = 0
+            while vi < ee.vars_count {
+                let idx = ee.vars_start + vi
+                if bytes_eq(env.variants[usize(idx)].name, name) {
+                    return idx
+                }
+                vi += 1
+            }
+        }
+    }
+    return ty_find_variant(env, name)
+}
+
+fn ty_add_effect(env: inout TypeEnv, ee: EffectEntry) -> i32 {
+    if env.effects_len >= env.effects_cap {
+        let ncap = env.effects_cap * 2
+        let np = mem_alloc(ncap * 24) as *mut EffectEntry
+        mem_copy(np as *mut u8, env.effects as *u8, env.effects_len * 24)
+        mem_free(env.effects as *mut u8)
+        env.effects = np
+        env.effects_cap = ncap
+    }
+    let id = i32(env.effects_len)
+    env.effects[env.effects_len] = ee
+    env.effects_len += 1
+    return id
+}
+
+fn ty_add_eff_op(env: inout TypeEnv, op: EffectOpEntry) {
+    if env.eff_ops_len >= env.eff_ops_cap {
+        let ncap = env.eff_ops_cap * 2
+        let np = mem_alloc(ncap * 40) as *mut EffectOpEntry
+        mem_copy(np as *mut u8, env.eff_ops as *u8, env.eff_ops_len * 40)
+        mem_free(env.eff_ops as *mut u8)
+        env.eff_ops = np
+        env.eff_ops_cap = ncap
+    }
+    env.eff_ops[env.eff_ops_len] = op
+    env.eff_ops_len += 1
+}
+
+pub fn ty_find_effect(env: let TypeEnv, name: [u8]) -> i32 {
+    var i: usize = 0
+    while i < env.effects_len {
+        if bytes_eq(env.effects[i].name, name) {
+            return i32(i)
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub fn ty_find_eff_op(env: let TypeEnv, eff_id: i32, op_name: [u8]) -> i32 {
+    let ee = env.effects[usize(eff_id)]
+    var i: i32 = 0
+    while i < ee.ops_count {
+        let idx = ee.ops_start + i
+        if bytes_eq(env.eff_ops[usize(idx)].name, op_name) {
+            return idx
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn ty_add_gen_decl(env: inout TypeEnv, gd: GenDecl) {
+    if env.gen_decls_len >= env.gen_decls_cap {
+        let ncap = env.gen_decls_cap * 2
+        let np = mem_alloc(ncap * 40) as *mut GenDecl
+        mem_copy(np as *mut u8, env.gen_decls as *u8, env.gen_decls_len * 40)
+        mem_free(env.gen_decls as *mut u8)
+        env.gen_decls = np
+        env.gen_decls_cap = ncap
+    }
+    env.gen_decls[env.gen_decls_len] = gd
+    env.gen_decls_len += 1
+}
+
+fn ty_find_gen_decl(env: let TypeEnv, name: [u8], kind: i32) -> i32 {
+    var i: usize = 0
+    while i < env.gen_decls_len {
+        if env.gen_decls[i].kind == kind and bytes_eq(env.gen_decls[i].name, name) {
+            return i32(i)
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn ty_lookup_subst(env: let TypeEnv, name: [u8]) -> i32 {
+    var i: isize = isize(env.subst_names.len) - 1
+    while i >= 0 {
+        if bytes_eq(env.subst_names.ptr[usize(i)], name) {
+            return env.subst_tids.ptr[usize(i)]
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn ty_find_subscript(env: let TypeEnv, ar: let AstArena, name: [u8]) -> i32 {
+    var i: usize = 0
+    while i < env.subscripts.len {
+        let sid = env.subscripts.ptr[i]
+        if bytes_eq(ast_name(ar, sid), name) {
+            return sid
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub fn ty_append_type_name(env: let TypeEnv, tid: i32, buf: inout ByteBuf) {
+    if tid == TID_VOID() { bytebuf_append(inout buf, "void"); return }
+    if tid == TID_BOOL() { bytebuf_append(inout buf, "bool"); return }
+    if tid == TID_I8() { bytebuf_append(inout buf, "i8"); return }
+    if tid == TID_I16() { bytebuf_append(inout buf, "i16"); return }
+    if tid == TID_I32() { bytebuf_append(inout buf, "i32"); return }
+    if tid == TID_I64() { bytebuf_append(inout buf, "i64"); return }
+    if tid == TID_U8() { bytebuf_append(inout buf, "u8"); return }
+    if tid == TID_U16() { bytebuf_append(inout buf, "u16"); return }
+    if tid == TID_U32() { bytebuf_append(inout buf, "u32"); return }
+    if tid == TID_U64() { bytebuf_append(inout buf, "u64"); return }
+    if tid == TID_USIZE() { bytebuf_append(inout buf, "usize"); return }
+    if tid == TID_ISIZE() { bytebuf_append(inout buf, "isize"); return }
+    if tid == TID_F32() { bytebuf_append(inout buf, "f32"); return }
+    if tid == TID_F64() { bytebuf_append(inout buf, "f64"); return }
+    if tid < 0 or usize(tid) >= env.types_len {
+        bytebuf_append(inout buf, "err")
+        return
+    }
+    let t = env.types[usize(tid)]
+    if t.kind == TY_PTR() {
+        bytebuf_push(inout buf, b'*')
+        if t.signed_or_mut != 0 {
+            bytebuf_append(inout buf, "mut_")
+        }
+        ty_append_type_name(env, t.elem_or_sym, inout buf)
+        return
+    }
+    if t.kind == TY_SLICE() {
+        bytebuf_push(inout buf, b'[')
+        ty_append_type_name(env, t.elem_or_sym, inout buf)
+        bytebuf_push(inout buf, b']')
+        return
+    }
+    if t.kind == TY_STRUCT() {
+        bytebuf_append(inout buf, env.structs[usize(t.elem_or_sym)].name)
+        return
+    }
+    if t.kind == TY_ENUM() {
+        bytebuf_append(inout buf, env.enums[usize(t.elem_or_sym)].name)
+        return
+    }
+    bytebuf_append(inout buf, "err")
+}
+
+// Synthesize concrete `struct Vec[T] { ptr: *mut T, len: usize, cap: usize }` in TypeEnv
+pub fn ty_make_vec(env: inout TypeEnv, elem_tid: i32, name: [u8]) -> i32 {
+    let existing = ty_find_struct(env, name)
+    if existing >= 0 {
+        return env.structs[usize(existing)].ty_id
+    }
+    let ptr_tid = ty_ptr(inout env, elem_tid, 1)
+    let fstart = i32(env.fields_len)
+    ty_add_field(inout env, FieldEntry { name: "ptr", ty_id: ptr_tid, offset: 0 })
+    ty_add_field(inout env, FieldEntry { name: "len", ty_id: TID_USIZE(), offset: 8 })
+    ty_add_field(inout env, FieldEntry { name: "cap", ty_id: TID_USIZE(), offset: 16 })
+    let sym = i32(env.structs_len)
+    let tid = ty_add_type(inout env, TypeEntry {
+        kind: TY_STRUCT(), size: 24, align: 8, signed_or_mut: 0, elem_or_sym: sym, pad: 0,
+    })
+    ty_add_struct(inout env, StructEntry {
+        name: name, fields_start: fstart, fields_count: 3, ty_id: tid, decl_id: 0,
+    })
+    return tid
+}
+
+// Synthesize concrete `enum Result[T, E] { Ok(T), Err(E) }` in TypeEnv
+pub fn ty_make_result(env: inout TypeEnv, ok_tid: i32, err_tid: i32, name: [u8]) -> i32 {
+    let existing = ty_find_enum(env, name)
+    if existing >= 0 {
+        return env.enums[usize(existing)].ty_id
+    }
+    let sym = i32(env.enums_len)
+    let vstart = i32(env.variants_len)
+
+    let ok_tstart = i32(env.var_tys.len)
+    intpool_push(inout env.var_tys, ok_tid)
+    arglist_push(inout env.var_field_names, "")
+    ty_add_variant(inout env, VariantEntry {
+        name: "Ok", enum_id: sym, tag: 0, types_start: ok_tstart, types_count: 1,
+    })
+
+    let err_tstart = i32(env.var_tys.len)
+    intpool_push(inout env.var_tys, err_tid)
+    arglist_push(inout env.var_field_names, "")
+    ty_add_variant(inout env, VariantEntry {
+        name: "Err", enum_id: sym, tag: 1, types_start: err_tstart, types_count: 1,
+    })
+
+    var max_sz = env.types[usize(ok_tid)].size
+    if env.types[usize(err_tid)].size > max_sz {
+        max_sz = env.types[usize(err_tid)].size
+    }
+    let total_sz = align_up_i32(8 + max_sz, 8)
+    let tid = ty_add_type(inout env, TypeEntry {
+        kind: TY_ENUM(), size: total_sz, align: 8, signed_or_mut: 0, elem_or_sym: sym, pad: 0,
+    })
+    ty_add_enum(inout env, EnumEntry {
+        name: name, vars_start: vstart, vars_count: 2, ty_id: tid, decl_id: 0,
+    })
+    return tid
+}
+
+// Synthesize concrete `enum Option[T] { Some(T), None }` in TypeEnv
+pub fn ty_make_option(env: inout TypeEnv, elem_tid: i32, name: [u8]) -> i32 {
+    let existing = ty_find_enum(env, name)
+    if existing >= 0 {
+        return env.enums[usize(existing)].ty_id
+    }
+    let sym = i32(env.enums_len)
+    let vstart = i32(env.variants_len)
+
+    let some_tstart = i32(env.var_tys.len)
+    intpool_push(inout env.var_tys, elem_tid)
+    arglist_push(inout env.var_field_names, "")
+    ty_add_variant(inout env, VariantEntry {
+        name: "Some", enum_id: sym, tag: 0, types_start: some_tstart, types_count: 1,
+    })
+    ty_add_variant(inout env, VariantEntry {
+        name: "None", enum_id: sym, tag: 1, types_start: 0, types_count: 0,
+    })
+
+    let total_sz = align_up_i32(8 + env.types[usize(elem_tid)].size, 8)
+    let tid = ty_add_type(inout env, TypeEntry {
+        kind: TY_ENUM(), size: total_sz, align: 8, signed_or_mut: 0, elem_or_sym: sym, pad: 0,
+    })
+    ty_add_enum(inout env, EnumEntry {
+        name: name, vars_start: vstart, vars_count: 2, ty_id: tid, decl_id: 0,
+    })
+    return tid
+}
+
+pub fn ty_ptr(env: inout TypeEnv, elem: i32, is_mut: i32) -> i32 {
+    var i: usize = 15
+    while i < env.types_len {
+        let t = env.types[i]
+        if t.kind == TY_PTR() and t.elem_or_sym == elem and t.signed_or_mut == is_mut {
+            return i32(i)
+        }
+        i += 1
+    }
+    return ty_add_type(inout env, TypeEntry {
+        kind: TY_PTR(), size: 8, align: 8,
+        signed_or_mut: is_mut, elem_or_sym: elem, pad: 0,
+    })
+}
+
+pub fn ty_slice(env: inout TypeEnv, elem: i32) -> i32 {
+    var i: usize = 15
+    while i < env.types_len {
+        let t = env.types[i]
+        if t.kind == TY_SLICE() and t.elem_or_sym == elem {
+            return i32(i)
+        }
+        i += 1
+    }
+    return ty_add_type(inout env, TypeEntry {
+        kind: TY_SLICE(), size: 16, align: 8,
+        signed_or_mut: 0, elem_or_sym: elem, pad: 0,
+    })
+}
+
+pub fn ty_is_copy(env: let TypeEnv, tid: i32) -> bool {
+    if tid < 0 or usize(tid) >= env.types_len {
+        return true
+    }
+    let k = env.types[usize(tid)].kind
+    // Structs and enums are non-Copy (tracked for MVS `sink` moves); primitives/ptrs/slices are Copy.
+    if k == TY_STRUCT() or k == TY_ENUM() {
+        return false
+    }
+    return true
+}
+
+fn ty_same(env: let TypeEnv, a: i32, b: i32) -> bool {
+    if a == b {
+        return true
+    }
+    if a == TID_ERROR() or b == TID_ERROR() {
+        return true
+    }
+    if a < 0 or b < 0 {
+        return false
+    }
+    let ta = env.types[usize(a)]
+    let tb = env.types[usize(b)]
+    if ta.kind != tb.kind {
+        return false
+    }
+    if ta.kind == TY_PTR() {
+        if ta.elem_or_sym == TID_VOID() or tb.elem_or_sym == TID_VOID() {
+            return true
+        }
+        return ty_same(env, ta.elem_or_sym, tb.elem_or_sym)
+    }
+    if ta.kind == TY_SLICE() {
+        return ty_same(env, ta.elem_or_sym, tb.elem_or_sym)
+    }
+    return false
+}
+
+fn ty_assignable(env: let TypeEnv, ar: inout AstArena, dst: i32, src_id: i32, src_ty: i32) -> bool {
+    if ty_same(env, dst, src_ty) {
+        return true
+    }
+    let dt = env.types[usize(dst)]
+    let sn = ar.ptr[usize(src_id)]
+    if sn.kind == NK_INT() and dt.kind == TY_INT() {
+        ar.ptr[usize(src_id)].ty_id = dst
+        return true
+    }
+    if sn.kind == NK_FLOAT() and dt.kind == TY_FLOAT() {
+        ar.ptr[usize(src_id)].ty_id = dst
+        return true
+    }
+    if sn.kind == NK_UNARY() and sn.a == TK_MINUS() and dt.kind == TY_FLOAT() {
+        let inner = ar.ptr[usize(sn.b)]
+        if inner.kind == NK_FLOAT() {
+            ar.ptr[usize(sn.b)].ty_id = dst
+            ar.ptr[usize(src_id)].ty_id = dst
+            return true
+        }
+    }
+    if sn.kind == NK_UNARY() and sn.a == TK_MINUS() and dt.kind == TY_INT() {
+        let inner = ar.ptr[usize(sn.b)]
+        if inner.kind == NK_INT() {
+            ar.ptr[usize(sn.b)].ty_id = dst
+            ar.ptr[usize(src_id)].ty_id = dst
+            return true
+        }
+    }
+    return false
+}
+
+fn ty_resolve_ref(env: inout TypeEnv, ar: let AstArena, ref_id: i32, diag: inout DiagBuf) -> i32 {
+    if ref_id <= 0 {
+        return TID_VOID()
+    }
+    let n = ar.ptr[usize(ref_id)]
+    if n.kind == NK_TY_NAMED() {
+        let name = ast_name(ar, ref_id)
+        let subst_tid = ty_lookup_subst(env, name)
+        if subst_tid >= 0 {
+            return subst_tid
+        }
+        let pid = ty_lookup_prim(name)
+        if pid >= 0 {
+            return pid
+        }
+        let sid = ty_find_struct(env, name)
+        if sid >= 0 {
+            return env.structs[usize(sid)].ty_id
+        }
+        let eid = ty_find_enum(env, name)
+        if eid >= 0 {
+            return env.enums[usize(eid)].ty_id
+        }
+        diag_error(inout diag, ast_file(ar, ref_id), n.line, n.col, "unknown type")
+        return TID_ERROR()
+    }
+    if n.kind == NK_TY_SLICE() {
+        let elem = ty_resolve_ref(env, ar, n.a, inout diag)
+        return ty_slice(inout env, elem)
+    }
+    if n.kind == NK_TY_PTR() {
+        let elem = ty_resolve_ref(env, ar, n.a, inout diag)
+        return ty_ptr(inout env, elem, n.b)
+    }
+    if n.kind == NK_TY_GENERIC() {
+        let base = ast_name(ar, ref_id)
+        if bytes_eq(base, "Vec") and n.b == 1 {
+            let t0 = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(n.a)], inout diag)
+            if t0 == TID_ERROR() { return TID_ERROR() }
+            var mb = bytebuf_new(32)
+            bytebuf_append(inout mb, "Vec[")
+            ty_append_type_name(env, t0, inout mb)
+            bytebuf_push(inout mb, b']')
+            let mname = bytebuf_slice(mb)
+            let ex = ty_find_struct(env, mname)
+            if ex >= 0 {
+                let tid = env.structs[usize(ex)].ty_id
+                mem_free(mb.ptr)
+                return tid
+            }
+            return ty_make_vec(inout env, t0, mname)
+        }
+        if bytes_eq(base, "Option") and n.b == 1 {
+            let t0 = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(n.a)], inout diag)
+            if t0 == TID_ERROR() { return TID_ERROR() }
+            var mb = bytebuf_new(32)
+            bytebuf_append(inout mb, "Option[")
+            ty_append_type_name(env, t0, inout mb)
+            bytebuf_push(inout mb, b']')
+            let mname = bytebuf_slice(mb)
+            let ex = ty_find_enum(env, mname)
+            if ex >= 0 {
+                let tid = env.enums[usize(ex)].ty_id
+                mem_free(mb.ptr)
+                return tid
+            }
+            return ty_make_option(inout env, t0, mname)
+        }
+        if bytes_eq(base, "Result") and n.b == 2 {
+            let t0 = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(n.a)], inout diag)
+            let t1 = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(n.a + 1)], inout diag)
+            if t0 == TID_ERROR() or t1 == TID_ERROR() { return TID_ERROR() }
+            var mb = bytebuf_new(48)
+            bytebuf_append(inout mb, "Result[")
+            ty_append_type_name(env, t0, inout mb)
+            bytebuf_push(inout mb, b',')
+            ty_append_type_name(env, t1, inout mb)
+            bytebuf_push(inout mb, b']')
+            let mname = bytebuf_slice(mb)
+            let ex = ty_find_enum(env, mname)
+            if ex >= 0 {
+                let tid = env.enums[usize(ex)].ty_id
+                mem_free(mb.ptr)
+                return tid
+            }
+            return ty_make_result(inout env, t0, t1, mname)
+        }
+        // User-defined generic struct instantiation: StructName[T0, T1, ...]
+        let gsi = ty_find_gen_decl(env, base, NK_STRUCT())
+        if gsi >= 0 {
+            let gd = env.gen_decls[usize(gsi)]
+            if n.b != gd.tparams_count {
+                diag_error(inout diag, ast_file(ar, ref_id), n.line, n.col, "wrong number of type arguments for generic struct")
+                return TID_ERROR()
+            }
+            var arg_tids = intpool_new(4)
+            var mb = bytebuf_new(48)
+            bytebuf_append(inout mb, base)
+            bytebuf_push(inout mb, b'[')
+            var ai: i32 = 0
+            while ai < n.b {
+                if ai > 0 { bytebuf_push(inout mb, b',') }
+                let atid = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(n.a + ai)], inout diag)
+                if atid == TID_ERROR() {
+                    mem_free(mb.ptr)
+                    mem_free(arg_tids.ptr as *mut u8)
+                    return TID_ERROR()
+                }
+                intpool_push(inout arg_tids, atid)
+                ty_append_type_name(env, atid, inout mb)
+                ai += 1
+            }
+            bytebuf_push(inout mb, b']')
+            let mname = bytebuf_slice(mb)
+            let ex = ty_find_struct(env, mname)
+            if ex >= 0 {
+                let tid = env.structs[usize(ex)].ty_id
+                mem_free(mb.ptr)
+                mem_free(arg_tids.ptr as *mut u8)
+                return tid
+            }
+            // Bind type parameter substitutions temporarily while resolving fields
+            let saved_sn = env.subst_names.len
+            let saved_st = env.subst_tids.len
+            ai = 0
+            while ai < gd.tparams_count {
+                let tpid = ar.extra.ptr[usize(gd.tparams_start + ai)]
+                arglist_push(inout env.subst_names, ast_name(ar, tpid))
+                intpool_push(inout env.subst_tids, arg_tids.ptr[usize(ai)])
+                ai += 1
+            }
+            let sd = ar.ptr[usize(gd.decl_id)]
+            var ftids = intpool_new(8)
+            var fi: i32 = 0
+            while fi < sd.b {
+                let fid = ar.extra.ptr[usize(sd.a + fi)]
+                let ftid = ty_resolve_ref(inout env, ar, ar.ptr[usize(fid)].a, inout diag)
+                intpool_push(inout ftids, ftid)
+                fi += 1
+            }
+            env.subst_names.len = saved_sn
+            env.subst_tids.len = saved_st
+            mem_free(arg_tids.ptr as *mut u8)
+
+            let fstart = i32(env.fields_len)
+            var off: i32 = 0
+            var max_al: i32 = 1
+            fi = 0
+            while fi < sd.b {
+                let fid = ar.extra.ptr[usize(sd.a + fi)]
+                let ftid = ftids.ptr[usize(fi)]
+                let ft = env.types[usize(ftid)]
+                var al = ft.align
+                if al < 1 { al = 1 }
+                off = align_up_i32(off, al)
+                ty_add_field(inout env, FieldEntry { name: ast_name(ar, fid), ty_id: ftid, offset: off })
+                off += ft.size
+                if al > max_al { max_al = al }
+                fi += 1
+            }
+            mem_free(ftids.ptr as *mut u8)
+            let sym = i32(env.structs_len)
+            let tid = ty_add_type(inout env, TypeEntry {
+                kind: TY_STRUCT(), size: align_up_i32(off, max_al), align: max_al,
+                signed_or_mut: 0, elem_or_sym: sym, pad: 0,
+            })
+            ty_add_struct(inout env, StructEntry {
+                name: mname, fields_start: fstart, fields_count: sd.b, ty_id: tid, decl_id: 0,
+            })
+            return tid
+        }
+        // User-defined generic enum instantiation: EnumName[T0, T1, ...]
+        let gei = ty_find_gen_decl(env, base, NK_ENUM())
+        if gei >= 0 {
+            let gd = env.gen_decls[usize(gei)]
+            if n.b != gd.tparams_count {
+                diag_error(inout diag, ast_file(ar, ref_id), n.line, n.col, "wrong number of type arguments for generic enum")
+                return TID_ERROR()
+            }
+            var arg_tids = intpool_new(4)
+            var mb = bytebuf_new(48)
+            bytebuf_append(inout mb, base)
+            bytebuf_push(inout mb, b'[')
+            var ai: i32 = 0
+            while ai < n.b {
+                if ai > 0 { bytebuf_push(inout mb, b',') }
+                let atid = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(n.a + ai)], inout diag)
+                if atid == TID_ERROR() {
+                    mem_free(mb.ptr)
+                    mem_free(arg_tids.ptr as *mut u8)
+                    return TID_ERROR()
+                }
+                intpool_push(inout arg_tids, atid)
+                ty_append_type_name(env, atid, inout mb)
+                ai += 1
+            }
+            bytebuf_push(inout mb, b']')
+            let mname = bytebuf_slice(mb)
+            let ex = ty_find_enum(env, mname)
+            if ex >= 0 {
+                let tid = env.enums[usize(ex)].ty_id
+                mem_free(mb.ptr)
+                mem_free(arg_tids.ptr as *mut u8)
+                return tid
+            }
+            let saved_sn = env.subst_names.len
+            let saved_st = env.subst_tids.len
+            ai = 0
+            while ai < gd.tparams_count {
+                let tpid = ar.extra.ptr[usize(gd.tparams_start + ai)]
+                arglist_push(inout env.subst_names, ast_name(ar, tpid))
+                intpool_push(inout env.subst_tids, arg_tids.ptr[usize(ai)])
+                ai += 1
+            }
+            let ed = ar.ptr[usize(gd.decl_id)]
+            var all_ptids = intpool_new(8)
+            var vi: i32 = 0
+            while vi < ed.b {
+                let vid = ar.extra.ptr[usize(ed.a + vi)]
+                let vn = ar.ptr[usize(vid)]
+                var ti: i32 = 0
+                while ti < vn.b {
+                    let ptid = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(vn.a + ti)], inout diag)
+                    intpool_push(inout all_ptids, ptid)
+                    ti += 1
+                }
+                vi += 1
+            }
+            env.subst_names.len = saved_sn
+            env.subst_tids.len = saved_st
+            mem_free(arg_tids.ptr as *mut u8)
+
+            let sym = i32(env.enums_len)
+            let vstart = i32(env.variants_len)
+            var max_pay: i32 = 0
+            var cursor: usize = 0
+            vi = 0
+            while vi < ed.b {
+                let vid = ar.extra.ptr[usize(ed.a + vi)]
+                let vn = ar.ptr[usize(vid)]
+                let tstart = i32(env.var_tys.len)
+                var off: i32 = 8
+                var ti: i32 = 0
+                while ti < vn.b {
+                    let ptid = all_ptids.ptr[cursor]
+                    cursor += 1
+                    intpool_push(inout env.var_tys, ptid)
+                    var fname = ""
+                    if ti < vn.d {
+                        let lid = ar.extra.ptr[usize(vn.c + ti)]
+                        if lid > 0 { fname = ast_name(ar, lid) }
+                    }
+                    arglist_push(inout env.var_field_names, fname)
+                    let pt = env.types[usize(ptid)]
+                    var al = pt.align
+                    if al < 1 { al = 1 }
+                    off = align_up_i32(off, al)
+                    off += pt.size
+                    ti += 1
+                }
+                if off - 8 > max_pay { max_pay = off - 8 }
+                ty_add_variant(inout env, VariantEntry {
+                    name: ast_name(ar, vid), enum_id: sym, tag: vi,
+                    types_start: tstart, types_count: vn.b,
+                })
+                vi += 1
+            }
+            mem_free(all_ptids.ptr as *mut u8)
+            let tid = ty_add_type(inout env, TypeEntry {
+                kind: TY_ENUM(), size: align_up_i32(8 + max_pay, 8), align: 8,
+                signed_or_mut: 0, elem_or_sym: sym, pad: 0,
+            })
+            ty_add_enum(inout env, EnumEntry {
+                name: mname, vars_start: vstart, vars_count: ed.b, ty_id: tid, decl_id: 0,
+            })
+            return tid
+        }
+        diag_error(inout diag, ast_file(ar, ref_id), n.line, n.col, "unknown generic type or wrong type argument count")
+        return TID_ERROR()
+    }
+    return TID_ERROR()
+}
+
+fn align_up_i32(n: i32, a: i32) -> i32 {
+    if a <= 1 {
+        return n
+    }
+    let rem = n % a
+    if rem == 0 {
+        return n
+    }
+    return n + (a - rem)
+}
+
+// Top-level driver: register all types/signatures, then type-check all function bodies.
+pub fn typecheck_program(env: inout TypeEnv, ar: inout AstArena, decls: let IntPool, diag: inout DiagBuf) {
+    // Pass 1: register nominal struct and enum names
+    var i: usize = 0
+    while i < decls.len {
+        let did = decls.ptr[i]
+        let d = ar.ptr[usize(did)]
+        if d.kind == NK_STRUCT() {
+            if d.d > 0 {
+                ty_add_gen_decl(inout env, GenDecl {
+                    name: ast_name(ar, did), kind: NK_STRUCT(), decl_id: did,
+                    tparams_start: d.c, tparams_count: d.d, pad: 0, pad2: 0,
+                })
+            } else {
+                let name = ast_name(ar, did)
+                let tid = ty_add_type(inout env, TypeEntry { kind: TY_STRUCT(), size: 0, align: 1, signed_or_mut: 0, elem_or_sym: i32(env.structs_len), pad: 0 })
+                ty_add_struct(inout env, StructEntry { name: name, fields_start: 0, fields_count: 0, ty_id: tid, decl_id: did })
+            }
+        } else if d.kind == NK_ENUM() {
+            if d.d > 0 {
+                ty_add_gen_decl(inout env, GenDecl {
+                    name: ast_name(ar, did), kind: NK_ENUM(), decl_id: did,
+                    tparams_start: d.c, tparams_count: d.d, pad: 0, pad2: 0,
+                })
+            } else {
+                let name = ast_name(ar, did)
+                let tid = ty_add_type(inout env, TypeEntry { kind: TY_ENUM(), size: 8, align: 8, signed_or_mut: 0, elem_or_sym: i32(env.enums_len), pad: 0 })
+                ty_add_enum(inout env, EnumEntry { name: name, vars_start: 0, vars_count: 0, ty_id: tid, decl_id: did })
+            }
+        } else if d.kind == NK_GENERIC_FN() {
+            ty_add_gen_decl(inout env, GenDecl {
+                name: ast_name(ar, did), kind: NK_GENERIC_FN(), decl_id: d.a,
+                tparams_start: d.b, tparams_count: d.c, pad: 0, pad2: 0,
+            })
+        } else if d.kind == NK_SUBSCRIPT() {
+            intpool_push(inout env.subscripts, did)
+        }
+        i += 1
+    }
+
+    // Pass 2: resolve struct fields and layouts
+    let orig_structs = env.structs_len
+    var si: usize = 0
+    while si < orig_structs {
+        let did = env.structs[si].decl_id
+        if did > 0 {
+            let d = ar.ptr[usize(did)]
+            // Resolve field types first so generic instantiations (e.g. Vec[T])
+            // cannot interleave entries inside this struct's contiguous fields slice.
+            var ftids = intpool_new(8)
+            var fi: i32 = 0
+            while fi < d.b {
+                let fid = ar.extra.ptr[usize(d.a + fi)]
+                let fn_node = ar.ptr[usize(fid)]
+                let ftid = ty_resolve_ref(inout env, ar, fn_node.a, inout diag)
+                intpool_push(inout ftids, ftid)
+                fi += 1
+            }
+            let fstart = i32(env.fields_len)
+            var off: i32 = 0
+            var max_al: i32 = 1
+            fi = 0
+            while fi < d.b {
+                let fid = ar.extra.ptr[usize(d.a + fi)]
+                let ftid = ftids.ptr[usize(fi)]
+                let ft = env.types[usize(ftid)]
+                var al = ft.align
+                if al < 1 { al = 1 }
+                off = align_up_i32(off, al)
+                ty_add_field(inout env, FieldEntry { name: ast_name(ar, fid), ty_id: ftid, offset: off })
+                off += ft.size
+                if al > max_al { max_al = al }
+                fi += 1
+            }
+            mem_free(ftids.ptr as *mut u8)
+            env.structs[si].fields_start = fstart
+            env.structs[si].fields_count = d.b
+            let tid = env.structs[si].ty_id
+            env.types[usize(tid)].size = align_up_i32(off, max_al)
+            env.types[usize(tid)].align = max_al
+        }
+        si += 1
+    }
+
+    // Pass 3: resolve enum variants
+    let orig_enums = env.enums_len
+    var ei: usize = 0
+    while ei < orig_enums {
+        let did = env.enums[ei].decl_id
+        if did > 0 {
+            let d = ar.ptr[usize(did)]
+            // Resolve all variant payload types first so generic instantiations
+            // cannot interleave entries inside this enum's contiguous variants/var_tys slices.
+            var all_ptids = intpool_new(8)
+            var vi: i32 = 0
+            while vi < d.b {
+                let vid = ar.extra.ptr[usize(d.a + vi)]
+                let vn = ar.ptr[usize(vid)]
+                var ti: i32 = 0
+                while ti < vn.b {
+                    let tr = ar.extra.ptr[usize(vn.a + ti)]
+                    let ptid = ty_resolve_ref(inout env, ar, tr, inout diag)
+                    intpool_push(inout all_ptids, ptid)
+                    ti += 1
+                }
+                vi += 1
+            }
+            let vstart = i32(env.variants_len)
+            var max_pay: i32 = 0
+            var cursor: usize = 0
+            vi = 0
+            while vi < d.b {
+                let vid = ar.extra.ptr[usize(d.a + vi)]
+                let vn = ar.ptr[usize(vid)]
+                let tstart = i32(env.var_tys.len)
+                var off: i32 = 8
+                var ti: i32 = 0
+                while ti < vn.b {
+                    let ptid = all_ptids.ptr[cursor]
+                    cursor += 1
+                    intpool_push(inout env.var_tys, ptid)
+                    var fname = ""
+                    if ti < vn.d {
+                        let lid = ar.extra.ptr[usize(vn.c + ti)]
+                        if lid > 0 {
+                            fname = ast_name(ar, lid)
+                        }
+                    }
+                    arglist_push(inout env.var_field_names, fname)
+                    let pt = env.types[usize(ptid)]
+                    var al = pt.align
+                    if al < 1 { al = 1 }
+                    off = align_up_i32(off, al)
+                    off += pt.size
+                    ti += 1
+                }
+                if off - 8 > max_pay { max_pay = off - 8 }
+                ty_add_variant(inout env, VariantEntry {
+                    name: ast_name(ar, vid), enum_id: i32(ei), tag: vi,
+                    types_start: tstart, types_count: vn.b,
+                })
+                vi += 1
+            }
+            mem_free(all_ptids.ptr as *mut u8)
+            env.enums[ei].vars_start = vstart
+            env.enums[ei].vars_count = d.b
+            let tid = env.enums[ei].ty_id
+            env.types[usize(tid)].size = align_up_i32(8 + max_pay, 8)
+        }
+        ei += 1
+    }
+
+    // Pass 3.5: register algebraic `effect` declarations and their operations
+    i = 0
+    while i < decls.len {
+        let did = decls.ptr[i]
+        let d = ar.ptr[usize(did)]
+        if d.kind == NK_EFFECT() {
+            let eff_id = ty_add_effect(inout env, EffectEntry {
+                name: ast_name(ar, did), ops_start: 0, ops_count: 0,
+            })
+            var op_param_starts = intpool_new(8)
+            var op_param_counts = intpool_new(8)
+            var op_ret_tys = intpool_new(8)
+            var oi: i32 = 0
+            while oi < d.b {
+                let op_did = ar.extra.ptr[usize(d.a + oi)]
+                let op_n = ar.ptr[usize(op_did)]
+                var ptids = intpool_new(4)
+                var pi: i32 = 0
+                while pi < op_n.b {
+                    let pid = ar.extra.ptr[usize(op_n.a + pi)]
+                    let pn = ar.ptr[usize(pid)]
+                    intpool_push(inout ptids, ty_resolve_ref(inout env, ar, pn.b, inout diag))
+                    pi += 1
+                }
+                let pstart = i32(env.params_len)
+                pi = 0
+                while pi < op_n.b {
+                    let pid = ar.extra.ptr[usize(op_n.a + pi)]
+                    let pn = ar.ptr[usize(pid)]
+                    ty_add_param(inout env, ParamEntry { name: ast_name(ar, pid), mode: pn.a, ty_id: ptids.ptr[usize(pi)] })
+                    pi += 1
+                }
+                mem_free(ptids.ptr as *mut u8)
+                var ret_ty = TID_VOID()
+                if op_n.c > 0 {
+                    ret_ty = ty_resolve_ref(inout env, ar, op_n.c, inout diag)
+                }
+                intpool_push(inout op_param_starts, pstart)
+                intpool_push(inout op_param_counts, op_n.b)
+                intpool_push(inout op_ret_tys, ret_ty)
+                oi += 1
+            }
+            let ostart = i32(env.eff_ops_len)
+            oi = 0
+            while oi < d.b {
+                let op_did = ar.extra.ptr[usize(d.a + oi)]
+                ty_add_eff_op(inout env, EffectOpEntry {
+                    name: ast_name(ar, op_did),
+                    eff_id: eff_id,
+                    op_idx: oi,
+                    params_start: op_param_starts.ptr[usize(oi)],
+                    params_count: op_param_counts.ptr[usize(oi)],
+                    ret_ty_id: op_ret_tys.ptr[usize(oi)],
+                    pad: 0,
+                })
+                oi += 1
+            }
+            mem_free(op_param_starts.ptr as *mut u8)
+            mem_free(op_param_counts.ptr as *mut u8)
+            mem_free(op_ret_tys.ptr as *mut u8)
+            env.effects[usize(eff_id)].ops_start = ostart
+            env.effects[usize(eff_id)].ops_count = d.b
+        }
+        i += 1
+    }
+
+    // Pass 4: register function signatures
+    i = 0
+    while i < decls.len {
+        let did = decls.ptr[i]
+        let d = ar.ptr[usize(did)]
+        if d.kind == NK_FN() {
+            var ptids = intpool_new(8)
+            var pi: i32 = 0
+            while pi < d.b {
+                let pid = ar.extra.ptr[usize(d.a + pi)]
+                let pn = ar.ptr[usize(pid)]
+                let ptid = ty_resolve_ref(inout env, ar, pn.b, inout diag)
+                intpool_push(inout ptids, ptid)
+                pi += 1
+            }
+            let pstart = i32(env.params_len)
+            pi = 0
+            while pi < d.b {
+                let pid = ar.extra.ptr[usize(d.a + pi)]
+                let pn = ar.ptr[usize(pid)]
+                ty_add_param(inout env, ParamEntry { name: ast_name(ar, pid), mode: pn.a, ty_id: ptids.ptr[usize(pi)] })
+                pi += 1
+            }
+            mem_free(ptids.ptr as *mut u8)
+            var ret_ty = TID_VOID()
+            if d.c > 0 {
+                ret_ty = ty_resolve_ref(inout env, ar, d.c, inout diag)
+            }
+            let is_ext = (d.pad / 2) & 1
+            var eff_bits = d.pad & 252
+            let fname = ast_name(ar, did)
+            if is_ext != 0 {
+                if bytes_eq(fname, "HeapAlloc") or bytes_eq(fname, "VirtualAlloc") or bytes_eq(fname, "malloc") or bytes_eq(fname, "calloc") or bytes_eq(fname, "realloc") {
+                    eff_bits = eff_bits | 4
+                }
+            }
+            let new_fidx = ty_add_fn(inout env, FnEntry {
+                name: fname, params_start: pstart, params_count: d.b,
+                ret_ty_id: ret_ty, is_extern: is_ext, decl_id: did, pad: eff_bits,
+            })
+            if is_ext != 0 and d.d > 0 {
+                let raw_dll = ast_name(ar, d.d)
+                if raw_dll.len >= 2 and raw_dll[0] == b'"' and raw_dll[raw_dll.len - 1] == b'"' {
+                    env.fn_dlls.ptr[usize(new_fidx)] = raw_dll[1..raw_dll.len - 1]
+                } else {
+                    env.fn_dlls.ptr[usize(new_fidx)] = raw_dll
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Pass 5: type-check function bodies
+    let orig_funcs = env.funcs_len
+    var fidx: usize = 0
+    while fidx < orig_funcs {
+        let fe = env.funcs[fidx]
+        if fe.is_extern == 0 {
+            let fn_node = ar.ptr[usize(fe.decl_id)]
+            env.locals_len = 0
+            env.scope_depth = 1
+            env.cur_ret_ty = fe.ret_ty_id
+            env.loop_depth = 0
+            var pi: i32 = 0
+            while pi < fe.params_count {
+                let pe = env.params[usize(fe.params_start + pi)]
+                var pmut: i32 = 0
+                if pe.mode == MODE_INOUT() or pe.mode == MODE_SINK() {
+                    pmut = 1
+                }
+                ty_push_local(inout env, pe.name, pe.ty_id, pmut, 1)
+                pi += 1
+            }
+            let _bt = check_block(inout env, inout ar, fn_node.d, fe.ret_ty_id, inout diag)
+            env.checked_fns += 1
+        }
+        fidx += 1
+    }
+
+    // Pass 6: transitive effect propagation & static `/ no_alloc` verification
+    check_effects_and_no_alloc(inout env, ar, inout diag)
+}
+
+fn node_calls_alloc(env: let TypeEnv, ar: let AstArena, nid: i32) -> bool {
+    if nid <= 0 {
+        return false
+    }
+    let n = ar.ptr[usize(nid)]
+    if n.kind == NK_BLOCK() {
+        var i: i32 = 0
+        while i < n.b {
+            if node_calls_alloc(env, ar, ar.extra.ptr[usize(n.a + i)]) { return true }
+            i += 1
+        }
+        return node_calls_alloc(env, ar, n.c)
+    }
+    if n.kind == NK_VAR() {
+        return node_calls_alloc(env, ar, n.c)
+    }
+    if n.kind == NK_ASSIGN() {
+        return node_calls_alloc(env, ar, n.a) or node_calls_alloc(env, ar, n.c)
+    }
+    if n.kind == NK_RETURN() or n.kind == NK_EXPR_STMT() or n.kind == NK_TRY() {
+        return node_calls_alloc(env, ar, n.a)
+    }
+    if n.kind == NK_WITH() {
+        return node_calls_alloc(env, ar, n.c)
+    }
+    if n.kind == NK_COMPTIME() or n.kind == NK_TYPE_QUERY() {
+        return false
+    }
+    if n.kind == NK_WHILE() or n.kind == NK_FOR() {
+        return node_calls_alloc(env, ar, n.a) or node_calls_alloc(env, ar, n.b)
+    }
+    if n.kind == NK_IF() {
+        return node_calls_alloc(env, ar, n.a) or node_calls_alloc(env, ar, n.b) or node_calls_alloc(env, ar, n.c)
+    }
+    if n.kind == NK_BINARY() {
+        return node_calls_alloc(env, ar, n.a) or node_calls_alloc(env, ar, n.c)
+    }
+    if n.kind == NK_RANGE() or n.kind == NK_INDEX() {
+        return node_calls_alloc(env, ar, n.a) or node_calls_alloc(env, ar, n.b)
+    }
+    if n.kind == NK_SLICE() {
+        return node_calls_alloc(env, ar, n.a) or node_calls_alloc(env, ar, n.b) or node_calls_alloc(env, ar, n.c)
+    }
+    if n.kind == NK_UNARY() {
+        return node_calls_alloc(env, ar, n.b)
+    }
+    if n.kind == NK_CAST() or n.kind == NK_FIELD_EXPR() {
+        return node_calls_alloc(env, ar, n.a)
+    }
+    if n.kind == NK_STRUCT_LIT() {
+        var i: i32 = 0
+        while i < n.b {
+            let fid = ar.extra.ptr[usize(n.a + i)]
+            if node_calls_alloc(env, ar, ar.ptr[usize(fid)].a) { return true }
+            i += 1
+        }
+        return false
+    }
+    if n.kind == NK_MATCH() {
+        if node_calls_alloc(env, ar, n.a) { return true }
+        var i: i32 = 0
+        while i < n.c {
+            let aid = ar.extra.ptr[usize(n.b + i)]
+            if node_calls_alloc(env, ar, ar.ptr[usize(aid)].d) { return true }
+            i += 1
+        }
+        return false
+    }
+    if n.kind == NK_CALL() {
+        let callee = ar.ptr[usize(n.a)]
+        if callee.kind == NK_IDENT() {
+            let cname = ast_name(ar, n.a)
+            let cfid = ty_find_fn(env, cname)
+            if cfid >= 0 and (env.funcs[usize(cfid)].pad & 4) != 0 {
+                return true
+            }
+        }
+        var i: i32 = 0
+        while i < n.c {
+            let aid = ar.extra.ptr[usize(n.b + i)]
+            if node_calls_alloc(env, ar, ar.ptr[usize(aid)].b) { return true }
+            i += 1
+        }
+        return false
+    }
+    return false
+}
+
+fn check_effects_and_no_alloc(env: inout TypeEnv, ar: let AstArena, diag: inout DiagBuf) {
+    // Fixed-point propagate EFF_ALLOC (bit 4) from allocating externs/callees to callers
+    var changed = true
+    var iter: i32 = 0
+    while changed and iter < 64 {
+        changed = false
+        iter += 1
+        var fi: usize = 0
+        while fi < env.funcs_len {
+            let fe = env.funcs[fi]
+            if fe.is_extern == 0 and (fe.pad & 4) == 0 {
+                let body_id = ar.ptr[usize(fe.decl_id)].d
+                if node_calls_alloc(env, ar, body_id) {
+                    if (fe.pad & 64) == 0 {
+                        env.funcs[fi].pad = fe.pad | 4
+                        changed = true
+                    }
+                }
+            }
+            fi += 1
+        }
+    }
+
+    // Statically reject any `/ no_alloc` function that declares Alloc or calls an allocating fn
+    var fi: usize = 0
+    while fi < env.funcs_len {
+        let fe = env.funcs[fi]
+        if fe.is_extern == 0 and (fe.pad & 64) != 0 {
+            let fn_node = ar.ptr[usize(fe.decl_id)]
+            if (fe.pad & 4) != 0 {
+                diag_error(inout diag, ast_file(ar, fe.decl_id), fn_node.line, fn_node.col, "/ no_alloc function cannot also declare Alloc effect")
+            } else if node_calls_alloc(env, ar, fn_node.d) {
+                diag_error(inout diag, ast_file(ar, fe.decl_id), fn_node.line, fn_node.col, "/ no_alloc violation: calls allocating function")
+            }
+        }
+        fi += 1
+    }
+}
+
+fn check_block(env: inout TypeEnv, ar: inout AstArena, blk_id: i32, expected: i32, diag: inout DiagBuf) -> i32 {
+    if blk_id <= 0 {
+        return TID_VOID()
+    }
+    env.scope_depth += 1
+    let blk = ar.ptr[usize(blk_id)]
+    var i: i32 = 0
+    while i < blk.b {
+        let sid = ar.extra.ptr[usize(blk.a + i)]
+        check_stmt(inout env, inout ar, sid, inout diag)
+        i += 1
+    }
+    var res = TID_VOID()
+    if blk.c > 0 {
+        res = check_expr(inout env, inout ar, blk.c, expected, inout diag)
+    }
+    ty_pop_scope(inout env)
+    ar.ptr[usize(blk_id)].ty_id = res
+    return res
+}
+
+fn check_stmt(env: inout TypeEnv, ar: inout AstArena, sid: i32, diag: inout DiagBuf) {
+    if sid <= 0 {
+        return
+    }
+    let s = ar.ptr[usize(sid)]
+    if s.kind == NK_VAR() {
+        var exp: i32 = -1
+        if s.b > 0 {
+            exp = ty_resolve_ref(inout env, ar, s.b, inout diag)
+        }
+        let it = check_expr(inout env, inout ar, s.c, exp, inout diag)
+        var ty = it
+        if exp >= 0 {
+            if not ty_assignable(env, inout ar, exp, s.c, it) {
+                diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "variable initializer type mismatch")
+            }
+            ty = exp
+        }
+        ty_push_local(inout env, ast_name(ar, sid), ty, s.a, 0)
+        ar.ptr[usize(sid)].ty_id = ty
+        return
+    }
+    if s.kind == NK_ASSIGN() {
+        let tt = check_expr(inout env, inout ar, s.a, -1, inout diag)
+        let vt = check_expr(inout env, inout ar, s.c, tt, inout diag)
+        if not ty_assignable(env, inout ar, tt, s.c, vt) {
+            diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "assignment type mismatch")
+        }
+        return
+    }
+    if s.kind == NK_RETURN() {
+        if s.a > 0 {
+            let ret_ty = env.cur_ret_ty
+            let vt = check_expr(inout env, inout ar, s.a, ret_ty, inout diag)
+            if not ty_assignable(env, inout ar, ret_ty, s.a, vt) {
+                diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "return type mismatch")
+            }
+        }
+        return
+    }
+    if s.kind == NK_WHILE() {
+        let ct = check_expr(inout env, inout ar, s.a, TID_BOOL(), inout diag)
+        if ct != TID_BOOL() and ct != TID_ERROR() {
+            diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "while condition must be bool")
+        }
+        env.loop_depth += 1
+        let _bt = check_block(inout env, inout ar, s.b, TID_VOID(), inout diag)
+        env.loop_depth -= 1
+        return
+    }
+    if s.kind == NK_FOR() {
+        let iter_n = ar.ptr[usize(s.a)]
+        var elem_ty = TID_USIZE()
+        if iter_n.kind == NK_RANGE() {
+            let st = check_expr(inout env, inout ar, iter_n.a, TID_USIZE(), inout diag)
+            let _et = check_expr(inout env, inout ar, iter_n.b, st, inout diag)
+            elem_ty = st
+        } else {
+            let it = check_expr(inout env, inout ar, s.a, -1, inout diag)
+            if it != TID_ERROR() and env.types[usize(it)].kind != TY_SLICE() {
+                diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "for-in expects range or slice")
+                elem_ty = TID_ERROR()
+            } else if it != TID_ERROR() {
+                elem_ty = env.types[usize(it)].elem_or_sym
+            }
+        }
+        env.scope_depth += 1
+        ty_push_local(inout env, ast_name(ar, sid), elem_ty, 0, 0)
+        env.loop_depth += 1
+        let _bt = check_block(inout env, inout ar, s.b, TID_VOID(), inout diag)
+        env.loop_depth -= 1
+        ty_pop_scope(inout env)
+        return
+    }
+    if s.kind == NK_BREAK() or s.kind == NK_CONTINUE() {
+        if env.loop_depth == 0 {
+            diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "break/continue outside loop")
+        }
+        return
+    }
+    if s.kind == NK_EXPR_STMT() {
+        let _t = check_expr(inout env, inout ar, s.a, -1, inout diag)
+        return
+    }
+    if s.kind == NK_WITH() {
+        let ename = ast_name(ar, sid)
+        let eff_id = ty_find_effect(env, ename)
+        if eff_id < 0 {
+            diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "unknown effect in 'with' block")
+        } else {
+            let ee = env.effects[usize(eff_id)]
+            if s.b != ee.ops_count {
+                diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "wrong number of handler functions in 'with' block")
+            } else {
+                var hi: i32 = 0
+                while hi < s.b {
+                    let hid = ar.extra.ptr[usize(s.a + hi)]
+                    let hname = ast_name(ar, hid)
+                    let hfid = ty_find_fn(env, hname)
+                    if hfid < 0 {
+                        diag_error(inout diag, ast_file(ar, hid), ar.ptr[usize(hid)].line, ar.ptr[usize(hid)].col, "unknown handler function in 'with' block")
+                    } else {
+                        let hf = env.funcs[usize(hfid)]
+                        let op = env.eff_ops[usize(ee.ops_start + hi)]
+                        if hf.params_count != op.params_count or not ty_same(env, hf.ret_ty_id, op.ret_ty_id) {
+                            diag_error(inout diag, ast_file(ar, hid), ar.ptr[usize(hid)].line, ar.ptr[usize(hid)].col, "handler signature does not match effect operation")
+                        }
+                    }
+                    hi += 1
+                }
+            }
+        }
+        let _bt = check_block(inout env, inout ar, s.c, TID_VOID(), inout diag)
+        return
+    }
+}
+
+fn check_expr(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: i32, diag: inout DiagBuf) -> i32 {
+    if eid <= 0 {
+        return TID_ERROR()
+    }
+    let e = ar.ptr[usize(eid)]
+    var res = TID_ERROR()
+
+    if e.kind == NK_INT() {
+        res = TID_I64()
+        if expected >= 0 and env.types[usize(expected)].kind == TY_INT() {
+            res = expected
+        }
+    } else if e.kind == NK_BYTE() {
+        res = TID_U8()
+    } else if e.kind == NK_FLOAT() {
+        res = TID_F32()
+        if expected == TID_F64() {
+            res = TID_F64()
+        }
+    } else if e.kind == NK_BOOL() {
+        res = TID_BOOL()
+    } else if e.kind == NK_STRING() {
+        res = ty_slice(inout env, TID_U8())
+    } else if e.kind == NK_IDENT() {
+        let name = ast_name(ar, eid)
+        let lid = ty_lookup_local(env, name)
+        if lid >= 0 {
+            res = env.locals[usize(lid)].ty_id
+        } else {
+            let vid = ty_find_variant_for(env, name, expected)
+            if vid >= 0 and env.variants[usize(vid)].types_count == 0 {
+                let enum_id = env.variants[usize(vid)].enum_id
+                res = env.enums[usize(enum_id)].ty_id
+            } else {
+                diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "undefined identifier")
+                res = TID_ERROR()
+            }
+        }
+    } else if e.kind == NK_UNARY() {
+        if e.a == TK_MINUS() {
+            res = check_expr(inout env, inout ar, e.b, expected, inout diag)
+        } else if e.a == TK_NOT() {
+            res = check_expr(inout env, inout ar, e.b, TID_BOOL(), inout diag)
+        } else if e.a == TK_STAR() {
+            let pt = check_expr(inout env, inout ar, e.b, -1, inout diag)
+            if pt != TID_ERROR() and env.types[usize(pt)].kind == TY_PTR() {
+                res = env.types[usize(pt)].elem_or_sym
+            } else if pt != TID_ERROR() {
+                diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot dereference non-pointer")
+            }
+        } else if e.a == TK_AMP() {
+            let vt = check_expr(inout env, inout ar, e.b, -1, inout diag)
+            res = ty_ptr(inout env, vt, 1)
+        } else {
+            res = check_expr(inout env, inout ar, e.b, expected, inout diag)
+        }
+    } else if e.kind == NK_BINARY() {
+        var lexp: i32 = -1
+        if expected >= 0 and env.types[usize(expected)].kind == TY_INT() {
+            if e.b != TK_EQEQ() and e.b != TK_NOTEQ() and e.b != TK_LT() and e.b != TK_LTEQ() and e.b != TK_GT() and e.b != TK_GTEQ() and e.b != TK_AND() and e.b != TK_OR() {
+                lexp = expected
+            }
+        }
+        var lt = check_expr(inout env, inout ar, e.a, lexp, inout diag)
+        var rexp: i32 = -1
+        if lt >= 0 and (env.types[usize(lt)].kind == TY_INT() or env.types[usize(lt)].kind == TY_FLOAT()) {
+            rexp = lt
+        } else if e.b == TK_AND() or e.b == TK_OR() {
+            rexp = TID_BOOL()
+        }
+        var rt = check_expr(inout env, inout ar, e.c, rexp, inout diag)
+        if ar.ptr[usize(e.a)].kind == NK_FLOAT() and rt == TID_F64() {
+            ar.ptr[usize(e.a)].ty_id = TID_F64()
+            lt = TID_F64()
+        }
+        if ar.ptr[usize(e.c)].kind == NK_FLOAT() and lt == TID_F64() {
+            ar.ptr[usize(e.c)].ty_id = TID_F64()
+            rt = TID_F64()
+        }
+        if ar.ptr[usize(e.a)].kind == NK_INT() and rt >= 0 and env.types[usize(rt)].kind == TY_INT() {
+            ar.ptr[usize(e.a)].ty_id = rt
+            lt = rt
+        }
+        if ar.ptr[usize(e.c)].kind == NK_INT() and lt >= 0 and env.types[usize(lt)].kind == TY_INT() {
+            ar.ptr[usize(e.c)].ty_id = lt
+            rt = lt
+        }
+        if e.b == TK_EQEQ() or e.b == TK_NOTEQ() or e.b == TK_LT() or e.b == TK_LTEQ() or e.b == TK_GT() or e.b == TK_GTEQ() or e.b == TK_AND() or e.b == TK_OR() {
+            res = TID_BOOL()
+        } else {
+            res = lt
+            if rt >= 0 and lt >= 0 and env.types[usize(rt)].size > env.types[usize(lt)].size and env.types[usize(rt)].kind == TY_INT() {
+                res = rt
+            }
+        }
+    } else if e.kind == NK_CAST() {
+        let _ot = check_expr(inout env, inout ar, e.a, -1, inout diag)
+        res = ty_resolve_ref(inout env, ar, e.b, inout diag)
+    } else if e.kind == NK_CALL() {
+        res = check_call(inout env, inout ar, eid, expected, inout diag)
+    } else if e.kind == NK_TRY() {
+        let it = check_expr(inout env, inout ar, e.a, -1, inout diag)
+        if it != TID_ERROR() {
+            if env.types[usize(it)].kind != TY_ENUM() {
+                diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "'?' requires Result or Option enum")
+                res = TID_ERROR()
+            } else {
+                let ie = env.enums[usize(env.types[usize(it)].elem_or_sym)]
+                if ie.vars_count != 2 {
+                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "'?' requires a 2-variant enum (Ok/Err or Some/None)")
+                    res = TID_ERROR()
+                } else {
+                    let v0 = env.variants[usize(ie.vars_start)]
+                    let v1 = env.variants[usize(ie.vars_start + 1)]
+                    if v0.types_count != 1 {
+                        diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "'?' success variant must carry 1 payload")
+                        res = TID_ERROR()
+                    } else {
+                        res = env.var_tys.ptr[usize(v0.types_start)]
+                        // Check enclosing function return type is compatible
+                        let rt = env.cur_ret_ty
+                        if rt < 0 or env.types[usize(rt)].kind != TY_ENUM() {
+                            diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "'?' requires enclosing function to return Result or Option")
+                        } else {
+                            let re = env.enums[usize(env.types[usize(rt)].elem_or_sym)]
+                            if re.vars_count != 2 {
+                                diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "'?' enclosing return type must have 2 variants")
+                            } else {
+                                let rv1 = env.variants[usize(re.vars_start + 1)]
+                                if not bytes_eq(rv1.name, v1.name) or rv1.types_count != v1.types_count {
+                                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "'?' error variant does not match enclosing return type")
+                                } else if v1.types_count == 1 {
+                                    let ie_ty = env.var_tys.ptr[usize(v1.types_start)]
+                                    let re_ty = env.var_tys.ptr[usize(rv1.types_start)]
+                                    if not ty_same(env, ie_ty, re_ty) {
+                                        diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "'?' error payload type mismatch")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if e.kind == NK_FIELD_EXPR() {
+        res = check_field(inout env, inout ar, eid, inout diag)
+    } else if e.kind == NK_INDEX() {
+        let ot = check_expr(inout env, inout ar, e.a, -1, inout diag)
+        let _it = check_expr(inout env, inout ar, e.b, TID_USIZE(), inout diag)
+        if ot != TID_ERROR() and (env.types[usize(ot)].kind == TY_SLICE() or env.types[usize(ot)].kind == TY_PTR()) {
+            res = env.types[usize(ot)].elem_or_sym
+        } else if ot != TID_ERROR() {
+            diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot index non-slice/pointer")
+        }
+    } else if e.kind == NK_SLICE() {
+        let ot = check_expr(inout env, inout ar, e.a, -1, inout diag)
+        let _s = check_expr(inout env, inout ar, e.b, TID_USIZE(), inout diag)
+        let _en = check_expr(inout env, inout ar, e.c, TID_USIZE(), inout diag)
+        if ot != TID_ERROR() and (env.types[usize(ot)].kind == TY_SLICE() or env.types[usize(ot)].kind == TY_PTR()) {
+            let elem = env.types[usize(ot)].elem_or_sym
+            res = ty_slice(inout env, elem)
+        } else if ot != TID_ERROR() {
+            diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot slice non-slice/pointer")
+        }
+    } else if e.kind == NK_STRUCT_LIT() {
+        var sid: i32 = -1
+        if e.c > 0 {
+            let resolved_tid = ty_resolve_ref(inout env, ar, e.c, inout diag)
+            if resolved_tid != TID_ERROR() and env.types[usize(resolved_tid)].kind == TY_STRUCT() {
+                sid = env.types[usize(resolved_tid)].elem_or_sym
+            }
+        } else {
+            let name = ast_name(ar, eid)
+            sid = ty_find_struct(env, name)
+        }
+        if sid < 0 {
+            diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "unknown struct")
+            res = TID_ERROR()
+        } else {
+            let se = env.structs[usize(sid)]
+            var fi: i32 = 0
+            while fi < e.b {
+                let fid = ar.extra.ptr[usize(e.a + fi)]
+                let fn_node = ar.ptr[usize(fid)]
+                let fname = ast_name(ar, fid)
+                var fty: i32 = -1
+                var k: i32 = 0
+                while k < se.fields_count {
+                    let fe = env.fields[usize(se.fields_start + k)]
+                    if bytes_eq(fe.name, fname) {
+                        fty = fe.ty_id
+                        break
+                    }
+                    k += 1
+                }
+                if fty < 0 {
+                    diag_error(inout diag, ast_file(ar, fid), fn_node.line, fn_node.col, "unknown struct field")
+                    let _vt = check_expr(inout env, inout ar, fn_node.a, -1, inout diag)
+                } else {
+                    let vt = check_expr(inout env, inout ar, fn_node.a, fty, inout diag)
+                    if not ty_assignable(env, inout ar, fty, fn_node.a, vt) {
+                        diag_error(inout diag, ast_file(ar, fid), fn_node.line, fn_node.col, "struct field type mismatch")
+                    }
+                }
+                fi += 1
+            }
+            res = se.ty_id
+        }
+    } else if e.kind == NK_BLOCK() {
+        res = check_block(inout env, inout ar, eid, expected, inout diag)
+    } else if e.kind == NK_IF() {
+        let ct = check_expr(inout env, inout ar, e.a, TID_BOOL(), inout diag)
+        if ct != TID_BOOL() and ct != TID_ERROR() {
+            diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "if condition must be bool")
+        }
+        let tt = check_block(inout env, inout ar, e.b, expected, inout diag)
+        if e.c > 0 {
+            let et = check_expr(inout env, inout ar, e.c, expected, inout diag)
+            if tt == TID_VOID() { res = et } else { res = tt }
+        } else {
+            res = TID_VOID()
+        }
+    } else if e.kind == NK_MATCH() {
+        let st = check_expr(inout env, inout ar, e.a, -1, inout diag)
+        var out_ty = expected
+        var ai: i32 = 0
+        while ai < e.c {
+            let aid = ar.extra.ptr[usize(e.b + ai)]
+            let arm = ar.ptr[usize(aid)]
+            env.scope_depth += 1
+            if arm.a == PAT_VARIANT() and st != TID_ERROR() and env.types[usize(st)].kind == TY_ENUM() {
+                let enum_id = env.types[usize(st)].elem_or_sym
+                let ee = env.enums[usize(enum_id)]
+                let vname = ast_name(ar, aid)
+                var found: i32 = -1
+                var vi: i32 = 0
+                while vi < ee.vars_count {
+                    let ve = env.variants[usize(ee.vars_start + vi)]
+                    if bytes_eq(ve.name, vname) {
+                        found = ee.vars_start + vi
+                        break
+                    }
+                    vi += 1
+                }
+                if found < 0 {
+                    diag_error(inout diag, ast_file(ar, aid), arm.line, arm.col, "unknown enum variant in match")
+                } else {
+                    let ve = env.variants[usize(found)]
+                    var bi: i32 = 0
+                    while bi < arm.c and bi < ve.types_count {
+                        let bid = ar.extra.ptr[usize(arm.b + bi)]
+                        let bty = env.var_tys.ptr[usize(ve.types_start + bi)]
+                        ty_push_local(inout env, ast_name(ar, bid), bty, 0, 0)
+                        bi += 1
+                    }
+                }
+            }
+            let bt = check_expr(inout env, inout ar, arm.d, expected, inout diag)
+            ty_pop_scope(inout env)
+            if out_ty < 0 { out_ty = bt }
+            ai += 1
+        }
+        if out_ty < 0 { res = TID_VOID() } else { res = out_ty }
+    } else if e.kind == NK_COMPTIME() {
+        res = check_expr(inout env, inout ar, e.a, expected, inout diag)
+    } else if e.kind == NK_TYPE_QUERY() {
+        let qtid = ty_resolve_ref(inout env, ar, e.b, inout diag)
+        ar.ptr[usize(eid)].c = qtid
+        res = TID_USIZE()
+        if expected >= 0 and env.types[usize(expected)].kind == TY_INT() {
+            res = expected
+        }
+    } else if e.kind == NK_RANGE() {
+        let st = check_expr(inout env, inout ar, e.a, -1, inout diag)
+        let _en = check_expr(inout env, inout ar, e.b, st, inout diag)
+        res = st
+    }
+
+    ar.ptr[usize(eid)].ty_id = res
+    return res
+}
+
+fn check_call(env: inout TypeEnv, ar: inout AstArena, cid: i32, expected: i32, diag: inout DiagBuf) -> i32 {
+    let c = ar.ptr[usize(cid)]
+    let callee = ar.ptr[usize(c.a)]
+
+    // Generic function call monomorphization: fn_name[T0, T1, ...](args)
+    if callee.kind == NK_TY_GENERIC() {
+        let base = ast_name(ar, c.a)
+        let gfi = ty_find_gen_decl(env, base, NK_GENERIC_FN())
+        if gfi < 0 {
+            diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "unknown generic function")
+            return TID_ERROR()
+        }
+        let gd = env.gen_decls[usize(gfi)]
+        if callee.b != gd.tparams_count {
+            diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "wrong number of type arguments for generic function")
+            return TID_ERROR()
+        }
+        var arg_tids = intpool_new(4)
+        var mb = bytebuf_new(48)
+        bytebuf_append(inout mb, base)
+        bytebuf_push(inout mb, b'[')
+        var ai: i32 = 0
+        while ai < callee.b {
+            if ai > 0 { bytebuf_push(inout mb, b',') }
+            let atid = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(callee.a + ai)], inout diag)
+            if atid == TID_ERROR() {
+                mem_free(mb.ptr)
+                mem_free(arg_tids.ptr as *mut u8)
+                return TID_ERROR()
+            }
+            intpool_push(inout arg_tids, atid)
+            ty_append_type_name(env, atid, inout mb)
+            ai += 1
+        }
+        bytebuf_push(inout mb, b']')
+        let mname = bytebuf_slice(mb)
+        let synth_fid = ast_intern_name(inout ar, mname)
+        mem_free(mb.ptr)
+        let interned_name = ar.sources.ptr[usize(synth_fid)].src
+
+        if ty_find_fn(env, interned_name) < 0 {
+            let no_names = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+            let no_nodes = IntPool { ptr: 0 as *mut i32, len: 0, cap: 0 }
+            let cloned_fn = ast_clone_sub(inout ar, gd.decl_id, no_names, no_nodes)
+            ar.ptr[usize(cloned_fn)].file_id = synth_fid
+            ar.ptr[usize(cloned_fn)].name_start = 0
+            ar.ptr[usize(cloned_fn)].name_len = i32(interned_name.len)
+
+            let saved_sn = env.subst_names.len
+            let saved_st = env.subst_tids.len
+            ai = 0
+            while ai < gd.tparams_count {
+                let tpid = ar.extra.ptr[usize(gd.tparams_start + ai)]
+                arglist_push(inout env.subst_names, ast_name(ar, tpid))
+                intpool_push(inout env.subst_tids, arg_tids.ptr[usize(ai)])
+                ai += 1
+            }
+
+            let fn_d = ar.ptr[usize(cloned_fn)]
+            var ptids = intpool_new(8)
+            var pi: i32 = 0
+            while pi < fn_d.b {
+                let pid = ar.extra.ptr[usize(fn_d.a + pi)]
+                let ptid = ty_resolve_ref(inout env, ar, ar.ptr[usize(pid)].b, inout diag)
+                intpool_push(inout ptids, ptid)
+                pi += 1
+            }
+            let pstart = i32(env.params_len)
+            pi = 0
+            while pi < fn_d.b {
+                let pid = ar.extra.ptr[usize(fn_d.a + pi)]
+                let pn = ar.ptr[usize(pid)]
+                ty_add_param(inout env, ParamEntry { name: ast_name(ar, pid), mode: pn.a, ty_id: ptids.ptr[usize(pi)] })
+                pi += 1
+            }
+            mem_free(ptids.ptr as *mut u8)
+            var ret_ty = TID_VOID()
+            if fn_d.c > 0 {
+                ret_ty = ty_resolve_ref(inout env, ar, fn_d.c, inout diag)
+            }
+            let eff_bits = fn_d.pad & 252
+            let new_fidx = ty_add_fn(inout env, FnEntry {
+                name: interned_name, params_start: pstart, params_count: fn_d.b,
+                ret_ty_id: ret_ty, is_extern: 0, decl_id: cloned_fn, pad: eff_bits,
+            })
+
+            // Save caller's local checking state and type-check the monomorphized body now
+            let saved_locals_len = env.locals_len
+            let saved_depth = env.scope_depth
+            let saved_ret = env.cur_ret_ty
+            let saved_loop = env.loop_depth
+            // Copy outer locals count isn't safe if we reuse env.locals; stash & restore
+            let saved_locals_bytes = saved_locals_len * 32
+            var saved_locals_buf = 0 as *mut u8
+            if saved_locals_bytes > 0 {
+                saved_locals_buf = mem_alloc(saved_locals_bytes)
+                mem_copy(saved_locals_buf, env.locals as *u8, saved_locals_bytes)
+            }
+
+            let fe = env.funcs[usize(new_fidx)]
+            env.locals_len = 0
+            env.scope_depth = 1
+            env.cur_ret_ty = fe.ret_ty_id
+            env.loop_depth = 0
+            pi = 0
+            while pi < fe.params_count {
+                let pe = env.params[usize(fe.params_start + pi)]
+                var pmut: i32 = 0
+                if pe.mode == MODE_INOUT() or pe.mode == MODE_SINK() { pmut = 1 }
+                ty_push_local(inout env, pe.name, pe.ty_id, pmut, 1)
+                pi += 1
+            }
+            let _bt = check_block(inout env, inout ar, fn_d.d, fe.ret_ty_id, inout diag)
+            env.checked_fns += 1
+
+            env.locals_len = saved_locals_len
+            if saved_locals_bytes > 0 {
+                mem_copy(env.locals as *mut u8, saved_locals_buf, saved_locals_bytes)
+                mem_free(saved_locals_buf)
+            }
+            env.scope_depth = saved_depth
+            env.cur_ret_ty = saved_ret
+            env.loop_depth = saved_loop
+            env.subst_names.len = saved_sn
+            env.subst_tids.len = saved_st
+        }
+        mem_free(arg_tids.ptr as *mut u8)
+
+        // Rewrite callee to plain NK_IDENT pointing at the monomorphized function name
+        ar.ptr[usize(c.a)].kind = NK_IDENT()
+        ar.ptr[usize(c.a)].file_id = synth_fid
+        ar.ptr[usize(c.a)].name_start = 0
+        ar.ptr[usize(c.a)].name_len = i32(interned_name.len)
+        return check_call(inout env, inout ar, cid, expected, inout diag)
+    }
+
+    if callee.kind == NK_IDENT() {
+        let name = ast_name(ar, c.a)
+        // Zero-overhead inline expansion for `subscript` / `yield` scoped projections
+        let sub_id = ty_find_subscript(env, ar, name)
+        if sub_id >= 0 {
+            let sd = ar.ptr[usize(sub_id)]
+            if c.c != sd.b {
+                diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "wrong argument count for subscript")
+                return TID_ERROR()
+            }
+            var sub_names = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+            var sub_nodes = intpool_new(4)
+            var si: i32 = 0
+            while si < sd.b {
+                let pid = ar.extra.ptr[usize(sd.a + si)]
+                let aid = ar.extra.ptr[usize(c.b + si)]
+                arglist_push(inout sub_names, ast_name(ar, pid))
+                intpool_push(inout sub_nodes, ar.ptr[usize(aid)].b)
+                si += 1
+            }
+            let inlined = ast_clone_sub(inout ar, sd.d, sub_names, sub_nodes)
+            mem_free(sub_names.ptr as *mut u8)
+            mem_free(sub_nodes.ptr as *mut u8)
+            ar.ptr[usize(cid)] = ar.ptr[usize(inlined)]
+            return check_expr(inout env, inout ar, cid, expected, inout diag)
+        }
+        // Primitive cast: u32(x), i64(x), etc.
+        let pid = ty_lookup_prim(name)
+        if pid >= 0 {
+            var ai: i32 = 0
+            while ai < c.c {
+                let aid = ar.extra.ptr[usize(c.b + ai)]
+                let aexpr = ar.ptr[usize(aid)].b
+                let _at = check_expr(inout env, inout ar, aexpr, -1, inout diag)
+                ai += 1
+            }
+            return pid
+        }
+        // Builtin: make_slice(ptr, len)
+        if bytes_eq(name, "make_slice") {
+            if c.c != 2 {
+                diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "make_slice expects 2 arguments")
+                return TID_ERROR()
+            }
+            let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+            let a1 = ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b
+            let pt = check_expr(inout env, inout ar, a0, -1, inout diag)
+            let _lt = check_expr(inout env, inout ar, a1, TID_USIZE(), inout diag)
+            if pt != TID_ERROR() and env.types[usize(pt)].kind == TY_PTR() {
+                let elem = env.types[usize(pt)].elem_or_sym
+                return ty_slice(inout env, elem)
+            }
+            return TID_ERROR()
+        }
+        // Native AVX2 SIMD builtins (operate on volatile YMM registers 0..3)
+        if bytes_eq(name, "avx2_zero") or bytes_eq(name, "avx2_zeroupper") or bytes_eq(name, "avx2_load_i32x8") or bytes_eq(name, "avx2_store_i32x8") or bytes_eq(name, "avx2_splat_i32x8") or bytes_eq(name, "avx2_add_i32x8") or bytes_eq(name, "avx2_sub_i32x8") or bytes_eq(name, "avx2_mul_i32x8") or bytes_eq(name, "avx2_and_i32x8") or bytes_eq(name, "avx2_or_i32x8") or bytes_eq(name, "avx2_xor_i32x8") or bytes_eq(name, "avx2_load_f32x8") or bytes_eq(name, "avx2_store_f32x8") or bytes_eq(name, "avx2_splat_f32x8_bits") or bytes_eq(name, "avx2_add_f32x8") or bytes_eq(name, "avx2_mul_f32x8") or bytes_eq(name, "avx2_fma_f32x8") {
+            var sai: i32 = 0
+            while sai < c.c {
+                let said = ar.extra.ptr[usize(c.b + sai)]
+                let saexpr = ar.ptr[usize(said)].b
+                let _sat = check_expr(inout env, inout ar, saexpr, -1, inout diag)
+                sai += 1
+            }
+            return TID_VOID()
+        }
+        if bytes_eq(name, "avx2_hsum_i32x8") or bytes_eq(name, "avx2_hsum_f32x8_i64") {
+            var sai: i32 = 0
+            while sai < c.c {
+                let said = ar.extra.ptr[usize(c.b + sai)]
+                let saexpr = ar.ptr[usize(said)].b
+                let _sat = check_expr(inout env, inout ar, saexpr, -1, inout diag)
+                sai += 1
+            }
+            return TID_I64()
+        }
+        // User or extern function
+        let fid = ty_find_fn(env, name)
+        if fid >= 0 {
+            let fe = env.funcs[usize(fid)]
+            if c.c != fe.params_count {
+                diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "wrong argument count in call")
+            }
+            var ai: i32 = 0
+            while ai < c.c {
+                let aid = ar.extra.ptr[usize(c.b + ai)]
+                let arg_n = ar.ptr[usize(aid)]
+                var exp: i32 = -1
+                if ai < fe.params_count {
+                    exp = env.params[usize(fe.params_start + ai)].ty_id
+                    ar.ptr[usize(aid)].a = env.params[usize(fe.params_start + ai)].mode
+                }
+                let at = check_expr(inout env, inout ar, arg_n.b, exp, inout diag)
+                if exp >= 0 and not ty_assignable(env, inout ar, exp, arg_n.b, at) {
+                    diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "argument type mismatch")
+                }
+                ai += 1
+            }
+            return fe.ret_ty_id
+        }
+        // Unqualified enum variant constructor
+        let vid = ty_find_variant_for(env, name, expected)
+        if vid >= 0 {
+            let ve = env.variants[usize(vid)]
+            check_variant_call_args(inout env, inout ar, cid, ve, inout diag)
+            return env.enums[usize(ve.enum_id)].ty_id
+        }
+        diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "unknown function or variant")
+        return TID_ERROR()
+    }
+
+    // Qualified enum variant constructor OR algebraic effect operation call: Effect.op(args)
+    if callee.kind == NK_FIELD_EXPR() {
+        let obj = ar.ptr[usize(callee.a)]
+        if obj.kind == NK_IDENT() {
+            let ename = ast_name(ar, callee.a)
+            let eff_id = ty_find_effect(env, ename)
+            if eff_id >= 0 {
+                let op_name = ast_name(ar, c.a)
+                let op_idx_abs = ty_find_eff_op(env, eff_id, op_name)
+                if op_idx_abs < 0 {
+                    diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "unknown effect operation")
+                    return TID_ERROR()
+                }
+                let op = env.eff_ops[usize(op_idx_abs)]
+                if c.c != op.params_count {
+                    diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "wrong argument count in effect call")
+                }
+                var ai: i32 = 0
+                while ai < c.c {
+                    let aid = ar.extra.ptr[usize(c.b + ai)]
+                    let arg_n = ar.ptr[usize(aid)]
+                    var exp: i32 = -1
+                    if ai < op.params_count {
+                        exp = env.params[usize(op.params_start + ai)].ty_id
+                        ar.ptr[usize(aid)].a = env.params[usize(op.params_start + ai)].mode
+                    }
+                    let at = check_expr(inout env, inout ar, arg_n.b, exp, inout diag)
+                    if exp >= 0 and not ty_assignable(env, inout ar, exp, arg_n.b, at) {
+                        diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "effect argument type mismatch")
+                    }
+                    ai += 1
+                }
+                ar.ptr[usize(cid)].pad = 1 + eff_id + op.op_idx * 256
+                return op.ret_ty_id
+            }
+            let eid = ty_find_enum(env, ename)
+            if eid >= 0 {
+                let ee = env.enums[usize(eid)]
+                let vname = ast_name(ar, c.a)
+                var vi: i32 = 0
+                while vi < ee.vars_count {
+                    let ve = env.variants[usize(ee.vars_start + vi)]
+                    if bytes_eq(ve.name, vname) {
+                        check_variant_call_args(inout env, inout ar, cid, ve, inout diag)
+                        return ee.ty_id
+                    }
+                    vi += 1
+                }
+            }
+        }
+    }
+
+    diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "unsupported call target")
+    return TID_ERROR()
+}
+
+// Reorder named enum variant arguments into canonical field order and type-check each payload.
+fn check_variant_call_args(env: inout TypeEnv, ar: inout AstArena, cid: i32, ve: let VariantEntry, diag: inout DiagBuf) {
+    let c = ar.ptr[usize(cid)]
+    var has_named = false
+    var ai: i32 = 0
+    while ai < c.c {
+        let aid = ar.extra.ptr[usize(c.b + ai)]
+        if ar.ptr[usize(aid)].name_len > 0 {
+            has_named = true
+        }
+        ai += 1
+    }
+    if has_named and c.c == ve.types_count {
+        var ordered = intpool_new(8)
+        var k: i32 = 0
+        while k < ve.types_count {
+            intpool_push(inout ordered, 0)
+            k += 1
+        }
+        ai = 0
+        while ai < c.c {
+            let aid = ar.extra.ptr[usize(c.b + ai)]
+            let an = ar.ptr[usize(aid)]
+            var slot: i32 = ai
+            if an.name_len > 0 {
+                let aname = ast_name(ar, aid)
+                slot = -1
+                var fi: i32 = 0
+                while fi < ve.types_count {
+                    let fname = env.var_field_names.ptr[usize(ve.types_start + fi)]
+                    if bytes_eq(fname, aname) {
+                        slot = fi
+                        break
+                    }
+                    fi += 1
+                }
+            }
+            if slot < 0 or slot >= ve.types_count {
+                diag_error(inout diag, ast_file(ar, aid), an.line, an.col, "unknown enum variant field name")
+            } else {
+                ordered.ptr[usize(slot)] = aid
+            }
+            ai += 1
+        }
+        ai = 0
+        while ai < c.c {
+            if ordered.ptr[usize(ai)] > 0 {
+                ar.extra.ptr[usize(c.b + ai)] = ordered.ptr[usize(ai)]
+            }
+            ai += 1
+        }
+        mem_free(ordered.ptr as *mut u8)
+    }
+    ai = 0
+    while ai < c.c {
+        let aid = ar.extra.ptr[usize(c.b + ai)]
+        var exp: i32 = -1
+        if ai < ve.types_count {
+            exp = env.var_tys.ptr[usize(ve.types_start + ai)]
+        }
+        let aexpr = ar.ptr[usize(aid)].b
+        let _at = check_expr(inout env, inout ar, aexpr, exp, inout diag)
+        ai += 1
+    }
+}
+
+fn check_field(env: inout TypeEnv, ar: inout AstArena, fid: i32, diag: inout DiagBuf) -> i32 {
+    let f = ar.ptr[usize(fid)]
+    let fname = ast_name(ar, fid)
+    // Qualified unit enum variant: Enum.Unit
+    let obj = ar.ptr[usize(f.a)]
+    if obj.kind == NK_IDENT() {
+        let oname = ast_name(ar, f.a)
+        if ty_lookup_local(env, oname) < 0 {
+            let eid = ty_find_enum(env, oname)
+            if eid >= 0 {
+                return env.enums[usize(eid)].ty_id
+            }
+        }
+    }
+    var ot = check_expr(inout env, inout ar, f.a, -1, inout diag)
+    if ot == TID_ERROR() {
+        return TID_ERROR()
+    }
+    // Auto-deref single pointer level
+    if env.types[usize(ot)].kind == TY_PTR() {
+        let inner = env.types[usize(ot)].elem_or_sym
+        if env.types[usize(inner)].kind == TY_STRUCT() or env.types[usize(inner)].kind == TY_SLICE() {
+            ot = inner
+        }
+    }
+    if env.types[usize(ot)].kind == TY_SLICE() {
+        if bytes_eq(fname, "ptr") {
+            let elem = env.types[usize(ot)].elem_or_sym
+            return ty_ptr(inout env, elem, 1)
+        }
+        if bytes_eq(fname, "len") {
+            return TID_USIZE()
+        }
+        diag_error(inout diag, ast_file(ar, fid), f.line, f.col, "unknown slice field")
+        return TID_ERROR()
+    }
+    if env.types[usize(ot)].kind == TY_STRUCT() {
+        let sid = env.types[usize(ot)].elem_or_sym
+        let se = env.structs[usize(sid)]
+        var i: i32 = 0
+        while i < se.fields_count {
+            let fe = env.fields[usize(se.fields_start + i)]
+            if bytes_eq(fe.name, fname) {
+                return fe.ty_id
+            }
+            i += 1
+        }
+        diag_error(inout diag, ast_file(ar, fid), f.line, f.col, "unknown struct field")
+        return TID_ERROR()
+    }
+    diag_error(inout diag, ast_file(ar, fid), f.line, f.col, "field access on non-struct/slice")
+    return TID_ERROR()
+}

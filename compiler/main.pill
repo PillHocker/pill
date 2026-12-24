@@ -1,0 +1,527 @@
+// compiler/main.pill — Pill Compiler CLI (written 100% in Pill)
+// Commands:
+//   pillc check     <file.pill>   — lex, parse, type-check, and MVS-check (with imports)
+//   pillc stats     <file.pill>   — same as check, plus summary counts
+//   pillc mir       <file.pill>   — lower to SSA MIR, optimize, verify, and dump
+//   pillc mir-stats <file.pill>   — same as mir, summary counts only
+//   pillc phase2-demo             — run comptime VM, effects, / no_alloc, and MIR demo
+
+import support.core
+import frontend.token
+import frontend.lexer
+import frontend.ast
+import frontend.parser
+import sema.types
+import sema.mvs
+import mir.ir
+import vm.bytecode
+import effects.lower
+import backend.x64
+import backend.pe
+import backend.elf
+import backend.regalloc
+import backend.codegen
+import backend.mir_x64
+import tooling.lsp
+
+fn has_visited(visited: let ArgList, path: [u8]) -> bool {
+    var i: usize = 0
+    while i < visited.len {
+        if bytes_eq(visited.ptr[i], path) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn load_and_parse(
+    path: [u8],
+    ar: inout AstArena,
+    decls: inout IntPool,
+    visited: inout ArgList,
+    total_toks: inout i64,
+    diag: inout DiagBuf,
+) {
+    if has_visited(visited, path) {
+        return
+    }
+    arglist_push(inout visited, path)
+
+    let fd = read_file_all(path)
+    if not fd.ok {
+        diag_error(inout diag, path, 1, 1, "failed to read source file")
+        return
+    }
+
+    let file_id = srctab_add(inout ar.sources, path, fd.data)
+    var toks = tokvec_new(256)
+    lex_source(path, file_id, fd.data, inout toks, inout diag)
+    total_toks += i64(toks.len)
+
+    var imports = intpool_new(8)
+    var p = parser_new(toks, file_id, path)
+    parse_file(inout p, inout ar, inout decls, inout imports, inout diag)
+
+    let dir = path_dirname(path)
+    var i: usize = 0
+    while i < imports.len {
+        let imp_id = imports.ptr[i]
+        let mod_name = ast_name(ar, imp_id)
+        var imp_path = join_import_path(dir, mod_name)
+        if mod_name.len > 4 and bytes_eq(mod_name[0..4], "std.") {
+            let test_fd = read_file_all(imp_path)
+            if not test_fd.ok {
+                imp_path = join_import_path("stdlib", mod_name[4..mod_name.len])
+            } else {
+                mem_free(test_fd.data.ptr)
+            }
+        }
+        load_and_parse(imp_path, inout ar, inout decls, inout visited, inout total_toks, inout diag)
+        i += 1
+    }
+    mem_free(imports.ptr as *mut u8)
+    mem_free(toks.ptr as *mut u8)
+}
+
+fn run_phase2_demo() -> i32 {
+    var env = ty_env_new()
+    var vm = vm_new()
+
+    // 1. Comptime bytecode VM: compute sum(1..=10) = 55 in a VM loop
+    vm_emit(inout vm, VM_PUSH(), 0)   // local 0: sum = 0
+    vm_emit(inout vm, VM_STORE(), 0)
+    vm_emit(inout vm, VM_PUSH(), 1)   // local 1: i = 1
+    vm_emit(inout vm, VM_STORE(), 1)
+    let loop_pc = i64(vm.code_len)
+    vm_emit(inout vm, VM_LOAD(), 1)
+    vm_emit(inout vm, VM_PUSH(), 11)
+    vm_emit(inout vm, VM_LT(), 0)
+    let jz_pc = vm_emit(inout vm, VM_JZ(), 0)
+    vm_emit(inout vm, VM_LOAD(), 0)
+    vm_emit(inout vm, VM_LOAD(), 1)
+    vm_emit(inout vm, VM_ADD(), 0)
+    vm_emit(inout vm, VM_STORE(), 0)
+    vm_emit(inout vm, VM_LOAD(), 1)
+    vm_emit(inout vm, VM_PUSH(), 1)
+    vm_emit(inout vm, VM_ADD(), 0)
+    vm_emit(inout vm, VM_STORE(), 1)
+    vm_emit(inout vm, VM_JMP(), loop_pc)
+    vm.code[jz_pc].imm = i64(vm.code_len)
+    vm_emit(inout vm, VM_LOAD(), 0)
+    vm_emit(inout vm, VM_HALT(), 0)
+    let sum_val = vm_run(inout vm, inout env)
+
+    // 2. Comptime generic instantiation via bytecode VM: Vec[i64], Result[u16, i32], Option[i64]
+    var vm2 = vm_new()
+    vm_emit(inout vm2, VM_PUSH(), i64(TID_I64()))
+    vm_emit(inout vm2, VM_MAKE_VEC(), 0)
+    vm_emit(inout vm2, VM_HALT(), 0)
+    let vec_tid = i32(vm_run(inout vm2, inout env))
+
+    var vm3 = vm_new()
+    vm_emit(inout vm3, VM_PUSH(), i64(TID_U16()))
+    vm_emit(inout vm3, VM_PUSH(), i64(TID_I32()))
+    vm_emit(inout vm3, VM_MAKE_RESULT(), 0)
+    vm_emit(inout vm3, VM_HALT(), 0)
+    let res_tid = i32(vm_run(inout vm3, inout env))
+
+    var vm4 = vm_new()
+    vm_emit(inout vm4, VM_PUSH(), i64(TID_I64()))
+    vm_emit(inout vm4, VM_MAKE_OPTION(), 0)
+    vm_emit(inout vm4, VM_HALT(), 0)
+    let opt_tid = i32(vm_run(inout vm4, inout env))
+
+    // Query @size_of / @align_of via VM
+    var vm5 = vm_new()
+    vm_emit(inout vm5, VM_PUSH(), i64(vec_tid))
+    vm_emit(inout vm5, VM_SIZE_OF(), 0)
+    vm_emit(inout vm5, VM_HALT(), 0)
+    let vec_sz = vm_run(inout vm5, inout env)
+
+    var vm6 = vm_new()
+    vm_emit(inout vm6, VM_PUSH(), i64(res_tid))
+    vm_emit(inout vm6, VM_SIZE_OF(), 0)
+    vm_emit(inout vm6, VM_HALT(), 0)
+    let res_sz = vm_run(inout vm6, inout env)
+
+    // 3. Evidence-passing lowering for swappable `Allocator` arena + `yield` projection inlining
+    var m = mir_new()
+    let alloc_fn = eff_lower_arena_alloc_fn(inout m, vec_tid)
+    let _with_fn = eff_lower_with_allocator(inout m, vec_tid)
+    let yield_fn = eff_lower_yield_projection_inline(inout m, env.types[usize(TID_I64())].size)
+
+    // Also emit a tiny constant-folding + DCE verification function: (2 + 3 * 4) + unused dead calc
+    let opt_fn = mir_add_func(inout m, "demo_const_fold_dce", TID_I64(), 0)
+    let obb = mir_add_block(inout m, opt_fn)
+    let c2 = mir_emit_const(inout m, opt_fn, obb, TID_I64(), 2)
+    let c3 = mir_emit_const(inout m, opt_fn, obb, TID_I64(), 3)
+    let c4 = mir_emit_const(inout m, opt_fn, obb, TID_I64(), 4)
+    let mul = mir_emit_bin(inout m, opt_fn, obb, MOP_MUL(), TID_I64(), c3, c4)
+    let add = mir_emit_bin(inout m, opt_fn, obb, MOP_ADD(), TID_I64(), c2, mul)
+    let dead_a = mir_emit_const(inout m, opt_fn, obb, TID_I64(), 99)
+    let dead_b = mir_emit_const(inout m, opt_fn, obb, TID_I64(), 100)
+    let _dead_sum = mir_emit_bin(inout m, opt_fn, obb, MOP_ADD(), TID_I64(), dead_a, dead_b)
+    mir_emit_ret(inout m, obb, add, TID_I64())
+
+    // 4. Static `/ no_alloc` verification:
+    //    - yield_fn (no_alloc, pure pointer math) => 0 violations
+    //    - alloc_fn if temporarily marked no_alloc => 1 violation caught!
+    let no_alloc_ok = eff_verify_no_alloc(m, yield_fn)
+    m.funcs[usize(alloc_fn)].no_alloc = 1
+    let no_alloc_caught = eff_verify_no_alloc(m, alloc_fn)
+    m.funcs[usize(alloc_fn)].no_alloc = 0
+
+    // 5. Run Constant Folding, DCE, and SSA MIR Verifier
+    mir_const_fold(inout m)
+    mir_dce(inout m)
+    let v_errs = mir_verify(inout m)
+
+    out_str("comptime_loop_sum: ")
+    out_i64(sum_val)
+    out_str("\ncomptime_vec_i64_size: ")
+    out_i64(vec_sz)
+    out_str("\ncomptime_result_u16_i32_size: ")
+    out_i64(res_sz)
+    out_str("\ncomptime_option_i64_tid: ")
+    out_i64(i64(opt_tid))
+    out_str("\nno_alloc_clean_violations: ")
+    out_i64(i64(no_alloc_ok))
+    out_str("\nno_alloc_caught_violations: ")
+    out_i64(i64(no_alloc_caught))
+    out_str("\nmir_folded: ")
+    out_i64(i64(m.folded_count))
+    out_str("\nmir_dce_removed: ")
+    out_i64(i64(m.dce_count))
+    out_str("\nmir_verify_errors: ")
+    out_i64(i64(v_errs))
+    out_str("\n---\n")
+    mir_dump(m)
+
+    if v_errs != 0 or vm.err != 0 or vm2.err != 0 or vm3.err != 0 or sum_val != 55 or vec_sz != 24 or res_sz != 16 or no_alloc_ok != 0 or no_alloc_caught != 1 {
+        return 1
+    }
+    return 0
+}
+
+// Clean source formatter: normalizes CRLF->LF, tabs->4 spaces, trims trailing spaces,
+// collapses 3+ blank lines to 1, and ensures a single trailing newline.
+fn run_fmt_file(path: [u8]) -> i32 {
+    let fd = read_file_all(path)
+    if not fd.ok {
+        err_str("fmt: failed to read file\n")
+        return 1
+    }
+    let src = fd.data
+    var out = bytebuf_new(src.len + 16)
+    var blank_run: i32 = 0
+    var i: usize = 0
+    while i < src.len {
+        let line_start = i
+        while i < src.len and src[i] != b'\n' {
+            i += 1
+        }
+        var line_end = i
+        if line_end > line_start and src[line_end - 1] == b'\r' {
+            line_end -= 1
+        }
+        while line_end > line_start and (src[line_end - 1] == b' ' or src[line_end - 1] == b'\t') {
+            line_end -= 1
+        }
+        if line_end == line_start {
+            blank_run += 1
+            if blank_run <= 1 and out.len > 0 {
+                bytebuf_push(inout out, b'\n')
+            }
+        } else {
+            blank_run = 0
+            var j = line_start
+            while j < line_end {
+                if src[j] == b'\t' {
+                    bytebuf_append(inout out, "    ")
+                } else {
+                    bytebuf_push(inout out, src[j])
+                }
+                j += 1
+            }
+            bytebuf_push(inout out, b'\n')
+        }
+        if i < src.len and src[i] == b'\n' {
+            i += 1
+        }
+    }
+    let ok = write_file_all(path, out.ptr, out.len)
+    mem_free(out.ptr)
+    mem_free(src.ptr)
+    if not ok {
+        err_str("fmt: failed to write file\n")
+        return 1
+    }
+    out_str("formatted ")
+    out_str(path)
+    out_str("\n")
+    return 0
+}
+
+fn main() -> i32 {
+    let args = get_cli_args()
+    if args.len >= 2 and bytes_eq(args.ptr[1], "phase2-demo") {
+        return run_phase2_demo()
+    }
+    if args.len >= 2 and bytes_eq(args.ptr[1], "lsp") {
+        return run_lsp_server()
+    }
+    if args.len >= 2 and (bytes_eq(args.ptr[1], "version") or bytes_eq(args.ptr[1], "--version") or bytes_eq(args.ptr[1], "-v")) {
+        out_str("pillc 0.2.0 (self-hosted SSA MIR + x86-64/AVX2/FMA3, targets: windows pe32+, linux elf64)\n")
+        return 0
+    }
+    if args.len < 3 {
+        err_str("pillc — Pill Compiler (frontend + comptime VM + effects + SSA MIR + native x86-64/AVX2/PE32+/ELF64)\n")
+        err_str("usage:\n")
+        err_str("  pillc build     [--target windows|linux] [--ast|--mir] <file.pill> [-o <output>]\n")
+        err_str("  pillc run       <file.pill>\n")
+        err_str("  pillc test      <file.pill>\n")
+        err_str("  pillc check     [--json] <file.pill>\n")
+        err_str("  pillc lsp\n")
+        err_str("  pillc fmt       <file.pill>\n")
+        err_str("  pillc stats     <file.pill>\n")
+        err_str("  pillc mir       <file.pill>\n")
+        err_str("  pillc mir-stats <file.pill>\n")
+        err_str("  pillc phase2-demo\n")
+        err_str("  pillc version\n")
+        return 2
+    }
+
+    let cmd = args.ptr[1]
+    if bytes_eq(cmd, "fmt") {
+        return run_fmt_file(args.ptr[2])
+    }
+
+    var json_mode = false
+    var entry = args.ptr[2]
+    if bytes_eq(cmd, "check") and args.len >= 4 and bytes_eq(args.ptr[2], "--json") {
+        json_mode = true
+        entry = args.ptr[3]
+    }
+    let do_build = bytes_eq(cmd, "build")
+    let do_run = bytes_eq(cmd, "run")
+    let do_test = bytes_eq(cmd, "test")
+    let show_stats = bytes_eq(cmd, "stats")
+    let show_mir = bytes_eq(cmd, "mir")
+    let show_mir_stats = bytes_eq(cmd, "mir-stats")
+    if not do_build and not do_run and not do_test and not bytes_eq(cmd, "check") and not show_stats and not show_mir and not show_mir_stats {
+        err_str("unknown command\n")
+        return 2
+    }
+
+    var out_path = "a.exe"
+    var use_mir_backend = true
+    var target_linux = false
+    if do_build {
+        var ai: usize = 2
+        var got_entry = false
+        while ai < args.len {
+            let a = args.ptr[ai]
+            if bytes_eq(a, "--mir") {
+                use_mir_backend = true
+                ai += 1
+            } else if bytes_eq(a, "--ast") {
+                use_mir_backend = false
+                ai += 1
+            } else if bytes_eq(a, "--target") and ai + 1 < args.len {
+                if bytes_eq(args.ptr[ai + 1], "linux") {
+                    target_linux = true
+                } else {
+                    target_linux = false
+                }
+                ai += 2
+            } else if bytes_eq(a, "--target=linux") {
+                target_linux = true
+                ai += 1
+            } else if bytes_eq(a, "--target=windows") {
+                target_linux = false
+                ai += 1
+            } else if bytes_eq(a, "-o") and ai + 1 < args.len {
+                out_path = args.ptr[ai + 1]
+                ai += 2
+            } else if not got_entry {
+                entry = a
+                got_entry = true
+                ai += 1
+            } else {
+                ai += 1
+            }
+        }
+    }
+
+    var diag = diag_new(false)
+    if json_mode {
+        diag.json = true
+        out_str("[")
+    }
+    var ar = ast_new(1024)
+    var decls = intpool_new(64)
+    var visited = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+    var total_toks: i64 = 0
+
+    load_and_parse(entry, inout ar, inout decls, inout visited, inout total_toks, inout diag)
+
+    var env = ty_env_new()
+    var mvs_state = mvs_new()
+    if diag.err_count == 0 {
+        typecheck_program(inout env, inout ar, decls, inout diag)
+    }
+    if diag.err_count == 0 {
+        vm_fold_program(inout env, inout ar, inout diag)
+    }
+    if diag.err_count == 0 {
+        mvs_check_program(inout mvs_state, env, ar, inout diag)
+    }
+
+    if json_mode {
+        out_str("]\n")
+        if diag.err_count > 0 { return 1 }
+        return 0
+    }
+
+    if do_build {
+        if diag.err_count > 0 {
+            return 1
+        }
+        if use_mir_backend or target_linux {
+            var mod = mir_new()
+            mir_lower_program(inout mod, env, ar)
+            mir_optimize(inout mod)
+            let verrs = mir_verify(inout mod)
+            if verrs > 0 {
+                return 1
+            }
+            var ok = false
+            if target_linux {
+                ok = backend_compile_mir_elf(mod, env, out_path, inout diag)
+            } else {
+                ok = backend_compile_mir_pe(mod, env, out_path, inout diag)
+            }
+            if not ok {
+                return 1
+            }
+            return 0
+        }
+        let ok = backend_compile_pe(env, ar, out_path, inout diag)
+        if not ok {
+            return 1
+        }
+        return 0
+    }
+
+    if do_run {
+        if diag.err_count > 0 {
+            return 1
+        }
+        let tmp_exe = ".\\__pill_run_tmp.exe"
+        var mod = mir_new()
+        mir_lower_program(inout mod, env, ar)
+        mir_optimize(inout mod)
+        let verrs = mir_verify(inout mod)
+        if verrs > 0 {
+            return 1
+        }
+        if not backend_compile_mir_pe(mod, env, tmp_exe, inout diag) {
+            return 1
+        }
+        return run_exe_wait(tmp_exe)
+    }
+
+    if do_test {
+        if diag.err_count > 0 {
+            err_str("FAIL ")
+            err_str(entry)
+            err_str(" (compile error)\n")
+            return 1
+        }
+        let tmp_exe = ".\\__pill_test_tmp.exe"
+        var mod = mir_new()
+        mir_lower_program(inout mod, env, ar)
+        mir_optimize(inout mod)
+        let verrs = mir_verify(inout mod)
+        var ok = false
+        if verrs == 0 {
+            ok = backend_compile_mir_pe(mod, env, tmp_exe, inout diag)
+        }
+        if not ok {
+            err_str("FAIL ")
+            err_str(entry)
+            err_str(" (emit error)\n")
+            return 1
+        }
+        let ec = run_exe_wait(tmp_exe)
+        if ec == 0 {
+            out_str("PASS ")
+            out_str(entry)
+            out_str("\n")
+            return 0
+        }
+        err_str("FAIL ")
+        err_str(entry)
+        err_str(" (exit ")
+        err_i64(i64(ec))
+        err_str(")\n")
+        return 1
+    }
+
+    if (show_mir or show_mir_stats) and diag.err_count == 0 {
+        var mod = mir_new()
+        mir_lower_program(inout mod, env, ar)
+        mir_optimize(inout mod)
+        let verrs = mir_verify(inout mod)
+        if show_mir {
+            mir_dump(mod)
+        }
+        if show_mir_stats {
+            out_str("mir_funcs: ")
+            out_i64(i64(mod.funcs_len))
+            out_str("\nmir_blocks: ")
+            out_i64(i64(mod.blocks_len))
+            out_str("\nmir_insts: ")
+            out_i64(i64(mod.insts_len))
+            out_str("\nmir_folded: ")
+            out_i64(i64(mod.folded_count))
+            out_str("\nmir_dce_removed: ")
+            out_i64(i64(mod.dce_count))
+            out_str("\nmir_verify_errors: ")
+            out_i64(i64(verrs))
+            out_str("\n")
+        }
+        if verrs > 0 {
+            return 1
+        }
+        return 0
+    }
+
+    if show_stats {
+        out_str("files: ")
+        out_i64(i64(visited.len))
+        out_str("\ntokens: ")
+        out_i64(total_toks)
+        out_str("\nast_nodes: ")
+        out_i64(i64(ar.len))
+        out_str("\nstructs: ")
+        out_i64(i64(env.structs_len))
+        out_str("\nenums: ")
+        out_i64(i64(env.enums_len))
+        out_str("\nfunctions: ")
+        out_i64(i64(env.funcs_len))
+        out_str("\nmvs_calls_checked: ")
+        out_i64(i64(mvs_state.call_checks))
+        out_str("\nmvs_move_checks: ")
+        out_i64(i64(mvs_state.move_checks))
+        out_str("\nerrors: ")
+        out_i64(i64(diag.err_count))
+        out_str("\n")
+    }
+
+    if diag.err_count > 0 {
+        return 1
+    }
+    return 0
+}

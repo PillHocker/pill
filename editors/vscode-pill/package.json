@@ -1,0 +1,35 @@
+{
+  "name": "pill",
+  "displayName": "Pill Language",
+  "description": "Syntax highlighting for the Pill programming language (.pill)",
+  "version": "0.1.0",
+  "publisher": "pill-lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.60.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "pill",
+        "aliases": ["Pill", "pill"],
+        "extensions": [".pill"],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/pill-icon.svg",
+          "dark": "./icons/pill-icon-dark.svg"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "pill",
+        "scopeName": "source.pill",
+        "path": "./syntaxes/pill.tmLanguage.json"
+      }
+    ]
+  }
+}

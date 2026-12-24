@@ -1,0 +1,82 @@
+// stdlib/core/math.pill — Pure integer & floating-point math helpers
+
+pub fn abs_i64(x: i64) -> i64 {
+    if x < 0 { return -x }
+    return x
+}
+
+pub fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { return a }
+    return b
+}
+
+pub fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { return a }
+    return b
+}
+
+pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+pub fn pow_i64(base: i64, exp: i64) -> i64 {
+    if exp <= 0 { return 1 }
+    var res: i64 = 1
+    var b = base
+    var e = exp
+    while e > 0 {
+        if (e & 1) != 0 {
+            res *= b
+        }
+        b *= b
+        e = e >> 1
+    }
+    return res
+}
+
+pub fn gcd_i64(a: i64, b: i64) -> i64 {
+    var x = abs_i64(a)
+    var y = abs_i64(b)
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+pub fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { return -x }
+    return x
+}
+
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { return a }
+    return b
+}
+
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { return a }
+    return b
+}
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+pub fn is_pow2_usize(x: usize) -> bool {
+    return x != 0 and (x & (x - 1)) == 0
+}
+
+pub fn next_pow2_usize(x: usize) -> usize {
+    if x <= 1 { return 1 }
+    var p: usize = 1
+    while p < x {
+        p = p << 1
+    }
+    return p
+}

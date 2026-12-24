@@ -1,0 +1,326 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Pill",
+  "scopeName": "source.pill",
+  "fileTypes": ["pill"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#import" },
+    { "include": "#extern" },
+    { "include": "#fn-declaration" },
+    { "include": "#struct-declaration" },
+    { "include": "#enum-declaration" },
+    { "include": "#statements" }
+  ],
+  "repository": {
+    "statements": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#strings" },
+        { "include": "#bytes" },
+        { "include": "#numbers" },
+        { "include": "#binding" },
+        { "include": "#for-binding" },
+        { "include": "#keywords" },
+        { "include": "#builtins" },
+        { "include": "#primitive-types" },
+        { "include": "#struct-literal" },
+        { "include": "#member-access" },
+        { "include": "#function-call" },
+        { "include": "#user-types" },
+        { "include": "#constants" },
+        { "include": "#operators" },
+        { "include": "#punctuation" },
+        { "include": "#identifiers" }
+      ]
+    },
+
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.pill",
+          "match": "(//).*$",
+          "captures": { "1": { "name": "punctuation.definition.comment.pill" } }
+        },
+        { "include": "#block-comment" }
+      ]
+    },
+    "block-comment": {
+      "name": "comment.block.pill",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "beginCaptures": { "0": { "name": "punctuation.definition.comment.begin.pill" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.comment.end.pill" } },
+      "patterns": [{ "include": "#block-comment" }]
+    },
+
+    "escapes": {
+      "patterns": [
+        { "name": "constant.character.escape.pill", "match": "\\\\(?:[nrt0\\\\'\"]|x[0-9A-Fa-f]{2})" },
+        { "name": "invalid.illegal.escape.pill", "match": "\\\\." }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.pill",
+      "begin": "\"",
+      "end": "\"",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.pill" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.pill" } },
+      "patterns": [{ "include": "#escapes" }]
+    },
+    "bytes": {
+      "name": "string.quoted.single.byte.pill",
+      "match": "\\b(b)(')(\\\\(?:[nrt0\\\\'\"]|x[0-9A-Fa-f]{2})|[^\\\\'])(')",
+      "captures": {
+        "1": { "name": "storage.type.string.pill" },
+        "2": { "name": "punctuation.definition.string.begin.pill" },
+        "3": { "patterns": [{ "include": "#escapes" }] },
+        "4": { "name": "punctuation.definition.string.end.pill" }
+      }
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.pill", "match": "\\b0[xX][0-9A-Fa-f_]+\\b" },
+        { "name": "constant.numeric.binary.pill", "match": "\\b0[bB][01_]+\\b" },
+        { "name": "constant.numeric.decimal.pill", "match": "\\b[0-9][0-9_]*\\b" }
+      ]
+    },
+
+    "import": {
+      "match": "\\b(import)\\s+([A-Za-z_][A-Za-z0-9_.]*)",
+      "captures": {
+        "1": { "name": "keyword.control.import.pill" },
+        "2": { "name": "entity.name.namespace.pill" }
+      }
+    },
+    "extern": {
+      "match": "\\b(extern)\\s+(\"[^\"]*\")",
+      "captures": {
+        "1": { "name": "storage.modifier.extern.pill" },
+        "2": { "name": "string.quoted.double.abi.pill" }
+      }
+    },
+
+    "fn-declaration": {
+      "comment": "fn name(params) -> Ret — parameters get their own scope",
+      "begin": "\\b(?:(pub)\\s+)?(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
+      "end": "\\)",
+      "beginCaptures": {
+        "1": { "name": "storage.modifier.visibility.pill" },
+        "2": { "name": "storage.type.function.pill keyword.declaration.function.pill" },
+        "3": { "name": "entity.name.function.declaration.pill" },
+        "4": { "name": "punctuation.section.parameters.begin.pill" }
+      },
+      "endCaptures": { "0": { "name": "punctuation.section.parameters.end.pill" } },
+      "patterns": [
+        { "include": "#comments" },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(:)",
+          "captures": {
+            "1": { "name": "variable.parameter.pill" },
+            "2": { "name": "punctuation.separator.type.pill" }
+          }
+        },
+        { "include": "#type-expression" },
+        { "include": "#punctuation" }
+      ]
+    },
+
+    "struct-declaration": {
+      "begin": "\\b(?:(pub)\\s+)?(struct)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\{)",
+      "end": "\\}",
+      "beginCaptures": {
+        "1": { "name": "storage.modifier.visibility.pill" },
+        "2": { "name": "storage.type.struct.pill keyword.declaration.struct.pill" },
+        "3": { "name": "entity.name.type.struct.pill" },
+        "4": { "name": "punctuation.section.block.begin.pill" }
+      },
+      "endCaptures": { "0": { "name": "punctuation.section.block.end.pill" } },
+      "patterns": [
+        { "include": "#comments" },
+        {
+          "match": "\\b(?:(pub)\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*(:)",
+          "captures": {
+            "1": { "name": "storage.modifier.visibility.pill" },
+            "2": { "name": "variable.other.property.declaration.pill" },
+            "3": { "name": "punctuation.separator.type.pill" }
+          }
+        },
+        { "include": "#type-expression" },
+        { "include": "#punctuation" }
+      ]
+    },
+
+    "enum-declaration": {
+      "begin": "\\b(?:(pub)\\s+)?(enum|effect)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\{)",
+      "end": "\\}",
+      "beginCaptures": {
+        "1": { "name": "storage.modifier.visibility.pill" },
+        "2": { "name": "storage.type.enum.pill keyword.declaration.enum.pill" },
+        "3": { "name": "entity.name.type.enum.pill" },
+        "4": { "name": "punctuation.section.block.begin.pill" }
+      },
+      "endCaptures": { "0": { "name": "punctuation.section.block.end.pill" } },
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#fn-declaration" },
+        {
+          "begin": "\\(",
+          "end": "\\)",
+          "patterns": [{ "include": "#type-expression" }, { "include": "#punctuation" }]
+        },
+        { "name": "variable.other.enummember.pill", "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b" },
+        { "include": "#punctuation" }
+      ]
+    },
+
+    "type-expression": {
+      "patterns": [
+        { "include": "#comments" },
+        { "name": "storage.modifier.pill", "match": "\\b(mut|inout|sink)\\b" },
+        { "include": "#primitive-types" },
+        { "name": "entity.name.type.pill", "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b" },
+        { "name": "keyword.operator.pointer.pill", "match": "\\*" },
+        { "name": "keyword.operator.arrow.pill", "match": "->" },
+        { "include": "#numbers" }
+      ]
+    },
+
+    "binding": {
+      "comment": "let x / var x — immutable and mutable bindings get distinct scopes",
+      "patterns": [
+        {
+          "match": "\\b(let)\\s+(?:(mut)\\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.let.pill keyword.declaration.let.pill" },
+            "2": { "name": "storage.modifier.mut.pill" },
+            "3": { "name": "variable.other.declaration.let.pill" }
+          }
+        },
+        {
+          "match": "\\b(var)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.var.pill keyword.declaration.var.pill" },
+            "2": { "name": "variable.other.declaration.var.pill" }
+          }
+        },
+        {
+          "comment": "type annotation after a binding: `: Type =`",
+          "match": "(?<=[A-Za-z0-9_])\\s*(:)\\s*((?:\\*\\s*)?(?:mut\\s+)?\\[?\\s*[A-Za-z_][A-Za-z0-9_]*\\s*\\]?)(?=\\s*=(?!=))",
+          "captures": {
+            "1": { "name": "punctuation.separator.type.pill" },
+            "2": { "patterns": [{ "include": "#type-expression" }, { "include": "#punctuation" }] }
+          }
+        }
+      ]
+    },
+    "for-binding": {
+      "match": "\\b(for)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(in)\\b",
+      "captures": {
+        "1": { "name": "keyword.control.loop.pill" },
+        "2": { "name": "variable.other.declaration.loop.pill" },
+        "3": { "name": "keyword.control.loop.pill" }
+      }
+    },
+
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.conditional.pill", "match": "\\b(if|else|match)\\b" },
+        { "name": "keyword.control.loop.pill", "match": "\\b(while|for|in|break|continue)\\b" },
+        { "name": "keyword.control.flow.pill", "match": "\\b(return|yield)\\b" },
+        { "name": "keyword.control.import.pill", "match": "\\bimport\\b" },
+        { "name": "keyword.other.effect.pill", "match": "\\b(with|comptime|subscript)\\b" },
+        { "name": "storage.type.pill", "match": "\\b(fn|struct|enum|effect|let|var)\\b" },
+        { "name": "storage.modifier.pill", "match": "\\b(pub|extern|mut|inout|sink)\\b" },
+        { "name": "keyword.operator.logical.pill", "match": "\\b(and|or|not)\\b" },
+        { "name": "keyword.operator.cast.pill", "match": "\\bas\\b" },
+        { "name": "constant.language.boolean.pill", "match": "\\b(true|false)\\b" }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        { "name": "support.function.builtin.pill", "match": "@[A-Za-z_][A-Za-z0-9_]*" },
+        {
+          "name": "support.function.builtin.pill",
+          "match": "\\b(make_slice|mem_alloc|mem_free|mem_copy|bytes_eq)\\b(?=\\s*\\()"
+        }
+      ]
+    },
+    "primitive-types": {
+      "name": "support.type.primitive.pill",
+      "match": "\\b(i8|i16|i32|i64|isize|u8|u16|u32|u64|usize|f32|f64|bool|void)\\b"
+    },
+    "struct-literal": {
+      "comment": "TypeName { field: value }",
+      "match": "\\b([A-Z][A-Za-z0-9_]*)\\s*(?=\\{)",
+      "captures": { "1": { "name": "entity.name.type.pill" } }
+    },
+    "member-access": {
+      "patterns": [
+        {
+          "match": "(\\.)([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "punctuation.accessor.pill" },
+            "2": { "name": "entity.name.function.member.pill" }
+          }
+        },
+        {
+          "match": "(\\.)([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "punctuation.accessor.pill" },
+            "2": { "name": "variable.other.property.pill" }
+          }
+        },
+        {
+          "comment": "field name inside a struct literal: `name: value`",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(:)(?!:)",
+          "captures": {
+            "1": { "name": "variable.other.property.pill" },
+            "2": { "name": "punctuation.separator.key-value.pill" }
+          }
+        }
+      ]
+    },
+    "function-call": {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+      "captures": { "1": { "name": "entity.name.function.call.pill" } }
+    },
+    "user-types": {
+      "comment": "PascalCase identifiers are treated as types / enum names",
+      "name": "entity.name.type.pill",
+      "match": "\\b[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*\\b"
+    },
+    "constants": {
+      "comment": "SCREAMING_CASE identifiers are constants",
+      "name": "variable.other.constant.pill",
+      "match": "\\b[A-Z][A-Z0-9_]*\\b"
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.arrow.pill", "match": "->|=>" },
+        { "name": "keyword.operator.range.pill", "match": "\\.\\." },
+        { "name": "keyword.operator.comparison.pill", "match": "==|!=|<=|>=" },
+        { "name": "keyword.operator.bitwise.shift.pill", "match": "<<|>>" },
+        { "name": "keyword.operator.comparison.pill", "match": "<|>" },
+        { "name": "keyword.operator.assignment.compound.pill", "match": "\\+=|-=|\\*=|/=" },
+        { "name": "keyword.operator.assignment.pill", "match": "=" },
+        { "name": "keyword.operator.arithmetic.pill", "match": "[+\\-*/%]" },
+        { "name": "keyword.operator.bitwise.pill", "match": "[&|^]" },
+        { "name": "keyword.operator.other.pill", "match": "[?]" }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        { "name": "punctuation.separator.comma.pill", "match": "," },
+        { "name": "punctuation.terminator.pill", "match": ";" },
+        { "name": "punctuation.separator.colon.pill", "match": ":" },
+        { "name": "punctuation.accessor.pill", "match": "\\." },
+        { "name": "punctuation.brackets.pill", "match": "[\\[\\]{}()]" }
+      ]
+    },
+    "identifiers": {
+      "name": "variable.other.pill",
+      "match": "\\b[a-z_][A-Za-z0-9_]*\\b"
+    }
+  }
+}

@@ -1,0 +1,9 @@
+// examples/hello_linux.pill — Minimal Hello World in Pill (Static zero-libc Linux ELF64)
+// Build with: pillc build --target linux examples/hello_linux.pill -o hello
+
+import std.core.io_linux
+
+fn main() -> i32 {
+    println("Hello, world!")
+    return 0
+}

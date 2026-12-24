@@ -1,0 +1,295 @@
+// compiler/backend/regalloc.pill — Loop-weighted callee-saved register allocator
+// Promotes up to 7 hottest scalar locals per function into Microsoft x64 callee-saved GPRs:
+//   RBX, RDI, RSI, R12, R13, R14, R15
+// All 7 survive every function call with zero spilling.
+
+// sizeof(RaEntry) = 32 bytes (16 + 4 * i32)
+pub struct RaEntry {
+    name: [u8],
+    weight: i32,
+    banned: i32,    // 1 if address-taken, inout, aggregate, or shadowed
+    reg: i32,       // -1 = stack slot, else physical register
+    seen_decl: i32, // detects shadowing within the same function
+}
+
+pub struct RegAlloc {
+    entries: *mut RaEntry,
+    len: usize,
+    cap: usize,
+    used_regs: IntPool,
+}
+
+fn ra_callee_reg(slot: i32) -> i32 {
+    if slot == 0 { return REG_RBX() }
+    if slot == 1 { return REG_RDI() }
+    if slot == 2 { return REG_RSI() }
+    if slot == 3 { return REG_R12() }
+    if slot == 4 { return REG_R13() }
+    if slot == 5 { return REG_R14() }
+    return REG_R15()
+}
+
+fn ra_new() -> RegAlloc {
+    return RegAlloc {
+        entries: mem_alloc(usize(64 * 32)) as *mut RaEntry,
+        len: 0,
+        cap: 64,
+        used_regs: intpool_new(8),
+    }
+}
+
+fn ra_free(ra: inout RegAlloc) {
+    mem_free(ra.entries as *mut u8)
+    mem_free(ra.used_regs.ptr as *mut u8)
+}
+
+fn ra_find(ra: let RegAlloc, name: [u8]) -> i32 {
+    var i: usize = 0
+    while i < ra.len {
+        if bytes_eq(ra.entries[i].name, name) {
+            return i32(i)
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn ra_get_or_add(ra: inout RegAlloc, name: [u8]) -> i32 {
+    let idx = ra_find(ra, name)
+    if idx >= 0 {
+        return idx
+    }
+    if ra.len >= ra.cap {
+        let ncap = ra.cap * 2
+        let np = mem_alloc(ncap * 32) as *mut RaEntry
+        mem_copy(np as *mut u8, ra.entries as *u8, ra.len * 32)
+        mem_free(ra.entries as *mut u8)
+        ra.entries = np
+        ra.cap = ncap
+    }
+    let id = i32(ra.len)
+    ra.entries[ra.len] = RaEntry { name: name, weight: 0, banned: 0, reg: -1, seen_decl: 0 }
+    ra.len += 1
+    return id
+}
+
+fn ra_weight(depth: i32) -> i32 {
+    if depth == 0 { return 1 }
+    if depth == 1 { return 16 }
+    if depth == 2 { return 256 }
+    return 4096
+}
+
+fn ra_is_scalar_ty(env: let TypeEnv, tid: i32) -> bool {
+    if tid < 0 or usize(tid) >= env.types_len {
+        return false
+    }
+    let k = env.types[usize(tid)].kind
+    return k == TY_BOOL() or k == TY_INT() or k == TY_PTR() or k == TY_FLOAT()
+}
+
+fn ra_is_slice_ty(env: let TypeEnv, tid: i32) -> bool {
+    if tid < 0 or usize(tid) >= env.types_len {
+        return false
+    }
+    return env.types[usize(tid)].kind == TY_SLICE()
+}
+
+fn ra_decl(ra: inout RegAlloc, env: let TypeEnv, name: [u8], tid: i32) {
+    let idx = ra_get_or_add(inout ra, name)
+    if ra.entries[usize(idx)].seen_decl != 0 {
+        // Shadowing — keep on stack to avoid aliasing two distinct bindings in one reg
+        ra.entries[usize(idx)].banned = 1
+    }
+    ra.entries[usize(idx)].seen_decl = 1
+    if not ra_is_scalar_ty(env, tid) {
+        ra.entries[usize(idx)].banned = 1
+    }
+}
+
+fn ra_ban(ra: inout RegAlloc, name: [u8]) {
+    let idx = ra_find(ra, name)
+    if idx >= 0 {
+        ra.entries[usize(idx)].banned = 1
+    }
+}
+
+fn ra_use(ra: inout RegAlloc, name: [u8], depth: i32) {
+    let idx = ra_find(ra, name)
+    if idx >= 0 {
+        ra.entries[usize(idx)].weight += ra_weight(depth)
+    }
+}
+
+fn ra_scan_block(ra: inout RegAlloc, env: let TypeEnv, ar: let AstArena, blk_id: i32, depth: i32) {
+    if blk_id <= 0 {
+        return
+    }
+    let blk = ar.ptr[usize(blk_id)]
+    var i: i32 = 0
+    while i < blk.b {
+        let sid = ar.extra.ptr[usize(blk.a + i)]
+        ra_scan_stmt(inout ra, env, ar, sid, depth)
+        i += 1
+    }
+    if blk.c > 0 {
+        ra_scan_expr(inout ra, env, ar, blk.c, depth)
+    }
+}
+
+fn ra_scan_stmt(ra: inout RegAlloc, env: let TypeEnv, ar: let AstArena, sid: i32, depth: i32) {
+    let s = ar.ptr[usize(sid)]
+    if s.kind == NK_VAR() {
+        ra_scan_expr(inout ra, env, ar, s.c, depth)
+        ra_decl(inout ra, env, ast_name(ar, sid), s.ty_id)
+        ra_use(inout ra, ast_name(ar, sid), depth)
+    } else if s.kind == NK_ASSIGN() {
+        ra_scan_expr(inout ra, env, ar, s.a, depth)
+        ra_scan_expr(inout ra, env, ar, s.c, depth)
+    } else if s.kind == NK_RETURN() {
+        if s.a > 0 { ra_scan_expr(inout ra, env, ar, s.a, depth) }
+    } else if s.kind == NK_WHILE() {
+        ra_scan_expr(inout ra, env, ar, s.a, depth + 1)
+        ra_scan_block(inout ra, env, ar, s.b, depth + 1)
+    } else if s.kind == NK_FOR() {
+        ra_scan_expr(inout ra, env, ar, s.a, depth)
+        let iter_n = ar.ptr[usize(s.a)]
+        var etid = iter_n.ty_id
+        if iter_n.kind != NK_RANGE() and etid >= 0 and usize(etid) < env.types_len {
+            etid = env.types[usize(etid)].elem_or_sym
+        }
+        ra_decl(inout ra, env, ast_name(ar, sid), etid)
+        ra_use(inout ra, ast_name(ar, sid), depth + 1)
+        ra_scan_block(inout ra, env, ar, s.b, depth + 1)
+    } else if s.kind == NK_EXPR_STMT() {
+        ra_scan_expr(inout ra, env, ar, s.a, depth)
+    } else if s.kind == NK_WITH() {
+        ra_scan_block(inout ra, env, ar, s.c, depth)
+    }
+}
+
+fn ra_scan_expr(ra: inout RegAlloc, env: let TypeEnv, ar: let AstArena, eid: i32, depth: i32) {
+    if eid <= 0 {
+        return
+    }
+    let e = ar.ptr[usize(eid)]
+    if e.kind == NK_IDENT() {
+        ra_use(inout ra, ast_name(ar, eid), depth)
+    } else if e.kind == NK_UNARY() {
+        if e.a == TK_AMP() or e.a == TK_INOUT() {
+            let op_n = ar.ptr[usize(e.b)]
+            if op_n.kind == NK_IDENT() {
+                ra_ban(inout ra, ast_name(ar, e.b))
+            }
+        }
+        ra_scan_expr(inout ra, env, ar, e.b, depth)
+    } else if e.kind == NK_BINARY() {
+        ra_scan_expr(inout ra, env, ar, e.a, depth)
+        ra_scan_expr(inout ra, env, ar, e.c, depth)
+    } else if e.kind == NK_CAST() or e.kind == NK_TRY() {
+        ra_scan_expr(inout ra, env, ar, e.a, depth)
+    } else if e.kind == NK_CALL() {
+        var i: i32 = 0
+        while i < e.c {
+            let aid = ar.extra.ptr[usize(e.b + i)]
+            let arg_n = ar.ptr[usize(aid)]
+            if arg_n.a == MODE_INOUT() {
+                let ax_n = ar.ptr[usize(arg_n.b)]
+                if ax_n.kind == NK_IDENT() {
+                    ra_ban(inout ra, ast_name(ar, arg_n.b))
+                }
+            }
+            ra_scan_expr(inout ra, env, ar, arg_n.b, depth)
+            i += 1
+        }
+    } else if e.kind == NK_FIELD_EXPR() {
+        ra_scan_expr(inout ra, env, ar, e.a, depth)
+    } else if e.kind == NK_INDEX() {
+        ra_scan_expr(inout ra, env, ar, e.a, depth)
+        ra_scan_expr(inout ra, env, ar, e.b, depth)
+    } else if e.kind == NK_SLICE() {
+        ra_scan_expr(inout ra, env, ar, e.a, depth)
+        ra_scan_expr(inout ra, env, ar, e.b, depth)
+        ra_scan_expr(inout ra, env, ar, e.c, depth)
+    } else if e.kind == NK_RANGE() {
+        ra_scan_expr(inout ra, env, ar, e.a, depth)
+        ra_scan_expr(inout ra, env, ar, e.b, depth)
+    } else if e.kind == NK_STRUCT_LIT() {
+        var i: i32 = 0
+        while i < e.b {
+            let fid = ar.extra.ptr[usize(e.a + i)]
+            ra_scan_expr(inout ra, env, ar, ar.ptr[usize(fid)].a, depth)
+            i += 1
+        }
+    } else if e.kind == NK_BLOCK() {
+        ra_scan_block(inout ra, env, ar, eid, depth)
+    } else if e.kind == NK_IF() {
+        ra_scan_expr(inout ra, env, ar, e.a, depth)
+        ra_scan_block(inout ra, env, ar, e.b, depth)
+        if e.c > 0 { ra_scan_expr(inout ra, env, ar, e.c, depth) }
+    } else if e.kind == NK_MATCH() {
+        ra_scan_expr(inout ra, env, ar, e.a, depth)
+        var i: i32 = 0
+        while i < e.c {
+            let aid = ar.extra.ptr[usize(e.b + i)]
+            let arm = ar.ptr[usize(aid)]
+            var bi: i32 = 0
+            while bi < arm.c {
+                let bid = ar.extra.ptr[usize(arm.b + bi)]
+                ra_ban(inout ra, ast_name(ar, bid))
+                bi += 1
+            }
+            ra_scan_expr(inout ra, env, ar, arm.d, depth)
+            i += 1
+        }
+    }
+}
+
+pub fn ra_analyze_fn(env: let TypeEnv, ar: let AstArena, fn_idx: i32) -> RegAlloc {
+    var ra = ra_new()
+    let fe = env.funcs[usize(fn_idx)]
+    let fn_node = ar.ptr[usize(fe.decl_id)]
+
+    var pi: i32 = 0
+    while pi < fe.params_count {
+        let pe = env.params[usize(fe.params_start + pi)]
+        ra_decl(inout ra, env, pe.name, pe.ty_id)
+        if pe.mode == MODE_INOUT() {
+            ra_ban(inout ra, pe.name)
+        }
+        pi += 1
+    }
+    ra_scan_block(inout ra, env, ar, fn_node.d, 0)
+
+    // Greedy pick top 7 hottest non-banned scalar locals (selection by weight)
+    var slot: i32 = 0
+    while slot < 7 {
+        var best_i: i32 = -1
+        var best_w: i32 = 0
+        var i: usize = 0
+        while i < ra.len {
+            let ent = ra.entries[i]
+            if ent.banned == 0 and ent.reg < 0 and ent.weight > best_w {
+                best_w = ent.weight
+                best_i = i32(i)
+            }
+            i += 1
+        }
+        if best_i < 0 {
+            break
+        }
+        let r = ra_callee_reg(slot)
+        ra.entries[usize(best_i)].reg = r
+        intpool_push(inout ra.used_regs, r)
+        slot += 1
+    }
+    return ra
+}
+
+pub fn ra_reg_for(ra: let RegAlloc, name: [u8]) -> i32 {
+    let idx = ra_find(ra, name)
+    if idx < 0 {
+        return -1
+    }
+    return ra.entries[usize(idx)].reg
+}

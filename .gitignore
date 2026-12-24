@@ -1,0 +1,42 @@
+# Internal notes, plans, and agent instructions
+/thinking/
+/wears/
+/plans/
+AGENTS.md
+CLAUDE.md
+
+# Build outputs & compiler scratch binaries
+*.exe
+*.dll
+*.so
+*.dylib
+*.o
+*.obj
+*.a
+*.lib
+*.out
+*.elf
+*.vsix
+__pill_*_tmp*
+pillc
+
+# Test, profiling & log artifacts
+*.prof
+coverage.out
+*.log
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Editor & OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

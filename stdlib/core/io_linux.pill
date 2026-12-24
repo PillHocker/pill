@@ -1,0 +1,70 @@
+// stdlib/core/io_linux.pill — Minimal zero-libc console I/O for Linux ELF64
+// Usage:
+//   import std.core.io_linux
+//   fn main() -> i32 {
+//       println("Hello, world!")
+//       return 0
+//   }
+
+extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
+
+pub fn print(s: [u8]) {
+    if s.len == 0 { return }
+    write(1, s.ptr, s.len)
+}
+
+pub fn println(s: [u8]) {
+    print(s)
+    write(1, "\n".ptr, 1)
+}
+
+pub fn eprint(s: [u8]) {
+    if s.len == 0 { return }
+    write(2, s.ptr, s.len)
+}
+
+pub fn eprintln(s: [u8]) {
+    eprint(s)
+    write(2, "\n".ptr, 1)
+}
+
+pub fn print_u64_digits(v: u64) {
+    if v >= 10 {
+        print_u64_digits(v / 10)
+    }
+    let d = u8(v % 10)
+    if d == 0 { print("0") }
+    else if d == 1 { print("1") }
+    else if d == 2 { print("2") }
+    else if d == 3 { print("3") }
+    else if d == 4 { print("4") }
+    else if d == 5 { print("5") }
+    else if d == 6 { print("6") }
+    else if d == 7 { print("7") }
+    else if d == 8 { print("8") }
+    else { print("9") }
+}
+
+pub fn print_i64(n: i64) {
+    if n < 0 {
+        print("-")
+        let mag = u64(0) - u64(n)
+        print_u64_digits(mag)
+        return
+    }
+    print_u64_digits(u64(n))
+}
+
+pub fn println_i64(n: i64) {
+    print_i64(n)
+    print("\n")
+}
+
+pub fn print_bool(b: bool) {
+    if b { print("true") } else { print("false") }
+}
+
+pub fn println_bool(b: bool) {
+    print_bool(b)
+    print("\n")
+}

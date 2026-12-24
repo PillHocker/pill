@@ -1,0 +1,314 @@
+// compiler/backend/pe.pill — Direct PE32+ (Windows x86-64) executable emitter
+// Writes DOS header, PE32+ optional header, .text, .rdata, and dynamic multi-DLL .idata directly.
+// Supports arbitrary Windows & custom DLL imports (kernel32.dll, msvcrt.dll, user32.dll, ...).
+// Zero external linker dependency.
+
+fn pe_align_up(n: u32, a: u32) -> u32 {
+    if a <= 1 {
+        return n
+    }
+    let rem = n % a
+    if rem == 0 {
+        return n
+    }
+    return n + (a - rem)
+}
+
+pub struct PeImports {
+    dlls: ArgList,
+    syms: ArgList,
+    dll_of: IntPool,
+    slot_to_iat: IntPool,
+}
+
+pub fn pe_imp_new() -> PeImports {
+    var imp = PeImports {
+        dlls: ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 },
+        syms: ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 },
+        dll_of: intpool_new(32),
+        slot_to_iat: intpool_new(32),
+    }
+    // Slot 0 is always kernel32.dll!ExitProcess for the _start entry stub
+    let _s0 = pe_imp_add(inout imp, "kernel32.dll", "ExitProcess")
+    return imp
+}
+
+fn pe_imp_find_dll(imp: let PeImports, dll: [u8]) -> i32 {
+    var i: usize = 0
+    while i < imp.dlls.len {
+        if bytes_eq(imp.dlls.ptr[i], dll) {
+            return i32(i)
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub fn pe_imp_add(imp: inout PeImports, dll: [u8], sym: [u8]) -> i32 {
+    var dname = dll
+    if dname.len == 0 {
+        dname = "kernel32.dll"
+    }
+    var di = pe_imp_find_dll(imp, dname)
+    if di < 0 {
+        di = i32(imp.dlls.len)
+        arglist_push(inout imp.dlls, dname)
+    }
+    var si: usize = 0
+    while si < imp.syms.len {
+        if imp.dll_of.ptr[si] == di and bytes_eq(imp.syms.ptr[si], sym) {
+            return i32(si)
+        }
+        si += 1
+    }
+    let slot = i32(imp.syms.len)
+    arglist_push(inout imp.syms, sym)
+    intpool_push(inout imp.dll_of, di)
+    intpool_push(inout imp.slot_to_iat, 0)
+    return slot
+}
+
+pub fn pe_imp_free(imp: inout PeImports) {
+    if imp.dlls.cap > 0 { mem_free(imp.dlls.ptr as *mut u8) }
+    if imp.syms.cap > 0 { mem_free(imp.syms.ptr as *mut u8) }
+    mem_free(imp.dll_of.ptr as *mut u8)
+    mem_free(imp.slot_to_iat.ptr as *mut u8)
+}
+
+pub struct IDataSection {
+    buf: ByteBuf,
+    iat_rva: u32,
+    idt_size: u32,
+    iat_size: u32,
+}
+
+fn pe_ptr_off(p: *mut u8, off: usize) -> *mut u8 {
+    return ((p as usize) + off) as *mut u8
+}
+
+fn pe_build_idata_dyn(idata_rva: u32, imp: inout PeImports) -> IDataSection {
+    let num_dlls = i32(imp.dlls.len)
+    let num_syms = i32(imp.syms.len)
+    let idt_size: u32 = u32((num_dlls + 1) * 20)
+    let total_iat_entries: i32 = num_syms + num_dlls
+    let table_bytes: u32 = u32(total_iat_entries * 8)
+    let ilt_off: u32 = idt_size
+    let iat_off: u32 = ilt_off + table_bytes
+    let hint_names_off: u32 = iat_off + table_bytes
+
+    var hint_buf = bytebuf_new(usize(num_syms * 24 + 64))
+    var dll_buf = bytebuf_new(usize(num_dlls * 24 + 32))
+    let hint_rvas = mem_alloc(usize(num_syms) * 8 + 8) as *mut u64
+    var dll_offs = intpool_new(usize(num_dlls) + 1)
+    var dll_iat_starts = intpool_new(usize(num_dlls) + 1)
+    let iat_vals = mem_alloc(usize(total_iat_entries) * 8 + 8) as *mut u64
+
+    // Build Hint/Name entries grouped by DLL and assign contiguous null-terminated ILT/IAT ranges
+    var cursor: i32 = 0
+    var di: i32 = 0
+    while di < num_dlls {
+        intpool_push(inout dll_iat_starts, cursor)
+        var si: i32 = 0
+        while si < num_syms {
+            if imp.dll_of.ptr[usize(si)] == di {
+                if (hint_buf.len % 2) != 0 {
+                    bytebuf_push(inout hint_buf, 0)
+                }
+                let hrva = u64(idata_rva + hint_names_off + u32(hint_buf.len))
+                hint_rvas[usize(si)] = hrva
+                bytebuf_push(inout hint_buf, 0)
+                bytebuf_push(inout hint_buf, 0)
+                bytebuf_append(inout hint_buf, imp.syms.ptr[usize(si)])
+                bytebuf_push(inout hint_buf, 0)
+                imp.slot_to_iat.ptr[usize(si)] = cursor
+                iat_vals[usize(cursor)] = hrva
+                cursor += 1
+            }
+            si += 1
+        }
+        // Null terminator for this DLL's ILT/IAT
+        iat_vals[usize(cursor)] = 0
+        cursor += 1
+
+        intpool_push(inout dll_offs, i32(dll_buf.len))
+        bytebuf_append(inout dll_buf, imp.dlls.ptr[usize(di)])
+        bytebuf_push(inout dll_buf, 0)
+        di += 1
+    }
+    if (hint_buf.len % 2) != 0 {
+        bytebuf_push(inout hint_buf, 0)
+    }
+
+    let dll_names_base = hint_names_off + u32(hint_buf.len)
+    let total = dll_names_base + u32(dll_buf.len)
+    let raw = mem_alloc(usize(total))
+
+    // Write one 20-byte IMAGE_IMPORT_DESCRIPTOR per DLL (+ trailing 20 zero bytes terminator)
+    di = 0
+    while di < num_dlls {
+        let off = usize(di * 20)
+        let start_u = u32(dll_iat_starts.ptr[usize(di)] * 8)
+        let dll_rva = idata_rva + dll_names_base + u32(dll_offs.ptr[usize(di)])
+        write_u32_at(raw, off + 0, idata_rva + ilt_off + start_u)
+        write_u32_at(raw, off + 12, dll_rva)
+        write_u32_at(raw, off + 16, idata_rva + iat_off + start_u)
+        di += 1
+    }
+
+    // Write ILT and IAT tables
+    var ti: i32 = 0
+    while ti < total_iat_entries {
+        write_u64_at(raw, usize(ilt_off) + usize(ti * 8), iat_vals[usize(ti)])
+        write_u64_at(raw, usize(iat_off) + usize(ti * 8), iat_vals[usize(ti)])
+        ti += 1
+    }
+
+    if hint_buf.len > 0 {
+        mem_copy(pe_ptr_off(raw, usize(hint_names_off)), hint_buf.ptr, hint_buf.len)
+    }
+    if dll_buf.len > 0 {
+        mem_copy(pe_ptr_off(raw, usize(dll_names_base)), dll_buf.ptr, dll_buf.len)
+    }
+
+    mem_free(hint_buf.ptr)
+    mem_free(dll_buf.ptr)
+    mem_free(hint_rvas as *mut u8)
+    mem_free(dll_offs.ptr as *mut u8)
+    mem_free(dll_iat_starts.ptr as *mut u8)
+    mem_free(iat_vals as *mut u8)
+
+    return IDataSection {
+        buf: ByteBuf { ptr: raw, len: usize(total), cap: usize(total) },
+        iat_rva: idata_rva + iat_off,
+        idt_size: idt_size,
+        iat_size: table_bytes,
+    }
+}
+
+fn pe_write_sec_hdr(hdr: *mut u8, off: usize, name: [u8], vsize: u32, rva: u32, raw_sz: u32, raw_ptr: u32, chars: u32) {
+    var i: usize = 0
+    while i < name.len and i < 8 {
+        hdr[off + i] = name[i]
+        i += 1
+    }
+    write_u32_at(hdr, off + 8, vsize)
+    write_u32_at(hdr, off + 12, rva)
+    write_u32_at(hdr, off + 16, raw_sz)
+    write_u32_at(hdr, off + 20, raw_ptr)
+    write_u32_at(hdr, off + 36, chars)
+}
+
+pub fn pe_write_exe_dyn(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf, imp: inout PeImports) -> bool {
+    let section_align: u32 = 0x1000
+    let file_align: u32 = 0x200
+    let header_size: u32 = 0x200
+    let text_rva: u32 = 0x1000
+    let image_base: u64 = 0x140000000
+
+    var rdata_vsize = u32(rdata.len)
+    if rdata_vsize == 0 {
+        rdata_vsize = 1
+    }
+    let text_vsize = u32(code.bytes.len)
+    let text_raw_sz = pe_align_up(text_vsize, file_align)
+    let rdata_rva = text_rva + pe_align_up(text_vsize, section_align)
+    let rdata_raw_sz = pe_align_up(rdata_vsize, file_align)
+    let idata_rva = rdata_rva + pe_align_up(rdata_vsize, section_align)
+
+    let idata = pe_build_idata_dyn(idata_rva, inout imp)
+    let idata_vsize = u32(idata.buf.len)
+    let idata_raw_sz = pe_align_up(idata_vsize, file_align)
+
+    // Remap logical import slots to contiguous multi-DLL IAT indices before patching
+    var ri: usize = 0
+    while ri < code.relocs_len {
+        if code.relocs[ri].kind == RELOC_IAT() {
+            let slot = code.relocs[ri].target
+            code.relocs[ri].target = imp.slot_to_iat.ptr[usize(slot)]
+        }
+        ri += 1
+    }
+    // Patch all RIP-relative relocations in .text
+    cb_patch(inout code, text_rva, rdata_rva, idata.iat_rva)
+
+    let size_of_image = idata_rva + pe_align_up(idata_vsize, section_align)
+    let text_file_off = header_size
+    let rdata_file_off = text_file_off + text_raw_sz
+    let idata_file_off = rdata_file_off + rdata_raw_sz
+    let total_file_sz = idata_file_off + idata_raw_sz
+
+    let out = mem_alloc(usize(total_file_sz))
+
+    // DOS Header
+    out[0] = b'M'
+    out[1] = b'Z'
+    write_u32_at(out, 0x3C, 0x40)
+
+    // PE Signature
+    var off: usize = 0x40
+    out[off + 0] = b'P'
+    out[off + 1] = b'E'
+    out[off + 2] = 0
+    out[off + 3] = 0
+    off += 4
+
+    // COFF File Header (20 bytes)
+    write_u16_at(out, off + 0, 0x8664)  // Machine: AMD64
+    write_u16_at(out, off + 2, 3)       // NumberOfSections
+    write_u32_at(out, off + 4, 0)       // TimeDateStamp (deterministic!)
+    write_u32_at(out, off + 8, 0)
+    write_u32_at(out, off + 12, 0)
+    write_u16_at(out, off + 16, 240)    // SizeOfOptionalHeader
+    write_u16_at(out, off + 18, 0x0022) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    off += 20
+
+    // Optional Header PE32+ (240 bytes)
+    let opt = off
+    write_u16_at(out, opt + 0, 0x020B)                        // Magic: PE32+
+    out[opt + 2] = 14                                          // MajorLinkerVersion
+    write_u32_at(out, opt + 4, text_raw_sz)                    // SizeOfCode
+    write_u32_at(out, opt + 8, rdata_raw_sz + idata_raw_sz)    // SizeOfInitializedData
+    write_u32_at(out, opt + 16, text_rva)                      // AddressOfEntryPoint
+    write_u32_at(out, opt + 20, text_rva)                      // BaseOfCode
+    write_u64_at(out, opt + 24, image_base)                    // ImageBase
+    write_u32_at(out, opt + 32, section_align)                 // SectionAlignment
+    write_u32_at(out, opt + 36, file_align)                    // FileAlignment
+    write_u16_at(out, opt + 40, 6)                             // MajorOSVersion
+    write_u16_at(out, opt + 48, 6)                             // MajorSubsystemVersion
+    write_u32_at(out, opt + 56, size_of_image)                 // SizeOfImage
+    write_u32_at(out, opt + 60, header_size)                   // SizeOfHeaders
+    write_u16_at(out, opt + 68, 3)                             // Subsystem: CUI
+    write_u16_at(out, opt + 70, 0x0100)                        // DllCharacteristics: NX_COMPAT
+    write_u64_at(out, opt + 72, 0x00100000)                    // SizeOfStackReserve (1 MB)
+    write_u64_at(out, opt + 80, 0x00010000)                    // SizeOfStackCommit (64 KB)
+    write_u64_at(out, opt + 88, 0x00100000)                    // SizeOfHeapReserve (1 MB)
+    write_u64_at(out, opt + 96, 0x00001000)                    // SizeOfHeapCommit (4 KB)
+    write_u32_at(out, opt + 108, 16)                           // NumberOfRvaAndSizes
+
+    // DataDirectory[1]: Import Table
+    write_u32_at(out, opt + 112 + 8, idata_rva)
+    write_u32_at(out, opt + 112 + 12, idata.idt_size)
+    // DataDirectory[12]: IAT
+    write_u32_at(out, opt + 112 + 96, idata.iat_rva)
+    write_u32_at(out, opt + 112 + 100, idata.iat_size)
+    off += 240
+
+    // Section Headers
+    pe_write_sec_hdr(out, off, ".text", text_vsize, text_rva, text_raw_sz, text_file_off, 0x60000020)
+    off += 40
+    pe_write_sec_hdr(out, off, ".rdata", rdata_vsize, rdata_rva, rdata_raw_sz, rdata_file_off, 0x40000040)
+    off += 40
+    pe_write_sec_hdr(out, off, ".idata", idata_vsize, idata_rva, idata_raw_sz, idata_file_off, 0xC0000040)
+
+    // Copy section bytes
+    mem_copy(pe_ptr_off(out, usize(text_file_off)), code.bytes.ptr, code.bytes.len)
+    if rdata.len > 0 {
+        mem_copy(pe_ptr_off(out, usize(rdata_file_off)), rdata.ptr, rdata.len)
+    }
+    mem_copy(pe_ptr_off(out, usize(idata_file_off)), idata.buf.ptr, idata.buf.len)
+
+    let ok = write_file_all(out_path, out, usize(total_file_sz))
+    mem_free(idata.buf.ptr)
+    mem_free(out)
+    return ok
+}

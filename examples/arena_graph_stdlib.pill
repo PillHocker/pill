@@ -1,0 +1,61 @@
+// examples/arena_graph_stdlib.pill — Demonstrates std.core.arena (O(1) bump arena + generational handles)
+// and std.core.simd (256-bit AVX2 + FMA3). Zero GC, zero lifetimes, zero external dependencies.
+
+import std.core.arena
+import std.core.simd
+
+fn main() -> i32 {
+    // 1. Bump Arena O(1) alloc + O(1) reset
+    var arena = arena_new(4096)
+    let p1 = arena_alloc_aligned(inout arena, 64, 32)
+    let p2 = arena_alloc_aligned(inout arena, 64, 32)
+    if (p1 as usize) == 0 or (p2 as usize) == 0 or ((p2 as usize) - (p1 as usize)) != 64 {
+        return 1
+    }
+    arena_reset(inout arena)
+    let p3 = arena_alloc_aligned(inout arena, 64, 32)
+    if (p3 as usize) != (p1 as usize) {
+        return 2
+    }
+
+    // 2. Generational Handle Pool — prevents use-after-free in O(1)
+    var pool = pool_i64_new(32)
+    let h1 = pool_i64_insert(inout pool, 42)
+    let h2 = pool_i64_insert(inout pool, 100)
+    if not pool_i64_is_valid(pool, h1) or pool_i64_get(pool, h1) != 42 {
+        return 3
+    }
+    pool_i64_remove(inout pool, h1)
+    if pool_i64_is_valid(pool, h1) {
+        return 4 // stale handle MUST be rejected!
+    }
+    // Reusing the slot bumps generation, so old h1 stays invalid!
+    let h3 = pool_i64_insert(inout pool, 77)
+    if pool_i64_is_valid(pool, h1) {
+        return 5
+    }
+    if not pool_i64_is_valid(pool, h3) or pool_i64_get(pool, h3) != 77 {
+        return 6
+    }
+
+    // 3. std.core.simd — 256-bit AVX2 + FMA3 (vfmadd231ps) dot product
+    // IEEE-754 f32 bits: 1.0=0x3F800000, 2.0=0x40000000, 3.0=0x40400000, 4.0=0x40800000
+    let fa = arena_alloc_aligned(inout arena, 32, 32) as *mut i32
+    let fb = arena_alloc_aligned(inout arena, 32, 32) as *mut i32
+    fa[0] = 0x3F800000; fa[1] = 0x40000000; fa[2] = 0x40400000; fa[3] = 0x40800000
+    fa[4] = 0x3F800000; fa[5] = 0x40000000; fa[6] = 0x40400000; fa[7] = 0x40800000
+    var i: usize = 0
+    while i < 8 {
+        fb[i] = 0x40000000 // 2.0f
+        i += 1
+    }
+    let fma_sum = simd_dot_f32_bits_soa_i64(fa, fb, 8) // (1+2+3+4)*2*2 = 40
+    if fma_sum != 40 {
+        return 7
+    }
+
+    let ok_val = pool_i64_get(pool, h2) + pool_i64_get(pool, h3) + fma_sum // 100 + 77 + 40 = 217
+    pool_i64_destroy(inout pool)
+    arena_destroy(inout arena)
+    return i32(ok_val)
+}

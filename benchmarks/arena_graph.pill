@@ -1,0 +1,59 @@
+// benchmarks/arena_graph.pill — Arena-based directed graph traversal (zero GC, zero lifetimes)
+// 16,384 nodes, 20 rounds x 2,000 walks x 256 hops = 10,240,000 node visits
+
+extern "C" fn GetProcessHeap() -> i64
+extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
+extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
+
+struct Node {
+    val: i64,
+    next: usize,
+    alt: usize,
+    gen: i64,
+}
+
+fn main() -> i32 {
+    let n: usize = 16384
+    let mask: usize = n - 1
+    let heap = GetProcessHeap()
+    // sizeof(Node) = 32 bytes
+    let nodes = HeapAlloc(heap, 0, u64(n * 32)) as *mut Node
+
+    var i: usize = 0
+    while i < n {
+        let nx = (i * 1103515245 + 12345) & mask
+        let al = (i * 214013 + 2531011) & mask
+        nodes[i] = Node {
+            val: i64(i & 255),
+            next: nx,
+            alt: al,
+            gen: i64(i),
+        }
+        i += 1
+    }
+
+    var acc: i64 = 0
+    var round: i64 = 0
+    while round < 20 {
+        var s: usize = 0
+        while s < 2000 {
+            var cur = (s * 37 + usize(round)) & mask
+            var hop: i64 = 0
+            while hop < 256 {
+                let v = nodes[cur].val
+                acc += v
+                if (v & 1) == 0 {
+                    cur = nodes[cur].next
+                } else {
+                    cur = nodes[cur].alt
+                }
+                hop += 1
+            }
+            s += 1
+        }
+        round += 1
+    }
+
+    HeapFree(heap, 0, nodes as *mut u8)
+    return i32(acc % 251)
+}

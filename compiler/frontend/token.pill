@@ -1,0 +1,164 @@
+// compiler/frontend/token.pill — Flat POD Token representation and keyword classification
+
+// TokenKind constants (kept as i32 for ultra-compact flat token arrays)
+pub fn TK_EOF() -> i32       { return 0 }
+pub fn TK_IDENT() -> i32     { return 1 }
+pub fn TK_INT() -> i32       { return 2 }
+pub fn TK_BYTE() -> i32      { return 3 }
+pub fn TK_STRING() -> i32    { return 4 }
+pub fn TK_FLOAT() -> i32     { return 5 }
+
+// Keywords (10..49)
+pub fn TK_FN() -> i32        { return 10 }
+pub fn TK_EXTERN() -> i32    { return 11 }
+pub fn TK_STRUCT() -> i32    { return 12 }
+pub fn TK_ENUM() -> i32      { return 13 }
+pub fn TK_LET() -> i32       { return 14 }
+pub fn TK_VAR() -> i32       { return 15 }
+pub fn TK_INOUT() -> i32     { return 16 }
+pub fn TK_SINK() -> i32      { return 17 }
+pub fn TK_IF() -> i32        { return 18 }
+pub fn TK_ELSE() -> i32      { return 19 }
+pub fn TK_WHILE() -> i32     { return 20 }
+pub fn TK_FOR() -> i32       { return 21 }
+pub fn TK_IN() -> i32        { return 22 }
+pub fn TK_MATCH() -> i32     { return 23 }
+pub fn TK_RETURN() -> i32    { return 24 }
+pub fn TK_BREAK() -> i32     { return 25 }
+pub fn TK_CONTINUE() -> i32  { return 26 }
+pub fn TK_IMPORT() -> i32    { return 27 }
+pub fn TK_PUB() -> i32       { return 28 }
+pub fn TK_TRUE() -> i32      { return 29 }
+pub fn TK_FALSE() -> i32     { return 30 }
+pub fn TK_AS() -> i32        { return 31 }
+pub fn TK_AND() -> i32       { return 32 }
+pub fn TK_OR() -> i32        { return 33 }
+pub fn TK_NOT() -> i32       { return 34 }
+pub fn TK_MUT() -> i32       { return 35 }
+// Pill-1 reserved keywords (lexed cleanly for forward compatibility)
+pub fn TK_EFFECT() -> i32    { return 36 }
+pub fn TK_WITH() -> i32      { return 37 }
+pub fn TK_COMPTIME() -> i32  { return 38 }
+pub fn TK_SUBSCRIPT() -> i32 { return 39 }
+pub fn TK_YIELD() -> i32     { return 40 }
+
+// Delimiters (50..69)
+pub fn TK_LPAREN() -> i32    { return 50 }
+pub fn TK_RPAREN() -> i32    { return 51 }
+pub fn TK_LBRACE() -> i32    { return 52 }
+pub fn TK_RBRACE() -> i32    { return 53 }
+pub fn TK_LBRACKET() -> i32  { return 54 }
+pub fn TK_RBRACKET() -> i32  { return 55 }
+pub fn TK_COMMA() -> i32     { return 56 }
+pub fn TK_COLON() -> i32     { return 57 }
+pub fn TK_SEMI() -> i32      { return 58 }
+pub fn TK_DOT() -> i32       { return 59 }
+pub fn TK_DOTDOT() -> i32    { return 60 }
+pub fn TK_ARROW() -> i32     { return 61 }
+pub fn TK_FATARROW() -> i32  { return 62 }
+pub fn TK_AT() -> i32        { return 63 }
+pub fn TK_QUESTION() -> i32  { return 64 }
+
+// Operators (70..99)
+pub fn TK_EQ() -> i32        { return 70 }
+pub fn TK_EQEQ() -> i32      { return 71 }
+pub fn TK_NOTEQ() -> i32     { return 72 }
+pub fn TK_LT() -> i32        { return 73 }
+pub fn TK_LTEQ() -> i32      { return 74 }
+pub fn TK_GT() -> i32        { return 75 }
+pub fn TK_GTEQ() -> i32      { return 76 }
+pub fn TK_PLUS() -> i32      { return 77 }
+pub fn TK_MINUS() -> i32     { return 78 }
+pub fn TK_STAR() -> i32      { return 79 }
+pub fn TK_SLASH() -> i32     { return 80 }
+pub fn TK_PERCENT() -> i32   { return 81 }
+pub fn TK_AMP() -> i32       { return 82 }
+pub fn TK_PIPE() -> i32      { return 83 }
+pub fn TK_CARET() -> i32     { return 84 }
+pub fn TK_SHL() -> i32       { return 85 }
+pub fn TK_SHR() -> i32       { return 86 }
+pub fn TK_PLUSEQ() -> i32    { return 87 }
+pub fn TK_MINUSEQ() -> i32   { return 88 }
+pub fn TK_STAREQ() -> i32    { return 89 }
+pub fn TK_SLASHEQ() -> i32   { return 90 }
+pub fn TK_PERCENTEQ() -> i32 { return 91 }
+pub fn TK_AMPEQ() -> i32     { return 92 }
+pub fn TK_PIPEEQ() -> i32    { return 93 }
+pub fn TK_CARETEQ() -> i32   { return 94 }
+
+pub struct Token {
+    kind: i32,
+    line: i32,
+    col: i32,
+    file_id: i32,
+    start: i32,
+    len: i32,
+    int_val: u64,
+}
+
+pub struct TokenVec {
+    ptr: *mut Token,
+    len: usize,
+    cap: usize,
+}
+
+pub fn tokvec_new(init_cap: usize) -> TokenVec {
+    var c = init_cap
+    if c < 64 {
+        c = 64
+    }
+    // sizeof(Token) = 32 bytes (6 * i32 = 24 + u64 = 8)
+    return TokenVec {
+        ptr: mem_alloc(c * 32) as *mut Token,
+        len: 0,
+        cap: c,
+    }
+}
+
+pub fn tokvec_push(tv: inout TokenVec, tok: Token) {
+    if tv.len >= tv.cap {
+        let ncap = tv.cap * 2
+        let np = mem_alloc(ncap * 32) as *mut Token
+        mem_copy(np as *mut u8, tv.ptr as *u8, tv.len * 32)
+        mem_free(tv.ptr as *mut u8)
+        tv.ptr = np
+        tv.cap = ncap
+    }
+    tv.ptr[tv.len] = tok
+    tv.len += 1
+}
+
+pub fn lookup_keyword(lex: [u8]) -> i32 {
+    if bytes_eq(lex, "fn") { return TK_FN() }
+    if bytes_eq(lex, "extern") { return TK_EXTERN() }
+    if bytes_eq(lex, "struct") { return TK_STRUCT() }
+    if bytes_eq(lex, "enum") { return TK_ENUM() }
+    if bytes_eq(lex, "let") { return TK_LET() }
+    if bytes_eq(lex, "var") { return TK_VAR() }
+    if bytes_eq(lex, "inout") { return TK_INOUT() }
+    if bytes_eq(lex, "sink") { return TK_SINK() }
+    if bytes_eq(lex, "if") { return TK_IF() }
+    if bytes_eq(lex, "else") { return TK_ELSE() }
+    if bytes_eq(lex, "while") { return TK_WHILE() }
+    if bytes_eq(lex, "for") { return TK_FOR() }
+    if bytes_eq(lex, "in") { return TK_IN() }
+    if bytes_eq(lex, "match") { return TK_MATCH() }
+    if bytes_eq(lex, "return") { return TK_RETURN() }
+    if bytes_eq(lex, "break") { return TK_BREAK() }
+    if bytes_eq(lex, "continue") { return TK_CONTINUE() }
+    if bytes_eq(lex, "import") { return TK_IMPORT() }
+    if bytes_eq(lex, "pub") { return TK_PUB() }
+    if bytes_eq(lex, "true") { return TK_TRUE() }
+    if bytes_eq(lex, "false") { return TK_FALSE() }
+    if bytes_eq(lex, "as") { return TK_AS() }
+    if bytes_eq(lex, "and") { return TK_AND() }
+    if bytes_eq(lex, "or") { return TK_OR() }
+    if bytes_eq(lex, "not") { return TK_NOT() }
+    if bytes_eq(lex, "mut") { return TK_MUT() }
+    if bytes_eq(lex, "effect") { return TK_EFFECT() }
+    if bytes_eq(lex, "with") { return TK_WITH() }
+    if bytes_eq(lex, "comptime") { return TK_COMPTIME() }
+    if bytes_eq(lex, "subscript") { return TK_SUBSCRIPT() }
+    if bytes_eq(lex, "yield") { return TK_YIELD() }
+    return TK_IDENT()
+}

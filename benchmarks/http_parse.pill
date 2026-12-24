@@ -1,0 +1,56 @@
+// benchmarks/http_parse.pill — Zero-allocation HTTP/1.1 request parser (500,000 iterations)
+
+extern "C" fn GetStdHandle(nStdHandle: i32) -> i64
+extern "C" fn WriteFile(hFile: i64, lpBuffer: *u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *mut u32, lpOverlapped: *mut u8) -> i32
+
+fn parse_http(raw: [u8]) -> i64 {
+    var i: usize = 0
+    let n = raw.len
+    // Method
+    var method_len: i64 = 0
+    while i < n and raw[i] != b' ' {
+        method_len += 1
+        i += 1
+    }
+    if i < n { i += 1 }
+    // Path
+    var path_len: i64 = 0
+    while i < n and raw[i] != b' ' {
+        path_len += 1
+        i += 1
+    }
+    if i < n { i += 1 }
+    // Skip version to CRLF
+    while i + 1 < n and not (raw[i] == b'\r' and raw[i + 1] == b'\n') {
+        i += 1
+    }
+    i += 2
+    // Count headers & total header bytes
+    var headers: i64 = 0
+    var hbytes: i64 = 0
+    while i + 1 < n {
+        if raw[i] == b'\r' and raw[i + 1] == b'\n' {
+            break
+        }
+        headers += 1
+        while i + 1 < n and not (raw[i] == b'\r' and raw[i + 1] == b'\n') {
+            hbytes += 1
+            i += 1
+        }
+        i += 2
+    }
+    return method_len + path_len + headers * 17 + hbytes
+}
+
+fn main() -> i32 {
+    let req = "GET /api/v1/items?limit=50&offset=100 HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: pill-bench/0.1\r\nAccept: application/json\r\nConnection: keep-alive\r\nX-Request-Id: 9f8e7d6c5b4a3210\r\n\r\n"
+    var acc: i64 = 0
+    var iter: i64 = 0
+    while iter < 500000 {
+        acc += parse_http(req)
+        iter += 1
+    }
+    // Exit code = checksum mod 251 (deterministic verification)
+    let chk = acc % 251
+    return i32(chk)
+}

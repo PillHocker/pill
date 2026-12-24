@@ -1,0 +1,627 @@
+// compiler/vm/bytecode.pill — Stack-based bytecode VM for staged `comptime` metaprogramming
+// Evaluates compile-time constants, loops, @size_of(T), @align_of(T), and synthesizes
+// generic types like Vec[T], Result[T, E], and Option[T] directly into TypeEnv.
+
+// VM Opcodes
+pub fn VM_HALT() -> i32        { return 0 }
+pub fn VM_PUSH() -> i32        { return 1 }  // push immediate i64
+pub fn VM_ADD() -> i32         { return 2 }
+pub fn VM_SUB() -> i32         { return 3 }
+pub fn VM_MUL() -> i32         { return 4 }
+pub fn VM_DIV() -> i32         { return 5 }
+pub fn VM_MOD() -> i32         { return 6 }
+pub fn VM_LT() -> i32          { return 7 }
+pub fn VM_EQ() -> i32          { return 8 }
+pub fn VM_LOAD() -> i32        { return 9 }  // push local[imm]
+pub fn VM_STORE() -> i32       { return 10 } // pop -> local[imm]
+pub fn VM_JMP() -> i32         { return 11 } // pc = imm
+pub fn VM_JZ() -> i32          { return 12 } // if pop == 0 { pc = imm }
+pub fn VM_SIZE_OF() -> i32     { return 13 } // push sizeof(type_id on TOS)
+pub fn VM_ALIGN_OF() -> i32    { return 14 } // push alignof(type_id on TOS)
+pub fn VM_MAKE_VEC() -> i32    { return 15 } // pop elem_tid -> synthesize Vec[T], push tid
+pub fn VM_MAKE_RESULT() -> i32 { return 16 } // pop err_tid, ok_tid -> synthesize Result[T, E], push tid
+pub fn VM_MAKE_OPTION() -> i32 { return 17 } // pop elem_tid -> synthesize Option[T], push tid
+pub fn VM_NE() -> i32          { return 18 }
+pub fn VM_LE() -> i32          { return 19 }
+pub fn VM_GT() -> i32          { return 20 }
+pub fn VM_GE() -> i32          { return 21 }
+pub fn VM_AND() -> i32         { return 22 }
+pub fn VM_OR() -> i32          { return 23 }
+pub fn VM_XOR() -> i32         { return 24 }
+pub fn VM_SHL() -> i32         { return 25 }
+pub fn VM_SHR() -> i32         { return 26 }
+pub fn VM_NEG() -> i32         { return 27 }
+pub fn VM_NOT() -> i32         { return 28 }
+pub fn VM_POP() -> i32         { return 29 }
+
+// sizeof(VmInsn) = 16 bytes
+pub struct VmInsn {
+    op: i32,
+    pad: i32,
+    imm: i64,
+}
+
+pub struct ComptimeVM {
+    code: *mut VmInsn,
+    code_len: usize,
+    code_cap: usize,
+    stack: *mut i64,
+    sp: usize,
+    locals: *mut i64,
+    err: i32,
+}
+
+pub fn vm_new() -> ComptimeVM {
+    return ComptimeVM {
+        code: mem_alloc(usize(256 * 16)) as *mut VmInsn,
+        code_len: 0,
+        code_cap: 256,
+        stack: mem_alloc(usize(256 * 8)) as *mut i64,
+        sp: 0,
+        locals: mem_alloc(usize(64 * 8)) as *mut i64,
+        err: 0,
+    }
+}
+
+pub fn vm_emit(vm: inout ComptimeVM, op: i32, imm: i64) -> usize {
+    if vm.code_len >= vm.code_cap {
+        let ncap = vm.code_cap * 2
+        let np = mem_alloc(ncap * 16) as *mut VmInsn
+        mem_copy(np as *mut u8, vm.code as *u8, vm.code_len * 16)
+        mem_free(vm.code as *mut u8)
+        vm.code = np
+        vm.code_cap = ncap
+    }
+    let pc = vm.code_len
+    vm.code[vm.code_len] = VmInsn { op: op, pad: 0, imm: imm }
+    vm.code_len += 1
+    return pc
+}
+
+fn vm_push(vm: inout ComptimeVM, val: i64) {
+    if vm.sp < 256 {
+        vm.stack[vm.sp] = val
+        vm.sp += 1
+    } else {
+        vm.err = 1
+    }
+}
+
+fn vm_pop(vm: inout ComptimeVM) -> i64 {
+    if vm.sp == 0 {
+        vm.err = 1
+        return 0
+    }
+    vm.sp -= 1
+    return vm.stack[vm.sp]
+}
+
+// Delegate to sema.types generic instantiation helpers (single source of truth).
+pub fn comptime_make_vec(env: inout TypeEnv, elem_tid: i32, name: [u8]) -> i32 {
+    return ty_make_vec(inout env, elem_tid, name)
+}
+
+pub fn comptime_make_result(env: inout TypeEnv, ok_tid: i32, err_tid: i32, name: [u8]) -> i32 {
+    return ty_make_result(inout env, ok_tid, err_tid, name)
+}
+
+pub fn comptime_make_option(env: inout TypeEnv, elem_tid: i32, name: [u8]) -> i32 {
+    return ty_make_option(inout env, elem_tid, name)
+}
+
+pub fn vm_run(vm: inout ComptimeVM, env: inout TypeEnv) -> i64 {
+    vm.sp = 0
+    vm.err = 0
+    var pc: usize = 0
+    var steps: i32 = 0
+    let max_steps: i32 = 100000
+
+    while pc < vm.code_len and steps < max_steps and vm.err == 0 {
+        let ins = vm.code[pc]
+        pc += 1
+        steps += 1
+        if ins.op == VM_HALT() {
+            break
+        } else if ins.op == VM_PUSH() {
+            vm_push(inout vm, ins.imm)
+        } else if ins.op == VM_ADD() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            vm_push(inout vm, a + b)
+        } else if ins.op == VM_SUB() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            vm_push(inout vm, a - b)
+        } else if ins.op == VM_MUL() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            vm_push(inout vm, a * b)
+        } else if ins.op == VM_DIV() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            if b == 0 { vm.err = 2 } else { vm_push(inout vm, a / b) }
+        } else if ins.op == VM_MOD() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            if b == 0 { vm.err = 2 } else { vm_push(inout vm, a % b) }
+        } else if ins.op == VM_LT() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            if a < b { vm_push(inout vm, 1) } else { vm_push(inout vm, 0) }
+        } else if ins.op == VM_EQ() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            if a == b { vm_push(inout vm, 1) } else { vm_push(inout vm, 0) }
+        } else if ins.op == VM_LOAD() {
+            let lv = vm.locals[usize(ins.imm)]
+            vm_push(inout vm, lv)
+        } else if ins.op == VM_STORE() {
+            let v = vm_pop(inout vm)
+            vm.locals[usize(ins.imm)] = v
+        } else if ins.op == VM_JMP() {
+            pc = usize(ins.imm)
+        } else if ins.op == VM_JZ() {
+            let cond = vm_pop(inout vm)
+            if cond == 0 { pc = usize(ins.imm) }
+        } else if ins.op == VM_SIZE_OF() {
+            let tid = vm_pop(inout vm)
+            vm_push(inout vm, i64(env.types[usize(tid)].size))
+        } else if ins.op == VM_ALIGN_OF() {
+            let tid = vm_pop(inout vm)
+            vm_push(inout vm, i64(env.types[usize(tid)].align))
+        } else if ins.op == VM_MAKE_VEC() {
+            let elem = i32(vm_pop(inout vm))
+            let tid = comptime_make_vec(inout env, elem, "Vec[i64]")
+            vm_push(inout vm, i64(tid))
+        } else if ins.op == VM_MAKE_RESULT() {
+            let err_t = i32(vm_pop(inout vm))
+            let ok_t = i32(vm_pop(inout vm))
+            let tid = comptime_make_result(inout env, ok_t, err_t, "Result[u16, i32]")
+            vm_push(inout vm, i64(tid))
+        } else if ins.op == VM_MAKE_OPTION() {
+            let elem = i32(vm_pop(inout vm))
+            let tid = comptime_make_option(inout env, elem, "Option[i64]")
+            vm_push(inout vm, i64(tid))
+        } else if ins.op == VM_NE() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            if a != b { vm_push(inout vm, 1) } else { vm_push(inout vm, 0) }
+        } else if ins.op == VM_LE() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            if a <= b { vm_push(inout vm, 1) } else { vm_push(inout vm, 0) }
+        } else if ins.op == VM_GT() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            if a > b { vm_push(inout vm, 1) } else { vm_push(inout vm, 0) }
+        } else if ins.op == VM_GE() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            if a >= b { vm_push(inout vm, 1) } else { vm_push(inout vm, 0) }
+        } else if ins.op == VM_AND() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            vm_push(inout vm, a & b)
+        } else if ins.op == VM_OR() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            vm_push(inout vm, a | b)
+        } else if ins.op == VM_XOR() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            vm_push(inout vm, a ^ b)
+        } else if ins.op == VM_SHL() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            vm_push(inout vm, a << b)
+        } else if ins.op == VM_SHR() {
+            let b = vm_pop(inout vm)
+            let a = vm_pop(inout vm)
+            vm_push(inout vm, a >> b)
+        } else if ins.op == VM_NEG() {
+            let a = vm_pop(inout vm)
+            vm_push(inout vm, 0 - a)
+        } else if ins.op == VM_NOT() {
+            let a = vm_pop(inout vm)
+            if a == 0 { vm_push(inout vm, 1) } else { vm_push(inout vm, 0) }
+        } else if ins.op == VM_POP() {
+            let _d = vm_pop(inout vm)
+        } else {
+            vm.err = 3
+        }
+    }
+    if vm.sp > 0 {
+        return vm.stack[vm.sp - 1]
+    }
+    return 0
+}
+
+// ---------- AST -> ComptimeVM Compiler & In-Place Folder ----------
+
+// sizeof(VmLocal) = 24 bytes (16 + 2 * i32)
+struct VmLocal {
+    name: [u8],
+    slot: i32,
+    depth: i32,
+}
+
+struct VmCompiler {
+    vm: ComptimeVM,
+    locals: *mut VmLocal,
+    locals_len: usize,
+    locals_cap: usize,
+    depth: i32,
+    err: i32,
+}
+
+fn vmc_new() -> VmCompiler {
+    return VmCompiler {
+        vm: vm_new(),
+        locals: mem_alloc(usize(64 * 24)) as *mut VmLocal,
+        locals_len: 0,
+        locals_cap: 64,
+        depth: 0,
+        err: 0,
+    }
+}
+
+fn vmc_free(c: inout VmCompiler) {
+    mem_free(c.vm.code as *mut u8)
+    mem_free(c.vm.stack as *mut u8)
+    mem_free(c.vm.locals as *mut u8)
+    mem_free(c.locals as *mut u8)
+}
+
+fn vmc_find_local(c: let VmCompiler, name: [u8]) -> i32 {
+    var i: isize = isize(c.locals_len) - 1
+    while i >= 0 {
+        if bytes_eq(c.locals[usize(i)].name, name) {
+            return c.locals[usize(i)].slot
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn vmc_push_local(c: inout VmCompiler, name: [u8]) -> i32 {
+    if c.locals_len >= 64 {
+        c.err = 1
+        return 0
+    }
+    let slot = i32(c.locals_len)
+    c.locals[c.locals_len] = VmLocal { name: name, slot: slot, depth: c.depth }
+    c.locals_len += 1
+    return slot
+}
+
+fn vmc_compile_expr(c: inout VmCompiler, ar: let AstArena, eid: i32) {
+    if eid <= 0 or c.err != 0 {
+        vm_emit(inout c.vm, VM_PUSH(), 0)
+        return
+    }
+    let e = ar.ptr[usize(eid)]
+    if e.kind == NK_INT() or e.kind == NK_BYTE() or e.kind == NK_BOOL() {
+        vm_emit(inout c.vm, VM_PUSH(), i64(e.int_val))
+        return
+    }
+    if e.kind == NK_TYPE_QUERY() {
+        vm_emit(inout c.vm, VM_PUSH(), i64(e.c))
+        if e.a == 0 {
+            vm_emit(inout c.vm, VM_SIZE_OF(), 0)
+        } else {
+            vm_emit(inout c.vm, VM_ALIGN_OF(), 0)
+        }
+        return
+    }
+    if e.kind == NK_IDENT() {
+        let slot = vmc_find_local(c, ast_name(ar, eid))
+        if slot < 0 {
+            c.err = 2
+            return
+        }
+        vm_emit(inout c.vm, VM_LOAD(), i64(slot))
+        return
+    }
+    if e.kind == NK_CAST() or e.kind == NK_COMPTIME() {
+        vmc_compile_expr(inout c, ar, e.a)
+        return
+    }
+    if e.kind == NK_UNARY() {
+        vmc_compile_expr(inout c, ar, e.b)
+        if e.a == TK_MINUS() { vm_emit(inout c.vm, VM_NEG(), 0) }
+        else if e.a == TK_NOT() { vm_emit(inout c.vm, VM_NOT(), 0) }
+        else { c.err = 3 }
+        return
+    }
+    if e.kind == NK_BINARY() {
+        let op = e.b
+        if op == TK_AND() {
+            vmc_compile_expr(inout c, ar, e.a)
+            let jz = vm_emit(inout c.vm, VM_JZ(), 0)
+            vmc_compile_expr(inout c, ar, e.c)
+            let jmp = vm_emit(inout c.vm, VM_JMP(), 0)
+            c.vm.code[jz].imm = i64(c.vm.code_len)
+            vm_emit(inout c.vm, VM_PUSH(), 0)
+            c.vm.code[jmp].imm = i64(c.vm.code_len)
+            return
+        }
+        if op == TK_OR() {
+            vmc_compile_expr(inout c, ar, e.a)
+            let jz = vm_emit(inout c.vm, VM_JZ(), 0)
+            vm_emit(inout c.vm, VM_PUSH(), 1)
+            let jmp = vm_emit(inout c.vm, VM_JMP(), 0)
+            c.vm.code[jz].imm = i64(c.vm.code_len)
+            vmc_compile_expr(inout c, ar, e.c)
+            c.vm.code[jmp].imm = i64(c.vm.code_len)
+            return
+        }
+        vmc_compile_expr(inout c, ar, e.a)
+        vmc_compile_expr(inout c, ar, e.c)
+        if op == TK_PLUS() { vm_emit(inout c.vm, VM_ADD(), 0) }
+        else if op == TK_MINUS() { vm_emit(inout c.vm, VM_SUB(), 0) }
+        else if op == TK_STAR() { vm_emit(inout c.vm, VM_MUL(), 0) }
+        else if op == TK_SLASH() { vm_emit(inout c.vm, VM_DIV(), 0) }
+        else if op == TK_PERCENT() { vm_emit(inout c.vm, VM_MOD(), 0) }
+        else if op == TK_AMP() { vm_emit(inout c.vm, VM_AND(), 0) }
+        else if op == TK_PIPE() { vm_emit(inout c.vm, VM_OR(), 0) }
+        else if op == TK_CARET() { vm_emit(inout c.vm, VM_XOR(), 0) }
+        else if op == TK_SHL() { vm_emit(inout c.vm, VM_SHL(), 0) }
+        else if op == TK_SHR() { vm_emit(inout c.vm, VM_SHR(), 0) }
+        else if op == TK_EQEQ() { vm_emit(inout c.vm, VM_EQ(), 0) }
+        else if op == TK_NOTEQ() { vm_emit(inout c.vm, VM_NE(), 0) }
+        else if op == TK_LT() { vm_emit(inout c.vm, VM_LT(), 0) }
+        else if op == TK_LTEQ() { vm_emit(inout c.vm, VM_LE(), 0) }
+        else if op == TK_GT() { vm_emit(inout c.vm, VM_GT(), 0) }
+        else if op == TK_GTEQ() { vm_emit(inout c.vm, VM_GE(), 0) }
+        else { c.err = 4 }
+        return
+    }
+    if e.kind == NK_BLOCK() {
+        vmc_compile_block(inout c, ar, eid, true)
+        return
+    }
+    if e.kind == NK_IF() {
+        vmc_compile_expr(inout c, ar, e.a)
+        let jz = vm_emit(inout c.vm, VM_JZ(), 0)
+        vmc_compile_block(inout c, ar, e.b, e.c > 0)
+        let jmp = vm_emit(inout c.vm, VM_JMP(), 0)
+        c.vm.code[jz].imm = i64(c.vm.code_len)
+        if e.c > 0 {
+            vmc_compile_expr(inout c, ar, e.c)
+        }
+        c.vm.code[jmp].imm = i64(c.vm.code_len)
+        return
+    }
+    c.err = 5
+}
+
+fn vmc_compile_stmt(c: inout VmCompiler, ar: let AstArena, sid: i32) {
+    if sid <= 0 or c.err != 0 {
+        return
+    }
+    let s = ar.ptr[usize(sid)]
+    if s.kind == NK_VAR() {
+        vmc_compile_expr(inout c, ar, s.c)
+        let slot = vmc_push_local(inout c, ast_name(ar, sid))
+        vm_emit(inout c.vm, VM_STORE(), i64(slot))
+        return
+    }
+    if s.kind == NK_ASSIGN() {
+        let lhs = ar.ptr[usize(s.a)]
+        if lhs.kind != NK_IDENT() {
+            c.err = 6
+            return
+        }
+        let slot = vmc_find_local(c, ast_name(ar, s.a))
+        if slot < 0 {
+            c.err = 7
+            return
+        }
+        if s.b == TK_EQ() {
+            vmc_compile_expr(inout c, ar, s.c)
+        } else {
+            vm_emit(inout c.vm, VM_LOAD(), i64(slot))
+            vmc_compile_expr(inout c, ar, s.c)
+            if s.b == TK_PLUSEQ() { vm_emit(inout c.vm, VM_ADD(), 0) }
+            else if s.b == TK_MINUSEQ() { vm_emit(inout c.vm, VM_SUB(), 0) }
+            else if s.b == TK_STAREQ() { vm_emit(inout c.vm, VM_MUL(), 0) }
+            else if s.b == TK_SLASHEQ() { vm_emit(inout c.vm, VM_DIV(), 0) }
+            else { c.err = 8 }
+        }
+        vm_emit(inout c.vm, VM_STORE(), i64(slot))
+        return
+    }
+    if s.kind == NK_RETURN() {
+        if s.a > 0 {
+            vmc_compile_expr(inout c, ar, s.a)
+        }
+        vm_emit(inout c.vm, VM_HALT(), 0)
+        return
+    }
+    if s.kind == NK_WHILE() {
+        let loop_pc = i64(c.vm.code_len)
+        vmc_compile_expr(inout c, ar, s.a)
+        let jz = vm_emit(inout c.vm, VM_JZ(), 0)
+        vmc_compile_block(inout c, ar, s.b, false)
+        vm_emit(inout c.vm, VM_JMP(), loop_pc)
+        c.vm.code[jz].imm = i64(c.vm.code_len)
+        return
+    }
+    if s.kind == NK_EXPR_STMT() {
+        let ex = ar.ptr[usize(s.a)]
+        if ex.kind == NK_IF() and ex.c == 0 {
+            vmc_compile_expr(inout c, ar, ex.a)
+            let jz = vm_emit(inout c.vm, VM_JZ(), 0)
+            vmc_compile_block(inout c, ar, ex.b, false)
+            c.vm.code[jz].imm = i64(c.vm.code_len)
+            return
+        }
+        vmc_compile_expr(inout c, ar, s.a)
+        if c.vm.code_len > 0 {
+            vm_emit(inout c.vm, VM_POP(), 0)
+        }
+        return
+    }
+    c.err = 9
+}
+
+fn vmc_compile_block(c: inout VmCompiler, ar: let AstArena, blk_id: i32, want_val: bool) {
+    if blk_id <= 0 or c.err != 0 {
+        if want_val { vm_emit(inout c.vm, VM_PUSH(), 0) }
+        return
+    }
+    let saved_len = c.locals_len
+    c.depth += 1
+    let blk = ar.ptr[usize(blk_id)]
+    var i: i32 = 0
+    while i < blk.b {
+        vmc_compile_stmt(inout c, ar, ar.extra.ptr[usize(blk.a + i)])
+        i += 1
+    }
+    if blk.c > 0 {
+        vmc_compile_expr(inout c, ar, blk.c)
+        if not want_val {
+            vm_emit(inout c.vm, VM_POP(), 0)
+        }
+    } else if want_val {
+        vm_emit(inout c.vm, VM_PUSH(), 0)
+    }
+    c.depth -= 1
+    c.locals_len = saved_len
+}
+
+fn vm_fold_node(env: inout TypeEnv, ar: inout AstArena, nid: i32, diag: inout DiagBuf) {
+    if nid <= 0 {
+        return
+    }
+    let n = ar.ptr[usize(nid)]
+    if n.kind == NK_TYPE_QUERY() {
+        let tid = n.c
+        var v: i64 = 0
+        if tid >= 0 and usize(tid) < env.types_len {
+            if n.a == 0 {
+                v = i64(env.types[usize(tid)].size)
+            } else {
+                v = i64(env.types[usize(tid)].align)
+            }
+        }
+        ar.ptr[usize(nid)].kind = NK_INT()
+        ar.ptr[usize(nid)].int_val = u64(v)
+        return
+    }
+    if n.kind == NK_COMPTIME() {
+        var c = vmc_new()
+        vmc_compile_expr(inout c, ar, n.a)
+        vm_emit(inout c.vm, VM_HALT(), 0)
+        if c.err != 0 {
+            diag_error(inout diag, ast_file(ar, nid), n.line, n.col, "unsupported expression inside comptime block")
+            vmc_free(inout c)
+            return
+        }
+        let val = vm_run(inout c.vm, inout env)
+        if c.vm.err != 0 {
+            diag_error(inout diag, ast_file(ar, nid), n.line, n.col, "comptime evaluation error (div-by-zero, overflow, or step limit)")
+            vmc_free(inout c)
+            return
+        }
+        vmc_free(inout c)
+        if n.ty_id == TID_BOOL() {
+            ar.ptr[usize(nid)].kind = NK_BOOL()
+            if val != 0 { ar.ptr[usize(nid)].int_val = 1 } else { ar.ptr[usize(nid)].int_val = 0 }
+        } else {
+            ar.ptr[usize(nid)].kind = NK_INT()
+            ar.ptr[usize(nid)].int_val = u64(val)
+        }
+        return
+    }
+    if n.kind == NK_BLOCK() {
+        var i: i32 = 0
+        while i < n.b {
+            let child = ar.extra.ptr[usize(n.a + i)]
+            vm_fold_node(inout env, inout ar, child, inout diag)
+            i += 1
+        }
+        vm_fold_node(inout env, inout ar, n.c, inout diag)
+        return
+    }
+    if n.kind == NK_VAR() {
+        vm_fold_node(inout env, inout ar, n.c, inout diag)
+        return
+    }
+    if n.kind == NK_ASSIGN() {
+        vm_fold_node(inout env, inout ar, n.a, inout diag)
+        vm_fold_node(inout env, inout ar, n.c, inout diag)
+        return
+    }
+    if n.kind == NK_RETURN() or n.kind == NK_EXPR_STMT() or n.kind == NK_TRY() or n.kind == NK_CAST() or n.kind == NK_FIELD_EXPR() {
+        vm_fold_node(inout env, inout ar, n.a, inout diag)
+        return
+    }
+    if n.kind == NK_WITH() {
+        vm_fold_node(inout env, inout ar, n.c, inout diag)
+        return
+    }
+    if n.kind == NK_UNARY() {
+        vm_fold_node(inout env, inout ar, n.b, inout diag)
+        return
+    }
+    if n.kind == NK_BINARY() {
+        vm_fold_node(inout env, inout ar, n.a, inout diag)
+        vm_fold_node(inout env, inout ar, n.c, inout diag)
+        return
+    }
+    if n.kind == NK_WHILE() or n.kind == NK_FOR() or n.kind == NK_INDEX() or n.kind == NK_RANGE() {
+        vm_fold_node(inout env, inout ar, n.a, inout diag)
+        vm_fold_node(inout env, inout ar, n.b, inout diag)
+        return
+    }
+    if n.kind == NK_IF() or n.kind == NK_SLICE() {
+        vm_fold_node(inout env, inout ar, n.a, inout diag)
+        vm_fold_node(inout env, inout ar, n.b, inout diag)
+        vm_fold_node(inout env, inout ar, n.c, inout diag)
+        return
+    }
+    if n.kind == NK_STRUCT_LIT() {
+        var i: i32 = 0
+        while i < n.b {
+            let fid = ar.extra.ptr[usize(n.a + i)]
+            let fv = ar.ptr[usize(fid)].a
+            vm_fold_node(inout env, inout ar, fv, inout diag)
+            i += 1
+        }
+        return
+    }
+    if n.kind == NK_CALL() {
+        var i: i32 = 0
+        while i < n.c {
+            let aid = ar.extra.ptr[usize(n.b + i)]
+            let av = ar.ptr[usize(aid)].b
+            vm_fold_node(inout env, inout ar, av, inout diag)
+            i += 1
+        }
+        return
+    }
+    if n.kind == NK_MATCH() {
+        vm_fold_node(inout env, inout ar, n.a, inout diag)
+        var i: i32 = 0
+        while i < n.c {
+            let aid = ar.extra.ptr[usize(n.b + i)]
+            let ab = ar.ptr[usize(aid)].d
+            vm_fold_node(inout env, inout ar, ab, inout diag)
+            i += 1
+        }
+        return
+    }
+}
+
+pub fn vm_fold_program(env: inout TypeEnv, ar: inout AstArena, diag: inout DiagBuf) {
+    var fi: usize = 0
+    while fi < env.funcs_len {
+        let fe = env.funcs[fi]
+        if fe.is_extern == 0 {
+            let body_id = ar.ptr[usize(fe.decl_id)].d
+            vm_fold_node(inout env, inout ar, body_id, inout diag)
+        }
+        fi += 1
+    }
+}

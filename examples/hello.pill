@@ -1,0 +1,9 @@
+// examples/hello.pill — Minimal Hello World in Pill (Windows PE32+)
+// Run with: pillc run examples/hello.pill
+
+import std.core.io
+
+fn main() -> i32 {
+    println("Hello, world!")
+    return 0
+}

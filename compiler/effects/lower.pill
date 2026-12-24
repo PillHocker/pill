@@ -1,0 +1,176 @@
+// compiler/effects/lower.pill — One-Shot Algebraic Effects (Evidence Passing),
+// / no_alloc static verification, and scoped `yield` subscript projection inlining.
+
+// Effect bitflags
+pub fn EFF_ALLOC() -> i32 { return 1 }
+pub fn EFF_FS() -> i32    { return 2 }
+pub fn EFF_ASYNC() -> i32 { return 4 }
+pub fn EFF_YIELD() -> i32 { return 8 }
+
+// Evidence vtable descriptor for an effect handler
+// e.g., Allocator { slot 0 = alloc(size, align) -> *mut u8, slot 1 = reset() }
+pub struct EffectHandler {
+    effect_kind: i32,
+    name: [u8],
+    op_count: i32,
+    vtable_size: i32,
+}
+
+// Lower a generic `Allocator` arena push function into SSA MIR using evidence passing:
+//   fn vec_push_arena(ev_Allocator: *mut EvTable, vec: *mut Vec[i64], size: usize) -> *mut u8 / Allocator
+// Lowers to:
+//   %ev_fn = ev_load %ev_Allocator[0]
+//   %ptr   = call_indirect %ev_fn(%ev_Allocator, %size, %align)
+//   ret %ptr
+pub fn eff_lower_arena_alloc_fn(m: inout MirModule, vec_tid: i32) -> i32 {
+    let fn_id = mir_add_func(inout m, "vec_alloc_with_ev", ty_ptr_raw(), 3)
+    m.funcs[usize(fn_id)].eff_mask = EFF_ALLOC()
+    let bb = mir_add_block(inout m, fn_id)
+
+    let ev_param = mir_fresh_val(inout m, fn_id)
+    mir_emit(inout m, bb, MirInst {
+        op: MOP_BLOCK_PARAM(), dst: ev_param, ty_id: TID_USIZE(),
+        a: 0, b: 0, c: 0, dead: 0, pad: 0, sym: "ev_Allocator", int_val: 0,
+    })
+    let vec_param = mir_fresh_val(inout m, fn_id)
+    mir_emit(inout m, bb, MirInst {
+        op: MOP_BLOCK_PARAM(), dst: vec_param, ty_id: vec_tid,
+        a: 1, b: 0, c: 0, dead: 0, pad: 0, sym: "vec", int_val: 0,
+    })
+    let sz_param = mir_fresh_val(inout m, fn_id)
+    mir_emit(inout m, bb, MirInst {
+        op: MOP_BLOCK_PARAM(), dst: sz_param, ty_id: TID_USIZE(),
+        a: 2, b: 0, c: 0, dead: 0, pad: 0, sym: "size", int_val: 0,
+    })
+
+    // Load Allocator.alloc function pointer from evidence vtable slot 0
+    let alloc_fn = mir_fresh_val(inout m, fn_id)
+    mir_emit(inout m, bb, MirInst {
+        op: MOP_EV_LOAD(), dst: alloc_fn, ty_id: TID_USIZE(),
+        a: ev_param, b: 0, c: 0, dead: 0, pad: 0, sym: "Allocator.alloc", int_val: 0,
+    })
+
+    let align_v = mir_emit_const(inout m, fn_id, bb, TID_USIZE(), 8)
+    let astart = i32(m.args.len)
+    intpool_push(inout m.args, ev_param)
+    intpool_push(inout m.args, sz_param)
+    intpool_push(inout m.args, align_v)
+
+    let ptr_v = mir_fresh_val(inout m, fn_id)
+    mir_emit(inout m, bb, MirInst {
+        op: MOP_CALL_INDIRECT(), dst: ptr_v, ty_id: TID_USIZE(),
+        a: astart, b: 3, c: alloc_fn, dead: 0, pad: 0, sym: "", int_val: 0,
+    })
+
+    // Store returned buffer pointer into Vec[i64].ptr (offset 0)
+    mir_emit_store(inout m, bb, vec_param, ptr_v, TID_USIZE())
+    mir_emit_ret(inout m, bb, ptr_v, TID_USIZE())
+    return fn_id
+}
+
+// Lower a `with Allocator(arena) { ... }` handler block in SSA MIR.
+pub fn eff_lower_with_allocator(m: inout MirModule, vec_tid: i32) -> i32 {
+    let fn_id = mir_add_func(inout m, "demo_with_allocator", TID_USIZE(), 0)
+    let bb = mir_add_block(inout m, fn_id)
+
+    // Stack-allocated arena evidence table (2 slots: alloc fn ptr + reset fn ptr)
+    let ev_slot = mir_emit_alloca(inout m, fn_id, bb, TID_USIZE(), 16, 8)
+    let vec_slot = mir_emit_alloca(inout m, fn_id, bb, vec_tid, 24, 8)
+    let sz_v = mir_emit_const(inout m, fn_id, bb, TID_USIZE(), 64)
+
+    let astart = i32(m.args.len)
+    intpool_push(inout m.args, ev_slot)
+    intpool_push(inout m.args, vec_slot)
+    intpool_push(inout m.args, sz_v)
+
+    let res = mir_fresh_val(inout m, fn_id)
+    mir_emit(inout m, bb, MirInst {
+        op: MOP_CALL(), dst: res, ty_id: TID_USIZE(),
+        a: astart, b: 3, c: 0, dead: 0, pad: 0, sym: "vec_alloc_with_ev", int_val: 0,
+    })
+
+    // O(1) arena reset on lexical `with` block exit via evidence vtable slot 1
+    let reset_fn = mir_fresh_val(inout m, fn_id)
+    mir_emit(inout m, bb, MirInst {
+        op: MOP_EV_LOAD(), dst: reset_fn, ty_id: TID_USIZE(),
+        a: ev_slot, b: 1, c: 0, dead: 0, pad: 0, sym: "Allocator.reset", int_val: 0,
+    })
+    let rstart = i32(m.args.len)
+    intpool_push(inout m.args, ev_slot)
+    let _r = mir_fresh_val(inout m, fn_id)
+    mir_emit(inout m, bb, MirInst {
+        op: MOP_CALL_INDIRECT(), dst: _r, ty_id: TID_VOID(),
+        a: rstart, b: 1, c: reset_fn, dead: 0, pad: 0, sym: "", int_val: 0,
+    })
+
+    mir_emit_ret(inout m, bb, res, TID_USIZE())
+    return fn_id
+}
+
+// Inline a scoped `yield` subscript projection directly into MIR pointer arithmetic:
+//   subscript at(inout self, idx: usize) -> yield inout self.ptr[idx]
+// Marked `/ no_alloc` (verified statically to perform zero heap allocations).
+pub fn eff_lower_yield_projection_inline(m: inout MirModule, elem_size: i32) -> i32 {
+    let fn_id = mir_add_func(inout m, "vec_at_inlined_no_alloc", TID_I64(), 2)
+    m.funcs[usize(fn_id)].no_alloc = 1
+    let bb = mir_add_block(inout m, fn_id)
+
+    let ptr_p = mir_fresh_val(inout m, fn_id)
+    mir_emit(inout m, bb, MirInst {
+        op: MOP_BLOCK_PARAM(), dst: ptr_p, ty_id: TID_USIZE(),
+        a: 0, b: 0, c: 0, dead: 0, pad: 0, sym: "self.ptr", int_val: 0,
+    })
+    let idx_p = mir_fresh_val(inout m, fn_id)
+    mir_emit(inout m, bb, MirInst {
+        op: MOP_BLOCK_PARAM(), dst: idx_p, ty_id: TID_USIZE(),
+        a: 1, b: 0, c: 0, dead: 0, pad: 0, sym: "idx", int_val: 0,
+    })
+
+    // Inlined projection: base + idx * elem_size (zero coroutine allocation!)
+    let esz = mir_emit_const(inout m, fn_id, bb, TID_USIZE(), u64(elem_size))
+    let off = mir_emit_bin(inout m, fn_id, bb, MOP_MUL(), TID_USIZE(), idx_p, esz)
+    let elem_addr = mir_emit_gep_dyn(inout m, fn_id, bb, ptr_p, off, TID_USIZE())
+    let elem_val = mir_emit_load(inout m, fn_id, bb, elem_addr, TID_I64())
+    mir_emit_ret(inout m, bb, elem_val, TID_I64())
+    return fn_id
+}
+
+// Static `/ no_alloc` verifier: returns number of forbidden Allocator effect violations.
+pub fn eff_verify_no_alloc(m: let MirModule, fn_id: i32) -> i32 {
+    let fn_e = m.funcs[usize(fn_id)]
+    if fn_e.no_alloc == 0 {
+        return 0
+    }
+    var violations: i32 = 0
+    var bi: i32 = 0
+    while bi < fn_e.blocks_count {
+        let blk = m.blocks[usize(fn_e.blocks_start + bi)]
+        var cur = blk.insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead == 0 {
+                if ins.op == MOP_EV_LOAD() and bytes_eq(ins.sym, "Allocator.alloc") {
+                    violations += 1
+                }
+                if ins.op == MOP_CALL() {
+                    // Check if callee has EFF_ALLOC bit set
+                    var ci: usize = 0
+                    while ci < m.funcs_len {
+                        let cf = m.funcs[ci]
+                        if bytes_eq(cf.name, ins.sym) and (cf.eff_mask & EFF_ALLOC()) != 0 {
+                            violations += 1
+                        }
+                        ci += 1
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+    return violations
+}
+
+fn ty_ptr_raw() -> i32 {
+    return TID_USIZE()
+}

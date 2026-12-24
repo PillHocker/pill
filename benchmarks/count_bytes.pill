@@ -1,0 +1,90 @@
+// benchmarks/count_bytes.pill — Counting '\n' bytes in a 4 MB buffer (32 passes = 128 MB)
+extern "C" fn GetProcessHeap() -> i64
+extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
+extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
+extern "C" fn GetStdHandle(nStdHandle: i32) -> i64
+extern "C" fn WriteFile(h: i64, buf: *u8, n: u32, written: *mut u32, ov: *mut u8) -> i32
+extern "C" fn QueryPerformanceCounter(lp: *mut i64) -> i32
+extern "C" fn QueryPerformanceFrequency(lp: *mut i64) -> i32
+
+fn print_i64(val: i64) {
+    let buf = HeapAlloc(GetProcessHeap(), 0, 32)
+    var pos: usize = 0
+    var n = val
+    if n == 0 {
+        buf[0] = b'0'
+        pos = 1
+    } else {
+        while n > 0 {
+            buf[pos] = u8(n % 10) + b'0'
+            pos += 1
+            n = n / 10
+        }
+        var lo: usize = 0
+        var hi = pos - 1
+        while lo < hi {
+            let t = buf[lo]
+            buf[lo] = buf[hi]
+            buf[hi] = t
+            lo += 1
+            hi -= 1
+        }
+    }
+    var w: u32 = 0
+    WriteFile(GetStdHandle(-11), buf, u32(pos), &w, 0 as *mut u8)
+    HeapFree(GetProcessHeap(), 0, buf)
+}
+
+fn print_str(s: [u8]) {
+    var w: u32 = 0
+    WriteFile(GetStdHandle(-11), s.ptr, u32(s.len), &w, 0 as *mut u8)
+}
+
+fn count_nl(buf: *u8, len: usize) -> i64 {
+    var cnt: i64 = 0
+    var i: usize = 0
+    while i < len {
+        if buf[i] == b'\n' {
+            cnt += 1
+        }
+        i += 1
+    }
+    return cnt
+}
+
+fn main() -> i32 {
+    let n: usize = 4 * 1024 * 1024
+    let buf = HeapAlloc(GetProcessHeap(), 0, u64(n))
+    var i: usize = 0
+    while i < n {
+        if (i % 64) == 63 { buf[i] = b'\n' }
+        else { buf[i] = b'a' }
+        i += 1
+    }
+
+    // Warmup
+    let _w = count_nl(buf, n)
+
+    var freq: i64 = 0
+    var t0: i64 = 0
+    var t1: i64 = 0
+    QueryPerformanceFrequency(&freq)
+    QueryPerformanceCounter(&t0)
+
+    var total: i64 = 0
+    var r: i64 = 0
+    while r < 32 {
+        total += count_nl(buf, n)
+        r += 1
+    }
+    QueryPerformanceCounter(&t1)
+
+    let us_per_4mb = ((t1 - t0) * 1000000) / (freq * 32)
+    print_i64(us_per_4mb)
+    print_str(" ")
+    print_i64(total)
+    print_str("\n")
+
+    HeapFree(GetProcessHeap(), 0, buf)
+    return 0
+}

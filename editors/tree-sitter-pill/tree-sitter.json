@@ -1,0 +1,30 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
+  "grammars": [
+    {
+      "name": "pill",
+      "camelcase": "Pill",
+      "title": "Pill",
+      "scope": "source.pill",
+      "file-types": ["pill"],
+      "highlights": "queries/highlights.scm",
+      "injection-regex": "^pill$"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Pill grammar for tree-sitter",
+    "links": {
+      "repository": "https://github.com/pill-lang/tree-sitter-pill"
+    }
+  },
+  "bindings": {
+    "c": false,
+    "go": false,
+    "node": false,
+    "python": false,
+    "rust": false,
+    "swift": false
+  }
+}

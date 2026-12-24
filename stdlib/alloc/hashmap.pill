@@ -1,0 +1,144 @@
+// stdlib/alloc/hashmap.pill — Open-addressing hash map (i64 -> i64) with explicit cleanup
+
+extern "C" fn GetProcessHeap() -> i64
+extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
+extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
+
+// state: 0 = empty, 1 = occupied, 2 = tombstone
+pub struct MapEntryI64 {
+    key: i64,
+    val: i64,
+    state: i64,
+}
+
+pub struct HashMapI64 {
+    entries: *mut MapEntryI64,
+    len: usize,
+    cap: usize,
+}
+
+fn map_hash_i64(key: i64) -> usize {
+    var x = u64(key)
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB
+    x = x ^ (x >> 31)
+    return usize(x)
+}
+
+pub fn map_i64_new(init_cap: usize) -> HashMapI64 {
+    var c: usize = 16
+    while c < init_cap { c = c << 1 }
+    // sizeof(MapEntryI64) = 24 bytes
+    return HashMapI64 {
+        entries: HeapAlloc(GetProcessHeap(), 8, u64(c * 24)) as *mut MapEntryI64,
+        len: 0,
+        cap: c,
+    }
+}
+
+fn map_i64_grow(m: inout HashMapI64) {
+    let old_ptr = m.entries
+    let old_cap = m.cap
+    let new_cap = old_cap << 1
+    let new_ptr = HeapAlloc(GetProcessHeap(), 8, u64(new_cap * 24)) as *mut MapEntryI64
+    let mask = new_cap - 1
+    var i: usize = 0
+    while i < old_cap {
+        let e = old_ptr[i]
+        if e.state == 1 {
+            var idx = map_hash_i64(e.key) & mask
+            while new_ptr[idx].state == 1 {
+                idx = (idx + 1) & mask
+            }
+            new_ptr[idx] = e
+        }
+        i += 1
+    }
+    HeapFree(GetProcessHeap(), 0, old_ptr as *mut u8)
+    m.entries = new_ptr
+    m.cap = new_cap
+}
+
+pub fn map_i64_set(m: inout HashMapI64, key: i64, val: i64) {
+    if (m.len + 1) * 10 >= m.cap * 7 {
+        map_i64_grow(inout m)
+    }
+    let mask = m.cap - 1
+    var idx = map_hash_i64(key) & mask
+    var first_tomb: i64 = -1
+    var step: usize = 0
+    while step < m.cap {
+        let st = m.entries[idx].state
+        if st == 0 {
+            var target = idx
+            if first_tomb >= 0 { target = usize(first_tomb) }
+            m.entries[target] = MapEntryI64 { key: key, val: val, state: 1 }
+            m.len += 1
+            return
+        }
+        if st == 1 and m.entries[idx].key == key {
+            m.entries[idx].val = val
+            return
+        }
+        if st == 2 and first_tomb < 0 {
+            first_tomb = i64(idx)
+        }
+        idx = (idx + 1) & mask
+        step += 1
+    }
+}
+
+pub fn map_i64_contains(m: let HashMapI64, key: i64) -> bool {
+    let mask = m.cap - 1
+    var idx = map_hash_i64(key) & mask
+    var step: usize = 0
+    while step < m.cap {
+        let st = m.entries[idx].state
+        if st == 0 { return false }
+        if st == 1 and m.entries[idx].key == key { return true }
+        idx = (idx + 1) & mask
+        step += 1
+    }
+    return false
+}
+
+pub fn map_i64_get(m: let HashMapI64, key: i64, fallback: i64) -> i64 {
+    let mask = m.cap - 1
+    var idx = map_hash_i64(key) & mask
+    var step: usize = 0
+    while step < m.cap {
+        let st = m.entries[idx].state
+        if st == 0 { return fallback }
+        if st == 1 and m.entries[idx].key == key { return m.entries[idx].val }
+        idx = (idx + 1) & mask
+        step += 1
+    }
+    return fallback
+}
+
+pub fn map_i64_remove(m: inout HashMapI64, key: i64) -> bool {
+    let mask = m.cap - 1
+    var idx = map_hash_i64(key) & mask
+    var step: usize = 0
+    while step < m.cap {
+        let st = m.entries[idx].state
+        if st == 0 { return false }
+        if st == 1 and m.entries[idx].key == key {
+            m.entries[idx].state = 2
+            m.len -= 1
+            return true
+        }
+        idx = (idx + 1) & mask
+        step += 1
+    }
+    return false
+}
+
+pub fn map_i64_free(m: inout HashMapI64) {
+    if (m.entries as usize) != 0 {
+        HeapFree(GetProcessHeap(), 0, m.entries as *mut u8)
+        m.entries = 0 as *mut MapEntryI64
+    }
+    m.len = 0
+    m.cap = 0
+}

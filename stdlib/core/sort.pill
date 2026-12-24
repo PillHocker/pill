@@ -1,0 +1,106 @@
+// stdlib/core/sort.pill — Pure Pill zero-allocation sorting & binary search for i64 slices
+
+pub fn is_sorted_i64(data: *i64, len: usize) -> bool {
+    var i: usize = 1
+    while i < len {
+        if data[i] < data[i - 1] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn reverse_i64(data: *mut i64, len: usize) {
+    if len <= 1 {
+        return
+    }
+    var lo: usize = 0
+    var hi = len - 1
+    while lo < hi {
+        let tmp = data[lo]
+        data[lo] = data[hi]
+        data[hi] = tmp
+        lo += 1
+        hi -= 1
+    }
+}
+
+fn insertion_sort_i64(data: *mut i64, lo: usize, hi: usize) {
+    var i = lo + 1
+    while i <= hi {
+        let key = data[i]
+        var j = i
+        while j > lo and data[j - 1] > key {
+            data[j] = data[j - 1]
+            j -= 1
+        }
+        data[j] = key
+        i += 1
+    }
+}
+
+fn qsort_i64_range(data: *mut i64, lo: isize, hi: isize) {
+    if hi <= lo {
+        return
+    }
+    if hi - lo < 16 {
+        insertion_sort_i64(data, usize(lo), usize(hi))
+        return
+    }
+    // Median-of-three pivot selection
+    let mid = lo + (hi - lo) / 2
+    let a = data[usize(lo)]
+    let b = data[usize(mid)]
+    let c = data[usize(hi)]
+    var pivot = b
+    if (a <= b and b <= c) or (c <= b and b <= a) {
+        pivot = b
+    } else if (b <= a and a <= c) or (c <= a and a <= b) {
+        pivot = a
+    } else {
+        pivot = c
+    }
+
+    var i = lo
+    var j = hi
+    while i <= j {
+        while data[usize(i)] < pivot { i += 1 }
+        while data[usize(j)] > pivot { j -= 1 }
+        if i <= j {
+            let tmp = data[usize(i)]
+            data[usize(i)] = data[usize(j)]
+            data[usize(j)] = tmp
+            i += 1
+            j -= 1
+        }
+    }
+    if lo < j { qsort_i64_range(data, lo, j) }
+    if i < hi { qsort_i64_range(data, i, hi) }
+}
+
+pub fn sort_i64(data: *mut i64, len: usize) {
+    if len <= 1 {
+        return
+    }
+    qsort_i64_range(data, 0, isize(len) - 1)
+}
+
+// Returns index of target in sorted ascending array, or -1 if absent.
+pub fn binary_search_i64(data: *i64, len: usize, target: i64) -> isize {
+    var lo: usize = 0
+    var hi = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = data[mid]
+        if v == target {
+            return isize(mid)
+        }
+        if v < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return -1
+}

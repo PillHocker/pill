@@ -1,0 +1,3090 @@
+// compiler/backend/mir_x64.pill — Full-parity optimizing SSA MIR -> x86-64 native backend
+// Features:
+//   - Scalar alloca promotion (mem2reg) into callee-saved GPRs + direct stack slots
+//   - Loop-weighted linear-scan register allocation (7 callee-saved GPRs) + spill-slot reuse
+//   - On-demand constant propagation, immediate/shift ALU folding, strength reduction
+//   - Intra-block peepholes: RMW on promoted GPRs, fused cmp+br_cond, fallthrough skip, gep+load/store
+//   - Microsoft x64 ABI (sret, inout/agg ptrs, >4 stack args, XMM float C ABI, 16-byte align, __chkstk)
+//   - Dynamic multi-DLL PE32+ imports via pe_write_exe_dyn (zero external tools)
+//   - Scalar f32 / f64 SSE/VEX arithmetic, comparisons & casts + 256-bit AVX2 / FMA3 SIMD
+
+fn mx_arg_reg(slot: i32) -> i32 {
+    if slot == 0 { return REG_RCX() }
+    if slot == 1 { return REG_RDX() }
+    if slot == 2 { return REG_R8() }
+    return REG_R9()
+}
+
+fn mx_arg_reg_ex(slot: i32, is_linux: bool) -> i32 {
+    if is_linux {
+        if slot == 0 { return REG_RDI() }
+        if slot == 1 { return REG_RSI() }
+        if slot == 2 { return REG_RDX() }
+        if slot == 3 { return REG_RCX() }
+        if slot == 4 { return REG_R8() }
+        return REG_R9()
+    }
+    return mx_arg_reg(slot)
+}
+
+fn mx_max_arg_regs(is_linux: bool) -> i32 {
+    if is_linux { return 6 }
+    return 4
+}
+
+fn mx_callee_reg(slot: i32) -> i32 {
+    if slot == 0 { return REG_RBX() }
+    if slot == 1 { return REG_RDI() }
+    if slot == 2 { return REG_RSI() }
+    if slot == 3 { return REG_R12() }
+    if slot == 4 { return REG_R13() }
+    if slot == 5 { return REG_R14() }
+    return REG_R15()
+}
+
+fn mx_callee_reg_ex(slot: i32, is_linux: bool) -> i32 {
+    if is_linux {
+        // SysV AMD64 ABI: RDI and RSI are volatile; callee-saved are RBX, R12..R15
+        if slot == 0 { return REG_RBX() }
+        if slot == 1 { return REG_R12() }
+        if slot == 2 { return REG_R13() }
+        if slot == 3 { return REG_R14() }
+        return REG_R15()
+    }
+    return mx_callee_reg(slot)
+}
+
+fn mx_max_callee_regs(is_linux: bool) -> i32 {
+    if is_linux { return 5 }
+    return 7
+}
+
+fn mx_align_up(n: i32, a: i32) -> i32 {
+    if a <= 1 { return n }
+    let rem = n % a
+    if rem == 0 { return n }
+    return n + (a - rem)
+}
+
+fn mx_ty_size(env: let TypeEnv, tid: i32) -> i32 {
+    if tid < 0 or usize(tid) >= env.types_len { return 8 }
+    let k = env.types[usize(tid)].kind
+    if k == TY_STRUCT() or k == TY_ENUM() or k == TY_SLICE() { return 8 }
+    let s = env.types[usize(tid)].size
+    if s < 1 { return 8 }
+    return s
+}
+
+fn mx_ty_signed(env: let TypeEnv, tid: i32) -> bool {
+    if tid < 0 or usize(tid) >= env.types_len { return true }
+    let t = env.types[usize(tid)]
+    return t.kind == TY_INT() and t.signed_or_mut != 0
+}
+
+fn mx_is_float(tid: i32) -> bool {
+    return tid == TID_F32() or tid == TID_F64()
+}
+
+fn mx_emit_mul_imm_rax(cb: inout CodeBuf, cv: u64, imm: i32) {
+    let sh = mx_pow2_shift(cv)
+    if sh >= 0 {
+        if sh > 0 { cb_shl_ri(inout cb, REG_RAX(), sh) }
+        return
+    }
+    if cv == 3 { cb_lea_mul_pow2_plus1(inout cb, REG_RAX(), REG_RAX(), 1); return }
+    if cv == 5 { cb_lea_mul_pow2_plus1(inout cb, REG_RAX(), REG_RAX(), 2); return }
+    if cv == 9 { cb_lea_mul_pow2_plus1(inout cb, REG_RAX(), REG_RAX(), 3); return }
+    if cv == 6 { cb_lea_mul_pow2_plus1(inout cb, REG_RAX(), REG_RAX(), 1); cb_shl_ri(inout cb, REG_RAX(), 1); return }
+    if cv == 10 { cb_lea_mul_pow2_plus1(inout cb, REG_RAX(), REG_RAX(), 2); cb_shl_ri(inout cb, REG_RAX(), 1); return }
+    if cv == 12 { cb_lea_mul_pow2_plus1(inout cb, REG_RAX(), REG_RAX(), 1); cb_shl_ri(inout cb, REG_RAX(), 2); return }
+    if cv == 24 { cb_lea_mul_pow2_plus1(inout cb, REG_RAX(), REG_RAX(), 1); cb_shl_ri(inout cb, REG_RAX(), 3); return }
+    if cv == 48 { cb_lea_mul_pow2_plus1(inout cb, REG_RAX(), REG_RAX(), 1); cb_shl_ri(inout cb, REG_RAX(), 4); return }
+    cb_imul_rri(inout cb, REG_RAX(), REG_RAX(), imm)
+}
+
+fn mx_fits_i32(v: u64) -> bool {
+    let s = i64(v)
+    return s >= -2147483648 and s <= 2147483647
+}
+
+fn mx_pow2_shift(v: u64) -> i32 {
+    if v == 0 or (v & (v - 1)) != 0 { return -1 }
+    var sh: i32 = 0
+    var x = v
+    while x > 1 {
+        x = x >> 1
+        sh += 1
+    }
+    if sh > 63 { return -1 }
+    return sh
+}
+
+fn mx_loop_weight(depth: i32) -> i32 {
+    if depth <= 0 { return 1 }
+    if depth == 1 { return 10 }
+    if depth == 2 { return 100 }
+    if depth == 3 { return 1000 }
+    return 10000
+}
+
+fn mx_cmp_cc(op: i32, sig: bool) -> u8 {
+    if op == MOP_EQ() { return CC_E() }
+    if op == MOP_NE() { return CC_NE() }
+    if op == MOP_LT() {
+        if sig { return CC_L() }
+        return CC_B()
+    }
+    if op == MOP_LE() {
+        if sig { return CC_LE() }
+        return CC_BE()
+    }
+    if op == MOP_GT() {
+        if sig { return CC_G() }
+        return CC_A()
+    }
+    if sig { return CC_GE() }
+    return CC_AE()
+}
+
+fn mx_inv_cc(cc: u8) -> u8 {
+    return u8(i32(cc) ^ 1)
+}
+
+fn mx_next_live_idx(m: let MirModule, start: i32, fa: let MxFnAlloc) -> i32 {
+    var cur = start
+    while cur >= 0 {
+        let ins = m.insts[usize(cur)]
+        if ins.dead == 0 and not (ins.op == MOP_CONST() and ins.dst >= 0 and fa.is_const[usize(ins.dst)] != 0) and not (ins.op == MOP_ALLOCA() and ins.dst >= 0 and fa.promo_kind[usize(ins.dst)] != 0) {
+            return cur
+        }
+        cur = ins.pad
+    }
+    return -1
+}
+
+fn mx_is_ptr_or_i64(env: let TypeEnv, tid: i32) -> bool {
+    if tid < 0 or usize(tid) >= env.types_len { return false }
+    if tid == TID_I64() or tid == TID_U64() or tid == TID_USIZE() or tid == TID_ISIZE() { return true }
+    return env.types[usize(tid)].kind == TY_PTR()
+}
+
+fn mx_is_noop_cast(env: let TypeEnv, ins: let MirInst) -> bool {
+    if ins.op != MOP_CAST() { return false }
+    if ins.c == ins.ty_id { return true }
+    return mx_is_ptr_or_i64(env, ins.c) and mx_is_ptr_or_i64(env, ins.ty_id)
+}
+
+fn mx_copy_mem(cb: inout CodeBuf, dst: i32, src: i32, n: i32) {
+    var off: i32 = 0
+    while n - off >= 8 {
+        cb_load(inout cb, REG_R10(), src, off, 8, false)
+        cb_store(inout cb, dst, off, REG_R10(), 8)
+        off += 8
+    }
+    while n - off >= 4 {
+        cb_load(inout cb, REG_R10(), src, off, 4, false)
+        cb_store(inout cb, dst, off, REG_R10(), 4)
+        off += 4
+    }
+    while n - off >= 2 {
+        cb_load(inout cb, REG_R10(), src, off, 2, false)
+        cb_store(inout cb, dst, off, REG_R10(), 2)
+        off += 2
+    }
+    if n - off >= 1 {
+        cb_load(inout cb, REG_R10(), src, off, 1, false)
+        cb_store(inout cb, dst, off, REG_R10(), 1)
+    }
+}
+
+fn mx_zero_mem(cb: inout CodeBuf, dst: i32, n: i32) {
+    cb_mov_ri64(inout cb, REG_R10(), 0)
+    var off: i32 = 0
+    while n - off >= 8 {
+        cb_store(inout cb, dst, off, REG_R10(), 8)
+        off += 8
+    }
+    while off < n {
+        cb_store(inout cb, dst, off, REG_R10(), 1)
+        off += 1
+    }
+}
+
+fn mx_find_fn_lbl(env: let TypeEnv, lbls: let IntPool, name: [u8]) -> i32 {
+    var i: usize = 0
+    while i < lbls.len {
+        if i < env.funcs_len and bytes_eq(env.funcs[i].name, name) {
+            return lbls.ptr[i]
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Per-function analysis & allocation state (owned inside mx_emit_func)
+struct MxFnAlloc {
+    val_reg: IntPool,       // callee-saved GPR for SSA value, or -1
+    val_slot: IntPool,      // reusable spill slot index, or -1
+    val_off: IntPool,       // [rbp - val_off] byte offset for spilled value
+    used_regs: IntPool,     // callee-saved GPRs to push/pop in prologue/epilogue
+    use_cnt: IntPool,       // total live use count per SSA value
+    is_const: *mut u8,      // 1 if non-float in-order MOP_CONST (materialized on demand)
+    const_val: *mut u64,    // constant payload
+    promo_kind: *mut u8,    // 0 = normal, 1 = promoted scalar alloca in GPR, 2 = direct stack slot
+    promo_reg: IntPool,     // GPR for promo_kind == 1, or -1
+    promo_off: IntPool,     // [rbp - promo_off] for promo_kind == 2
+    promo_sz: IntPool,      // byte width of promoted scalar alloca
+    promo_sig: *mut u8,     // 1 if signed
+    num_spill: i32,
+    num_promo_stack: i32,
+}
+
+fn mx_mark_escape(promo_cand: *mut u8, nv: usize, v: i32) {
+    if v >= 0 and usize(v) < nv {
+        promo_cand[usize(v)] = 0
+    }
+}
+
+fn mx_record_use(
+    def_pos: inout IntPool,
+    end_pos: inout IntPool,
+    bannable: inout IntPool,
+    use_cnt: inout IntPool,
+    val_weight: inout IntPool,
+    nv: usize,
+    v: i32,
+    pos: i32,
+    w: i32,
+) {
+    if v >= 0 and usize(v) < nv {
+        let uv = usize(v)
+        use_cnt.ptr[uv] += 1
+        val_weight.ptr[uv] += w
+        if def_pos.ptr[uv] < 0 or pos < def_pos.ptr[uv] {
+            bannable.ptr[uv] = bannable.ptr[uv] | 2
+        }
+        if pos > end_pos.ptr[uv] {
+            end_pos.ptr[uv] = pos
+        }
+    }
+}
+
+fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool) -> MxFnAlloc {
+    let fe = m.funcs[usize(fn_id)]
+    let nv = usize(fe.next_val)
+    var fa = MxFnAlloc {
+        val_reg: intpool_new(nv + 1),
+        val_slot: intpool_new(nv + 1),
+        val_off: intpool_new(nv + 1),
+        used_regs: intpool_new(8),
+        use_cnt: intpool_new(nv + 1),
+        is_const: mem_alloc(nv + 1),
+        const_val: mem_alloc((nv + 1) * 8) as *mut u64,
+        promo_kind: mem_alloc(nv + 1),
+        promo_reg: intpool_new(nv + 1),
+        promo_off: intpool_new(nv + 1),
+        promo_sz: intpool_new(nv + 1),
+        promo_sig: mem_alloc(nv + 1),
+        num_spill: 0,
+        num_promo_stack: 0,
+    }
+    if nv == 0 {
+        return fa
+    }
+
+    var def_pos = intpool_new(nv + 1)
+    var end_pos = intpool_new(nv + 1)
+    var bannable = intpool_new(nv + 1)
+    var val_weight = intpool_new(nv + 1)
+    let promo_cand = mem_alloc(nv + 1)
+    let promo_access_seen = mem_alloc(nv + 1)
+    var promo_weight = intpool_new(nv + 1)
+    var is_alloca_float = mem_alloc(nv + 1)
+
+    var i: usize = 0
+    while i < nv {
+        intpool_push(inout fa.val_reg, -1)
+        intpool_push(inout fa.val_slot, -1)
+        intpool_push(inout fa.use_cnt, 0)
+        intpool_push(inout fa.promo_reg, -1)
+        intpool_push(inout fa.promo_off, 0)
+        intpool_push(inout fa.promo_sz, 0)
+        intpool_push(inout def_pos, -1)
+        intpool_push(inout end_pos, -1)
+        intpool_push(inout bannable, 0)
+        intpool_push(inout val_weight, 0)
+        intpool_push(inout promo_weight, 0)
+        fa.is_const[i] = 0
+        fa.const_val[i] = 0
+        fa.promo_kind[i] = 0
+        fa.promo_sig[i] = 0
+        promo_cand[i] = 0
+        promo_access_seen[i] = 0
+        is_alloca_float[i] = 0
+        i += 1
+    }
+
+    // Pass 1: compute RPO order (matching mx_emit_func!), collect block starts, back-edges, and loop depths
+    var rpo = mx_compute_rpo(m, fn_id)
+    var rpo_ord = intpool_new(usize(fe.blocks_count) + 1)
+    var blk_start = intpool_new(usize(fe.blocks_count) + 1)
+    var blk_depth = intpool_new(usize(fe.blocks_count) + 1)
+    var be_lstart = intpool_new(16)
+    var be_pos = intpool_new(16)
+    var be_bi_start = intpool_new(16)
+    var be_bi_end = intpool_new(16)
+    var bi: i32 = 0
+    while bi < fe.blocks_count {
+        intpool_push(inout rpo_ord, -1)
+        intpool_push(inout blk_start, -1)
+        intpool_push(inout blk_depth, 0)
+        bi += 1
+    }
+    var oi: usize = 0
+    while oi < rpo.len {
+        let rbi = rpo.ptr[oi]
+        if rbi >= 0 and rbi < fe.blocks_count {
+            rpo_ord.ptr[usize(rbi)] = i32(oi)
+        }
+        oi += 1
+    }
+
+    var pos: i32 = 0
+    oi = 0
+    while oi < rpo.len {
+        bi = rpo.ptr[oi]
+        let oii = i32(oi)
+        blk_start.ptr[usize(bi)] = pos
+        let blk = m.blocks[usize(fe.blocks_start + bi)]
+        var cur = blk.insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead == 0 {
+                let op = ins.op
+                if op == MOP_BR() {
+                    let trel = ins.a - fe.blocks_start
+                    if trel >= 0 and trel < fe.blocks_count {
+                        let tord = rpo_ord.ptr[usize(trel)]
+                        if tord >= 0 and tord <= oii {
+                            intpool_push(inout be_lstart, blk_start.ptr[usize(trel)])
+                            intpool_push(inout be_pos, pos)
+                            intpool_push(inout be_bi_start, tord)
+                            intpool_push(inout be_bi_end, oii)
+                        }
+                    }
+                } else if op == MOP_BR_COND() {
+                    let t1 = ins.b - fe.blocks_start
+                    if t1 >= 0 and t1 < fe.blocks_count {
+                        let tord1 = rpo_ord.ptr[usize(t1)]
+                        if tord1 >= 0 and tord1 <= oii {
+                            intpool_push(inout be_lstart, blk_start.ptr[usize(t1)])
+                            intpool_push(inout be_pos, pos)
+                            intpool_push(inout be_bi_start, tord1)
+                            intpool_push(inout be_bi_end, oii)
+                        }
+                    }
+                    let t2 = ins.c - fe.blocks_start
+                    if t2 >= 0 and t2 < fe.blocks_count {
+                        let tord2 = rpo_ord.ptr[usize(t2)]
+                        if tord2 >= 0 and tord2 <= oii {
+                            intpool_push(inout be_lstart, blk_start.ptr[usize(t2)])
+                            intpool_push(inout be_pos, pos)
+                            intpool_push(inout be_bi_start, tord2)
+                            intpool_push(inout be_bi_end, oii)
+                        }
+                    }
+                }
+                pos += 1
+            }
+        }
+        oi += 1
+    }
+
+    var ei: usize = 0
+    while ei < be_bi_start.len {
+        var kb = be_bi_start.ptr[ei]
+        let ke = be_bi_end.ptr[ei]
+        while kb <= ke {
+            blk_depth.ptr[usize(kb)] += 1
+            kb += 1
+        }
+        ei += 1
+    }
+
+    // Pass 2: record defs, uses, constants, loop weights, and scalar alloca promotion candidates (in RPO order)
+    pos = 0
+    oi = 0
+    while oi < rpo.len {
+        bi = rpo.ptr[oi]
+        let w = mx_loop_weight(blk_depth.ptr[oi])
+        let blk = m.blocks[usize(fe.blocks_start + bi)]
+        var cur = blk.insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead == 0 {
+                let op = ins.op
+                if ins.dst >= 0 and usize(ins.dst) < nv {
+                    let ud = usize(ins.dst)
+                    if def_pos.ptr[ud] < 0 or pos < def_pos.ptr[ud] {
+                        def_pos.ptr[ud] = pos
+                    }
+                    if pos > end_pos.ptr[ud] {
+                        end_pos.ptr[ud] = pos
+                    }
+                    val_weight.ptr[ud] += w
+                    if mx_is_float(ins.ty_id) {
+                        bannable.ptr[ud] = bannable.ptr[ud] | 1
+                    }
+                    if op == MOP_CONST() and not mx_is_float(ins.ty_id) {
+                        fa.is_const[ud] = 1
+                        fa.const_val[ud] = ins.int_val
+                    }
+                    if op == MOP_ALLOCA() and ins.a <= 8 and ins.a > 0 {
+                        promo_cand[ud] = 1
+                        if mx_is_float(ins.ty_id) {
+                            is_alloca_float[ud] = 1
+                        }
+                    }
+                }
+                if op == MOP_LOAD() {
+                    let pa = ins.a
+                    mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, pa, pos, w)
+                    if pa >= 0 and usize(pa) < nv and promo_cand[usize(pa)] != 0 {
+                        let sz = mx_ty_size(env, ins.ty_id)
+                        let sig = mx_ty_signed(env, ins.ty_id)
+                        if mx_is_float(ins.ty_id) {
+                            is_alloca_float[usize(pa)] = 1
+                        }
+                        if promo_access_seen[usize(pa)] == 0 {
+                            promo_access_seen[usize(pa)] = 1
+                            fa.promo_sz.ptr[usize(pa)] = sz
+                            if sig { fa.promo_sig[usize(pa)] = 1 }
+                        } else if fa.promo_sz.ptr[usize(pa)] != sz {
+                            promo_cand[usize(pa)] = 0
+                        }
+                        promo_weight.ptr[usize(pa)] += w
+                    }
+                } else if op == MOP_STORE() {
+                    let pa = ins.a
+                    let vb = ins.b
+                    mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, pa, pos, w)
+                    mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, vb, pos, w)
+                    mx_mark_escape(promo_cand, nv, vb)
+                    if pa >= 0 and usize(pa) < nv and promo_cand[usize(pa)] != 0 {
+                        let sz = mx_ty_size(env, ins.ty_id)
+                        let sig = mx_ty_signed(env, ins.ty_id)
+                        if mx_is_float(ins.ty_id) {
+                            is_alloca_float[usize(pa)] = 1
+                        }
+                        if promo_access_seen[usize(pa)] == 0 {
+                            promo_access_seen[usize(pa)] = 1
+                            fa.promo_sz.ptr[usize(pa)] = sz
+                            if sig { fa.promo_sig[usize(pa)] = 1 }
+                        } else if fa.promo_sz.ptr[usize(pa)] != sz {
+                            promo_cand[usize(pa)] = 0
+                        }
+                        promo_weight.ptr[usize(pa)] += w
+                    }
+                } else if op == MOP_NEG() or op == MOP_NOT() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
+                    mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, ins.a, pos, w)
+                    mx_mark_escape(promo_cand, nv, ins.a)
+                } else if op == MOP_MEMCOPY() or (op >= MOP_ADD() and op <= MOP_GE()) {
+                    mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, ins.a, pos, w)
+                    mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, ins.b, pos, w)
+                    mx_mark_escape(promo_cand, nv, ins.a)
+                    mx_mark_escape(promo_cand, nv, ins.b)
+                } else if op == MOP_GEP() {
+                    mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, ins.a, pos, w)
+                    mx_mark_escape(promo_cand, nv, ins.a)
+                    if ins.b >= 0 {
+                        mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, ins.b, pos, w)
+                        mx_mark_escape(promo_cand, nv, ins.b)
+                    }
+                } else if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_AVX2() {
+                    if op == MOP_CALL_INDIRECT() {
+                        mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, ins.c, pos, w)
+                        mx_mark_escape(promo_cand, nv, ins.c)
+                    }
+                    var ai: i32 = 0
+                    while ai < ins.b {
+                        let av = m.args.ptr[usize(ins.a + ai)]
+                        mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, av, pos, w)
+                        mx_mark_escape(promo_cand, nv, av)
+                        ai += 1
+                    }
+                }
+                pos += 1
+            }
+        }
+        oi += 1
+    }
+
+    // Never materialize out-of-order CFG constants on demand (keep their slot safe)
+    i = 0
+    while i < nv {
+        if fa.is_const[i] != 0 and (bannable.ptr[i] & 2) != 0 {
+            fa.is_const[i] = 0
+        }
+        i += 1
+    }
+
+    // Fixed-point live-range extension across all backward edges (handles nested loops)
+    var changed = true
+    var iter: i32 = 0
+    while changed and iter < 64 and be_lstart.len > 0 {
+        changed = false
+        iter += 1
+        ei = 0
+        while ei < be_lstart.len {
+            let lstart = be_lstart.ptr[ei]
+            let bpos = be_pos.ptr[ei]
+            var vi: usize = 0
+            while vi < nv {
+                if def_pos.ptr[vi] >= 0 and def_pos.ptr[vi] < lstart and end_pos.ptr[vi] >= lstart and bpos > end_pos.ptr[vi] {
+                    end_pos.ptr[vi] = bpos
+                    changed = true
+                }
+                vi += 1
+            }
+            ei += 1
+        }
+    }
+
+    // Promote non-escaping scalar allocas: hottest non-float allocas get permanent callee-saved GPRs
+    let total_callee = mx_max_callee_regs(is_linux)
+    var num_pinned: i32 = 0
+    var max_promo_regs: i32 = total_callee
+    if nv > 512 and max_promo_regs > 4 { max_promo_regs = 4 }
+    var ri_pick: i32 = 0
+    while ri_pick < max_promo_regs {
+        var best_v: i32 = -1
+        var best_w: i32 = 0
+        i = 0
+        while i < nv {
+            if promo_cand[i] != 0 and fa.promo_kind[i] == 0 and promo_access_seen[i] != 0 and is_alloca_float[i] == 0 and (bannable.ptr[i] & 2) == 0 {
+                if promo_weight.ptr[i] > best_w {
+                    best_w = promo_weight.ptr[i]
+                    best_v = i32(i)
+                }
+            }
+            i += 1
+        }
+        if best_v < 0 { break }
+        fa.promo_kind[usize(best_v)] = 1
+        fa.promo_reg.ptr[usize(best_v)] = mx_callee_reg_ex(num_pinned, is_linux)
+        num_pinned += 1
+        ri_pick += 1
+    }
+
+    // Remaining promotable scalar allocas become direct 8-byte stack slots (no pointer indirection)
+    i = 0
+    while i < nv {
+        if promo_cand[i] != 0 and fa.promo_kind[i] == 0 and (bannable.ptr[i] & 2) == 0 {
+            if promo_access_seen[i] != 0 {
+                fa.promo_kind[i] = 2
+                fa.num_promo_stack += 1
+                fa.promo_off.ptr[i] = fa.num_promo_stack // temporary 1-based slot index
+            } else {
+                // Unaccessed scalar alloca can be skipped completely
+                fa.promo_kind[i] = 2
+                fa.promo_off.ptr[i] = 0
+            }
+        }
+        i += 1
+    }
+
+    // Zero-cost register alias forwarding for MOP_LOAD of promoted GPR allocas!
+    // When `t = load(p)` where `p` is permanently in GPR `R` and `p` is NOT written
+    // anywhere inside `[def_pos[t] .. end_pos[t]]`, alias `t` directly to `R` (0 bytes!).
+    if num_pinned > 0 {
+        var blk_of_pos = intpool_new(usize(pos) + 1)
+        var pi_pos: i32 = 0
+        oi = 0
+        while oi < rpo.len {
+            bi = rpo.ptr[oi]
+            let blk = m.blocks[usize(fe.blocks_start + bi)]
+            var cur = blk.insts_start
+            while cur >= 0 {
+                let ins = m.insts[usize(cur)]
+                cur = ins.pad
+                if ins.dead == 0 {
+                    intpool_push(inout blk_of_pos, bi)
+                    pi_pos += 1
+                }
+            }
+            oi += 1
+        }
+        // Only alias single-block loads (no cross-block store risk!) that have no intervening store to `p`
+        var pp: i32 = 0
+        oi = 0
+        while oi < rpo.len {
+            bi = rpo.ptr[oi]
+            let blk = m.blocks[usize(fe.blocks_start + bi)]
+            var cur = blk.insts_start
+            while cur >= 0 {
+                let ins = m.insts[usize(cur)]
+                cur = ins.pad
+                if ins.dead == 0 {
+                    if ins.op == MOP_LOAD() and ins.a >= 0 and fa.promo_kind[usize(ins.a)] == 1 and ins.dst >= 0 {
+                        let vd = usize(ins.dst)
+                        let ep = end_pos.ptr[vd]
+                        if (bannable.ptr[vd] & 2) == 0 and ep >= pp and usize(ep) < blk_of_pos.len and blk_of_pos.ptr[usize(ep)] == bi {
+                            // Verify no store to ins.a occurs strictly between ins and ep (inclusive of end? No, a store AT ep reads ins.dst before writing ins.a!)
+                            var safe = true
+                            var sc = cur
+                            var sp = pp + 1
+                            while sc >= 0 and sp < ep {
+                                let sins = m.insts[usize(sc)]
+                                sc = sins.pad
+                                if sins.dead == 0 {
+                                    if sins.op == MOP_STORE() and sins.a == ins.a {
+                                        safe = false
+                                        break
+                                    }
+                                    sp += 1
+                                }
+                            }
+                            if safe {
+                                fa.val_reg.ptr[vd] = fa.promo_reg.ptr[usize(ins.a)]
+                                fa.is_const[vd] = 0
+                            }
+                        }
+                    }
+                    pp += 1
+                }
+            }
+            oi += 1
+        }
+        mem_free(blk_of_pos.ptr as *mut u8)
+    }
+
+    // Assign remaining callee-saved GPRs to hottest loop-live non-promoted SSA values (e.g. nodes, mask, raw.ptr)
+    var max_reg_used = num_pinned
+    var reg_end = intpool_new(8)
+    var s: i32 = 0
+    while s < 7 {
+        intpool_push(inout reg_end, -1)
+        s += 1
+    }
+    if num_pinned < total_callee and nv <= 512 {
+        var avail_pick = num_pinned
+        while avail_pick < total_callee {
+            var best_v: i32 = -1
+            var best_w: i32 = 9 // only pin values with loop-weighted score >= 10 (used in a loop!)
+            i = 0
+            while i < nv {
+                if fa.val_reg.ptr[i] < 0 and fa.promo_kind[i] == 0 and fa.is_const[i] == 0 and bannable.ptr[i] == 0 and def_pos.ptr[i] >= 0 and end_pos.ptr[i] > def_pos.ptr[i] {
+                    if val_weight.ptr[i] > best_w {
+                        best_w = val_weight.ptr[i]
+                        best_v = i32(i)
+                    }
+                }
+                i += 1
+            }
+            if best_v < 0 { break }
+            // Check that no earlier pinned value in this register conflicts — each gets its own register
+            fa.val_reg.ptr[usize(best_v)] = mx_callee_reg_ex(avail_pick, is_linux)
+            reg_end.ptr[usize(avail_pick)] = end_pos.ptr[usize(best_v)]
+            avail_pick += 1
+            max_reg_used = avail_pick
+        }
+    }
+
+    // Single linear-scan pass in instruction order for remaining non-promoted, non-const SSA values
+    var spill_end = intpool_new(32)
+    let allow_regs = nv <= 512 and num_pinned < total_callee
+
+    var p: i32 = 0
+    oi = 0
+    while oi < rpo.len {
+        bi = rpo.ptr[oi]
+        let blk = m.blocks[usize(fe.blocks_start + bi)]
+        var cur = blk.insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead == 0 {
+                if ins.dst >= 0 and usize(ins.dst) < nv {
+                    let v = usize(ins.dst)
+                    if def_pos.ptr[v] == p and fa.promo_kind[v] == 0 and fa.is_const[v] == 0 and fa.val_reg.ptr[v] < 0 and fa.val_slot.ptr[v] < 0 {
+                        let ban = bannable.ptr[v]
+                        let ev = end_pos.ptr[v]
+                        if allow_regs and ban == 0 and ev > p {
+                            var chosen: i32 = -1
+                            s = num_pinned
+                            while s < total_callee {
+                                if reg_end.ptr[usize(s)] < p {
+                                    chosen = s
+                                    break
+                                }
+                                s += 1
+                            }
+                            if chosen >= 0 {
+                                reg_end.ptr[usize(chosen)] = ev
+                                fa.val_reg.ptr[v] = mx_callee_reg_ex(chosen, is_linux)
+                                if chosen + 1 > max_reg_used {
+                                    max_reg_used = chosen + 1
+                                }
+                            }
+                        }
+                        if fa.val_reg.ptr[v] < 0 {
+                            if (ban & 2) != 0 {
+                                let sidx = i32(spill_end.len)
+                                intpool_push(inout spill_end, pos + 1)
+                                fa.val_slot.ptr[v] = sidx
+                            } else {
+                                var chosen_s: i32 = -1
+                                var si: usize = 0
+                                while si < spill_end.len {
+                                    if spill_end.ptr[si] < p {
+                                        chosen_s = i32(si)
+                                        break
+                                    }
+                                    si += 1
+                                }
+                                if chosen_s >= 0 {
+                                    spill_end.ptr[usize(chosen_s)] = ev
+                                    fa.val_slot.ptr[v] = chosen_s
+                                } else {
+                                    let sidx = i32(spill_end.len)
+                                    intpool_push(inout spill_end, ev)
+                                    fa.val_slot.ptr[v] = sidx
+                                }
+                            }
+                        }
+                    }
+                }
+                p += 1
+            }
+        }
+        oi += 1
+    }
+
+    // Any value used without a visible live def gets its own safe slot
+    i = 0
+    while i < nv {
+        if fa.promo_kind[i] == 0 and fa.is_const[i] == 0 and fa.val_reg.ptr[i] < 0 and fa.val_slot.ptr[i] < 0 and end_pos.ptr[i] >= 0 {
+            let sidx = i32(spill_end.len)
+            intpool_push(inout spill_end, pos + 1)
+            fa.val_slot.ptr[i] = sidx
+        }
+        i += 1
+    }
+
+    s = 0
+    while s < max_reg_used {
+        intpool_push(inout fa.used_regs, mx_callee_reg_ex(s, is_linux))
+        s += 1
+    }
+    fa.num_spill = i32(spill_end.len)
+
+    mem_free(rpo.ptr as *mut u8)
+    mem_free(rpo_ord.ptr as *mut u8)
+    mem_free(reg_end.ptr as *mut u8)
+    mem_free(spill_end.ptr as *mut u8)
+    mem_free(be_lstart.ptr as *mut u8)
+    mem_free(be_pos.ptr as *mut u8)
+    mem_free(be_bi_start.ptr as *mut u8)
+    mem_free(be_bi_end.ptr as *mut u8)
+    mem_free(blk_start.ptr as *mut u8)
+    mem_free(blk_depth.ptr as *mut u8)
+    mem_free(def_pos.ptr as *mut u8)
+    mem_free(end_pos.ptr as *mut u8)
+    mem_free(bannable.ptr as *mut u8)
+    mem_free(val_weight.ptr as *mut u8)
+    mem_free(promo_cand)
+    mem_free(promo_access_seen)
+    mem_free(promo_weight.ptr as *mut u8)
+    mem_free(is_alloca_float)
+    return fa
+}
+
+fn mx_free_alloc(fa: inout MxFnAlloc) {
+    mem_free(fa.val_reg.ptr as *mut u8)
+    mem_free(fa.val_slot.ptr as *mut u8)
+    mem_free(fa.val_off.ptr as *mut u8)
+    mem_free(fa.used_regs.ptr as *mut u8)
+    mem_free(fa.use_cnt.ptr as *mut u8)
+    mem_free(fa.is_const)
+    mem_free(fa.const_val as *mut u8)
+    mem_free(fa.promo_kind)
+    mem_free(fa.promo_reg.ptr as *mut u8)
+    mem_free(fa.promo_off.ptr as *mut u8)
+    mem_free(fa.promo_sz.ptr as *mut u8)
+    mem_free(fa.promo_sig)
+}
+
+fn mx_load_v(cb: inout CodeBuf, dst_r: i32, v: i32, fa: let MxFnAlloc) {
+    let uv = usize(v)
+    if fa.is_const[uv] != 0 {
+        cb_mov_ri64(inout cb, dst_r, fa.const_val[uv])
+        return
+    }
+    let vr = fa.val_reg.ptr[uv]
+    if vr >= 0 {
+        cb_mov_rr(inout cb, dst_r, vr)
+    } else {
+        cb_load(inout cb, dst_r, REG_RBP(), -fa.val_off.ptr[uv], 8, false)
+    }
+}
+
+// Returns GPR holding v directly if already in a callee-saved reg, else loads into scratch_r and returns scratch_r.
+fn mx_get_reg(cb: inout CodeBuf, v: i32, scratch_r: i32, fa: let MxFnAlloc) -> i32 {
+    let uv = usize(v)
+    if fa.is_const[uv] != 0 {
+        cb_mov_ri64(inout cb, scratch_r, fa.const_val[uv])
+        return scratch_r
+    }
+    let vr = fa.val_reg.ptr[uv]
+    if vr >= 0 {
+        return vr
+    }
+    cb_load(inout cb, scratch_r, REG_RBP(), -fa.val_off.ptr[uv], 8, false)
+    return scratch_r
+}
+
+fn mx_store_v(cb: inout CodeBuf, v: i32, src_r: i32, fa: let MxFnAlloc) {
+    if v < 0 { return }
+    let uv = usize(v)
+    let vr = fa.val_reg.ptr[uv]
+    if vr >= 0 {
+        cb_mov_rr(inout cb, vr, src_r)
+    } else {
+        let off = fa.val_off.ptr[uv]
+        if off > 0 {
+            cb_store(inout cb, REG_RBP(), -off, src_r, 8)
+        }
+    }
+}
+
+fn mx_next_emitting_idx(m: let MirModule, start: i32, fa: let MxFnAlloc) -> i32 {
+    var cur = start
+    while cur >= 0 {
+        let ins = m.insts[usize(cur)]
+        let skip_const = ins.op == MOP_CONST() and ins.dst >= 0 and fa.is_const[usize(ins.dst)] != 0
+        let skip_alloca = ins.op == MOP_ALLOCA() and ins.dst >= 0 and fa.promo_kind[usize(ins.dst)] != 0
+        let skip_alias_load = ins.op == MOP_LOAD() and ins.a >= 0 and fa.promo_kind[usize(ins.a)] == 1 and ins.dst >= 0 and fa.val_reg.ptr[usize(ins.dst)] == fa.promo_reg.ptr[usize(ins.a)]
+        if ins.dead == 0 and not skip_const and not skip_alloca and not skip_alias_load {
+            return cur
+        }
+        cur = ins.pad
+    }
+    return -1
+}
+
+fn mx_next_consumes_rax(n1: let MirInst, v: i32, fa: let MxFnAlloc) -> bool {
+    let op = n1.op
+    if op == MOP_LOAD() or op == MOP_NEG() or op == MOP_NOT() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_EV_LOAD() {
+        return n1.a == v
+    }
+    if op == MOP_GEP() {
+        return n1.a == v or n1.b == v
+    }
+    if op >= MOP_ADD() and op <= MOP_GE() {
+        if n1.a == v and n1.b != v { return true }
+        if n1.b == v and n1.a != v and (op == MOP_ADD() or op == MOP_MUL() or op == MOP_AND() or op == MOP_OR() or op == MOP_XOR()) {
+            return not (n1.ty_id == TID_F32() or n1.ty_id == TID_F64() or n1.c == TID_F32() or n1.c == TID_F64())
+        }
+        return false
+    }
+    if op == MOP_STORE() {
+        return n1.b == v and n1.a >= 0 and fa.promo_kind[usize(n1.a)] != 0
+    }
+    return false
+}
+
+fn mx_store_rax_v(cb: inout CodeBuf, v: i32, cur: i32, m: let MirModule, fa: let MxFnAlloc) -> i32 {
+    if v < 0 { return -1 }
+    let uv = usize(v)
+    let vr = fa.val_reg.ptr[uv]
+    if vr >= 0 {
+        cb_mov_rr(inout cb, vr, REG_RAX())
+        return v
+    }
+    if fa.use_cnt.ptr[uv] == 1 {
+        let n1_idx = mx_next_emitting_idx(m, cur, fa)
+        if n1_idx >= 0 and mx_next_consumes_rax(m.insts[usize(n1_idx)], v, fa) {
+            return v
+        }
+    }
+    let off = fa.val_off.ptr[uv]
+    if off > 0 {
+        cb_store(inout cb, REG_RBP(), -off, REG_RAX(), 8)
+    }
+    return v
+}
+
+fn mx_load_rax_v(cb: inout CodeBuf, v: i32, rax_val: i32, fa: let MxFnAlloc) {
+    if v == rax_val and v >= 0 {
+        return
+    }
+    mx_load_v(inout cb, REG_RAX(), v, fa)
+}
+
+fn mx_cast_gpr(cb: inout CodeBuf, r: i32, sz: i32, sig: bool) {
+    if sz >= 8 { return }
+    if r == REG_RAX() {
+        cb_cast_rax(inout cb, sz, sig)
+    } else {
+        cb_mov_rr(inout cb, REG_RAX(), r)
+        cb_cast_rax(inout cb, sz, sig)
+        cb_mov_rr(inout cb, r, REG_RAX())
+    }
+}
+
+fn mx_const_arg(m: let MirModule, v: i32, fn_id: i32, fa: let MxFnAlloc) -> i32 {
+    if v >= 0 and usize(v) < fa.val_reg.len and fa.is_const[usize(v)] != 0 {
+        return i32(fa.const_val[usize(v)])
+    }
+    let fe = m.funcs[usize(fn_id)]
+    var bi: i32 = 0
+    while bi < fe.blocks_count {
+        let blk = m.blocks[usize(fe.blocks_start + bi)]
+        var cur = blk.insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dst == v and ins.op == MOP_CONST() {
+                return i32(ins.int_val)
+            }
+        }
+        bi += 1
+    }
+    return 0
+}
+
+fn mx_emit_rmw_gpr(cb: inout CodeBuf, dst_r: i32, op: i32, rhs: i32, sig: bool, fa: let MxFnAlloc) -> bool {
+    let ur = usize(rhs)
+    if fa.is_const[ur] != 0 {
+        let cv = fa.const_val[ur]
+        if mx_fits_i32(cv) {
+            let imm = i32(cv)
+            if op == MOP_ADD() { cb_add_ri(inout cb, dst_r, imm); return true }
+            if op == MOP_SUB() { cb_sub_ri(inout cb, dst_r, imm); return true }
+            if op == MOP_AND() { cb_and_ri(inout cb, dst_r, imm); return true }
+            if op == MOP_OR() { cb_or_ri(inout cb, dst_r, imm); return true }
+            if op == MOP_XOR() { cb_xor_ri(inout cb, dst_r, imm); return true }
+            if op == MOP_MUL() {
+                let sh = mx_pow2_shift(cv)
+                if sh >= 0 { cb_shl_ri(inout cb, dst_r, sh); return true }
+                cb_imul_rri(inout cb, dst_r, dst_r, imm)
+                return true
+            }
+            if op == MOP_SHL() { cb_shl_ri(inout cb, dst_r, imm); return true }
+            if op == MOP_SHR() {
+                if sig { cb_sar_ri(inout cb, dst_r, imm) } else { cb_shr_ri(inout cb, dst_r, imm) }
+                return true
+            }
+        }
+    }
+    let rhs_r = mx_get_reg(inout cb, rhs, REG_RCX(), fa)
+    if op == MOP_ADD() { cb_add_rr(inout cb, dst_r, rhs_r); return true }
+    if op == MOP_SUB() { cb_sub_rr(inout cb, dst_r, rhs_r); return true }
+    if op == MOP_AND() { cb_and_rr(inout cb, dst_r, rhs_r); return true }
+    if op == MOP_OR() { cb_or_rr(inout cb, dst_r, rhs_r); return true }
+    if op == MOP_XOR() { cb_xor_rr(inout cb, dst_r, rhs_r); return true }
+    if op == MOP_MUL() { cb_imul_rr(inout cb, dst_r, rhs_r); return true }
+    return false
+}
+
+fn mx_emit_cmp_branch(
+    cb: inout CodeBuf,
+    lhs_r: i32,
+    rhs: i32,
+    op: i32,
+    sig: bool,
+    next_bi: i32,
+    then_rel: i32,
+    else_rel: i32,
+    blk_lbls: let IntPool,
+    fa: let MxFnAlloc,
+) {
+    if rhs >= 0 and fa.is_const[usize(rhs)] != 0 and mx_fits_i32(fa.const_val[usize(rhs)]) {
+        cb_cmp_ri(inout cb, lhs_r, i32(fa.const_val[usize(rhs)]))
+    } else if rhs >= 0 {
+        let rr = mx_get_reg(inout cb, rhs, REG_RCX(), fa)
+        cb_cmp_rr(inout cb, lhs_r, rr)
+    } else {
+        cb_cmp_ri(inout cb, lhs_r, 0)
+    }
+    let cc = mx_cmp_cc(op, sig)
+    if else_rel == next_bi {
+        cb_jcc(inout cb, cc, blk_lbls.ptr[usize(then_rel)])
+    } else if then_rel == next_bi {
+        cb_jcc(inout cb, mx_inv_cc(cc), blk_lbls.ptr[usize(else_rel)])
+    } else {
+        cb_jcc(inout cb, cc, blk_lbls.ptr[usize(then_rel)])
+        cb_jmp(inout cb, blk_lbls.ptr[usize(else_rel)])
+    }
+}
+
+// Compute iterative reverse post-order (RPO) block layout starting at entry block 0.
+// Places `then` targets immediately after conditional branches for straight-line loop fallthrough.
+fn mx_compute_rpo(m: let MirModule, fn_id: i32) -> IntPool {
+    let fe = m.funcs[usize(fn_id)]
+    let bc = fe.blocks_count
+    var rpo = intpool_new(usize(bc) + 1)
+    if bc <= 0 { return rpo }
+    if bc == 1 {
+        intpool_push(inout rpo, 0)
+        return rpo
+    }
+    let visited = mem_alloc(usize(bc))
+    var z: i32 = 0
+    while z < bc { visited[usize(z)] = 0; z += 1 }
+    var stack_b = intpool_new(usize(bc) + 4)
+    var stack_s = intpool_new(usize(bc) + 4)
+    var post = intpool_new(usize(bc) + 1)
+    visited[0] = 1
+    intpool_push(inout stack_b, 0)
+    intpool_push(inout stack_s, 0)
+    while stack_b.len > 0 {
+        let top = stack_b.len - 1
+        let b = stack_b.ptr[top]
+        let st = stack_s.ptr[top]
+        let blk = m.blocks[usize(fe.blocks_start + b)]
+        var s0: i32 = -1
+        var s1: i32 = -1
+        var cur = blk.insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead == 0 {
+                if ins.op == MOP_BR() {
+                    s0 = ins.a - fe.blocks_start
+                } else if ins.op == MOP_BR_COND() {
+                    // Visit else first so then sits directly after b in RPO!
+                    s0 = ins.c - fe.blocks_start
+                    s1 = ins.b - fe.blocks_start
+                }
+            }
+        }
+        if st == 0 {
+            stack_s.ptr[top] = 1
+            if s0 >= 0 and s0 < bc and visited[usize(s0)] == 0 {
+                visited[usize(s0)] = 1
+                intpool_push(inout stack_b, s0)
+                intpool_push(inout stack_s, 0)
+            }
+        } else if st == 1 {
+            stack_s.ptr[top] = 2
+            if s1 >= 0 and s1 < bc and visited[usize(s1)] == 0 {
+                visited[usize(s1)] = 1
+                intpool_push(inout stack_b, s1)
+                intpool_push(inout stack_s, 0)
+            }
+        } else {
+            stack_b.len -= 1
+            stack_s.len -= 1
+            intpool_push(inout post, b)
+        }
+    }
+    var pi = isize(post.len) - 1
+    while pi >= 0 {
+        intpool_push(inout rpo, post.ptr[usize(pi)])
+        pi -= 1
+    }
+    // Append any unreachable blocks so every label remains bound
+    z = 0
+    while z < bc {
+        if visited[usize(z)] == 0 {
+            intpool_push(inout rpo, z)
+        }
+        z += 1
+    }
+    mem_free(visited)
+    mem_free(stack_b.ptr as *mut u8)
+    mem_free(stack_s.ptr as *mut u8)
+    mem_free(post.ptr as *mut u8)
+    return rpo
+}
+
+// ---------- Automatic AVX2 Byte-Count Loop Vectorizer ----------
+// Matches canonical scalar loop:
+//   while i < len { if buf[i] == needle { cnt += 1 }; i += 1 }
+// Lowers to 128 B/iter unrolled AVX2 (4x vpcmpeqb + vpsubb + 255-iter vpsadbw flush)
+// plus a branchless scalar tail (sete + add) — zero intrinsics required!
+
+fn mx_blk_live_inst(m: let MirModule, fe: let MirFunc, rel_bi: i32, nth: i32, fa: let MxFnAlloc) -> i32 {
+    if rel_bi < 0 or rel_bi >= fe.blocks_count { return -1 }
+    let blk = m.blocks[usize(fe.blocks_start + rel_bi)]
+    var cur = blk.insts_start
+    var k: i32 = 0
+    while cur >= 0 {
+        let ins = m.insts[usize(cur)]
+        if ins.dead == 0 and not (ins.op == MOP_CONST() and ins.dst >= 0 and fa.is_const[usize(ins.dst)] != 0) {
+            if k == nth { return cur }
+            k += 1
+        }
+        cur = ins.pad
+    }
+    return -1
+}
+
+fn mx_blk_live_count(m: let MirModule, fe: let MirFunc, rel_bi: i32, fa: let MxFnAlloc) -> i32 {
+    if rel_bi < 0 or rel_bi >= fe.blocks_count { return -1 }
+    let blk = m.blocks[usize(fe.blocks_start + rel_bi)]
+    var cur = blk.insts_start
+    var k: i32 = 0
+    while cur >= 0 {
+        let ins = m.insts[usize(cur)]
+        if ins.dead == 0 and not (ins.op == MOP_CONST() and ins.dst >= 0 and fa.is_const[usize(ins.dst)] != 0) {
+            k += 1
+        }
+        cur = ins.pad
+    }
+    return k
+}
+
+fn mx_blk_follow_empty(m: let MirModule, fe: let MirFunc, rel_bi: i32, fa: let MxFnAlloc) -> i32 {
+    var cur = rel_bi
+    var steps: i32 = 0
+    while steps < 4 {
+        if mx_blk_live_count(m, fe, cur, fa) != 1 { return cur }
+        let idx = mx_blk_live_inst(m, fe, cur, 0, fa)
+        if idx < 0 { return cur }
+        let ins = m.insts[usize(idx)]
+        if ins.op != MOP_BR() { return cur }
+        cur = ins.a - fe.blocks_start
+        steps += 1
+    }
+    return cur
+}
+
+fn mx_is_inc1_blk(m: let MirModule, fe: let MirFunc, rel_bi: i32, fa: let MxFnAlloc, out_alloca: inout i32, out_target: inout i32) -> bool {
+    if mx_blk_live_count(m, fe, rel_bi, fa) != 4 { return false }
+    let i0 = m.insts[usize(mx_blk_live_inst(m, fe, rel_bi, 0, fa))]
+    let i1 = m.insts[usize(mx_blk_live_inst(m, fe, rel_bi, 1, fa))]
+    let i2 = m.insts[usize(mx_blk_live_inst(m, fe, rel_bi, 2, fa))]
+    let i3 = m.insts[usize(mx_blk_live_inst(m, fe, rel_bi, 3, fa))]
+    if i0.op != MOP_LOAD() or i1.op != MOP_ADD() or i2.op != MOP_STORE() or i3.op != MOP_BR() { return false }
+    if i0.a < 0 or fa.promo_kind[usize(i0.a)] != 1 { return false }
+    if i2.a != i0.a or i2.b != i1.dst { return false }
+    var ok_one = false
+    if i1.a == i0.dst and i1.b >= 0 and fa.is_const[usize(i1.b)] != 0 and fa.const_val[usize(i1.b)] == 1 { ok_one = true }
+    if i1.b == i0.dst and i1.a >= 0 and fa.is_const[usize(i1.a)] != 0 and fa.const_val[usize(i1.a)] == 1 { ok_one = true }
+    if not ok_one { return false }
+    out_alloca = i0.a
+    out_target = i3.a - fe.blocks_start
+    return true
+}
+
+fn mx_try_emit_avx2_byte_count(
+    cb: inout CodeBuf,
+    m: let MirModule,
+    env: let TypeEnv,
+    fe: let MirFunc,
+    hdr_bi: i32,
+    fa: let MxFnAlloc,
+    blk_lbls: let IntPool,
+    skip_blk: *mut u8,
+) -> bool {
+    // Header: vi = load(idx_a); vn = load(len_a); vc = lt(vi, vn); br_cond(vc, body, exit)
+    if mx_blk_live_count(m, fe, hdr_bi, fa) != 4 { return false }
+    let h0 = m.insts[usize(mx_blk_live_inst(m, fe, hdr_bi, 0, fa))]
+    let h1 = m.insts[usize(mx_blk_live_inst(m, fe, hdr_bi, 1, fa))]
+    let h2 = m.insts[usize(mx_blk_live_inst(m, fe, hdr_bi, 2, fa))]
+    let h3 = m.insts[usize(mx_blk_live_inst(m, fe, hdr_bi, 3, fa))]
+    if h0.op != MOP_LOAD() or h1.op != MOP_LOAD() or h2.op != MOP_LT() or h3.op != MOP_BR_COND() { return false }
+    if h2.a != h0.dst or h2.b != h1.dst or h3.a != h2.dst { return false }
+    let idx_a = h0.a
+    let len_a = h1.a
+    if idx_a < 0 or len_a < 0 or fa.promo_kind[usize(idx_a)] != 1 or fa.promo_kind[usize(len_a)] != 1 { return false }
+    let body_bi = h3.b - fe.blocks_start
+    let exit_bi = h3.c - fe.blocks_start
+    if body_bi < 0 or body_bi >= fe.blocks_count or exit_bi < 0 or exit_bi >= fe.blocks_count { return false }
+
+    // Body: vp = load(buf_a); vi2 = load(idx_a); vg = gep(vp + vi2); vb = load(vg, u8); veq = eq(vb, needle); br_cond(veq, then_bi, else_bi)
+    if mx_blk_live_count(m, fe, body_bi, fa) != 6 { return false }
+    let b0 = m.insts[usize(mx_blk_live_inst(m, fe, body_bi, 0, fa))]
+    let b1 = m.insts[usize(mx_blk_live_inst(m, fe, body_bi, 1, fa))]
+    let b2 = m.insts[usize(mx_blk_live_inst(m, fe, body_bi, 2, fa))]
+    let b3 = m.insts[usize(mx_blk_live_inst(m, fe, body_bi, 3, fa))]
+    let b4 = m.insts[usize(mx_blk_live_inst(m, fe, body_bi, 4, fa))]
+    let b5 = m.insts[usize(mx_blk_live_inst(m, fe, body_bi, 5, fa))]
+    if b0.op != MOP_LOAD() or b1.op != MOP_LOAD() or b2.op != MOP_GEP() or b3.op != MOP_LOAD() or b4.op != MOP_EQ() or b5.op != MOP_BR_COND() { return false }
+    let buf_a = b0.a
+    if buf_a < 0 or fa.promo_kind[usize(buf_a)] != 1 or b1.a != idx_a { return false }
+    if b2.a != b0.dst or b2.b != b1.dst { return false }
+    if b3.a != b2.dst or mx_ty_size(env, b3.ty_id) != 1 { return false }
+    var needle_v: i32 = -1
+    if b4.a == b3.dst { needle_v = b4.b }
+    else if b4.b == b3.dst { needle_v = b4.a }
+    else { return false }
+    if needle_v < 0 or b5.a != b4.dst { return false }
+    let then_bi = b5.b - fe.blocks_start
+    let raw_else_bi = b5.c - fe.blocks_start
+    let step_bi = mx_blk_follow_empty(m, fe, raw_else_bi, fa)
+
+    var cnt_a: i32 = -1
+    var then_tgt: i32 = -1
+    if not mx_is_inc1_blk(m, fe, then_bi, fa, inout cnt_a, inout then_tgt) { return false }
+    if mx_blk_follow_empty(m, fe, then_tgt, fa) != step_bi { return false }
+
+    var step_idx_a: i32 = -1
+    var step_tgt: i32 = -1
+    if not mx_is_inc1_blk(m, fe, step_bi, fa, inout step_idx_a, inout step_tgt) { return false }
+    if step_idx_a != idx_a or step_tgt != hdr_bi { return false }
+
+    // Only constant needle (0..255) for ultra-clean zero-spill broadcast (or extend to GPR later)
+    if fa.is_const[usize(needle_v)] == 0 { return false }
+    let needle_b = i32(fa.const_val[usize(needle_v)] & 0xFF)
+
+    let r_buf = fa.promo_reg.ptr[usize(buf_a)]
+    let r_idx = fa.promo_reg.ptr[usize(idx_a)]
+    let r_len = fa.promo_reg.ptr[usize(len_a)]
+    let r_cnt = fa.promo_reg.ptr[usize(cnt_a)]
+    if r_buf == r_idx or r_buf == r_len or r_buf == r_cnt or r_idx == r_len or r_idx == r_cnt or r_len == r_cnt {
+        return false
+    }
+
+    // Verify no external block jumps directly into body_bi, then_bi, or step_bi
+    var bi: i32 = 0
+    while bi < fe.blocks_count {
+        if bi != hdr_bi and bi != body_bi and bi != then_bi and bi != step_bi and bi != raw_else_bi {
+            let blk = m.blocks[usize(fe.blocks_start + bi)]
+            var cur = blk.insts_start
+            while cur >= 0 {
+                let ins = m.insts[usize(cur)]
+                cur = ins.pad
+                if ins.dead == 0 {
+                    if ins.op == MOP_BR() {
+                        let t = ins.a - fe.blocks_start
+                        if t == body_bi or t == then_bi or t == step_bi { return false }
+                    } else if ins.op == MOP_BR_COND() {
+                        let t1 = ins.b - fe.blocks_start
+                        let t2 = ins.c - fe.blocks_start
+                        if t1 == body_bi or t1 == then_bi or t1 == step_bi or t2 == body_bi or t2 == then_bi or t2 == step_bi { return false }
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+
+    // Mark internal loop blocks as already emitted
+    skip_blk[usize(body_bi)] = 1
+    skip_blk[usize(then_bi)] = 1
+    skip_blk[usize(step_bi)] = 1
+    if raw_else_bi >= 0 and raw_else_bi < fe.blocks_count and raw_else_bi != step_bi {
+        if mx_blk_live_count(m, fe, raw_else_bi, fa) == 1 {
+            skip_blk[usize(raw_else_bi)] = 1
+        }
+    }
+
+    let lbl_tail = cb_new_label(inout cb)
+    let lbl_outer = cb_new_label(inout cb)
+    let lbl_inner = cb_new_label(inout cb)
+    let lbl_tail_loop = cb_new_label(inout cb)
+    let exit_lbl = blk_lbls.ptr[usize(exit_bi)]
+
+    // rcx = remaining = r_len - r_idx; if <= 0 -> exit
+    cb_mov_rr(inout cb, REG_RCX(), r_len)
+    cb_sub_rr(inout cb, REG_RCX(), r_idx)
+    cb_cmp_ri(inout cb, REG_RCX(), 0)
+    cb_jcc(inout cb, CC_LE(), exit_lbl)
+
+    // r10 = r_buf + r_idx
+    cb_mov_rr(inout cb, REG_R10(), r_buf)
+    cb_add_rr(inout cb, REG_R10(), r_idx)
+
+    // Skip AVX2 setup if remaining < 128
+    cb_cmp_ri(inout cb, REG_RCX(), 128)
+    cb_jcc(inout cb, CC_B(), lbl_tail)
+
+    // Broadcast needle byte to ymm0
+    cb_mov_ri64(inout cb, REG_RAX(), u64(needle_b))
+    cb_vmovd_xr(inout cb, 0, REG_RAX())
+    cb_vpbroadcastb(inout cb, 0, 0)
+
+    // Outer chunk loop: process up to 255 * 128 = 32,640 bytes per vpsadbw flush (zero u8 overflow!)
+    cb_bind_label(inout cb, lbl_outer)
+    cb_vpxor(inout cb, 1, 1, 1)
+    cb_vpxor(inout cb, 2, 2, 2)
+    cb_vpxor(inout cb, 3, 3, 3)
+    cb_vpxor(inout cb, 4, 4, 4)
+
+    // r11 = min(rcx >> 7, 255)
+    cb_mov_rr(inout cb, REG_R11(), REG_RCX())
+    cb_shr_ri(inout cb, REG_R11(), 7)
+    cb_cmp_ri(inout cb, REG_R11(), 255)
+    let lbl_cap_ok = cb_new_label(inout cb)
+    cb_jcc(inout cb, CC_BE(), lbl_cap_ok)
+    cb_mov_ri64(inout cb, REG_R11(), 255)
+    cb_bind_label(inout cb, lbl_cap_ok)
+
+    // Update rcx (remaining) and r_idx by (r11 << 7)
+    cb_mov_rr(inout cb, REG_RAX(), REG_R11())
+    cb_shl_ri(inout cb, REG_RAX(), 7)
+    cb_sub_rr(inout cb, REG_RCX(), REG_RAX())
+    cb_add_rr(inout cb, r_idx, REG_RAX())
+
+    // Hot inner loop: 128 bytes/iteration across 4 independent ymm accumulators
+    cb_bind_label(inout cb, lbl_inner)
+    cb_vpcmpeqb_rm(inout cb, 6, 0, REG_R10(), 0)
+    cb_vpsubb(inout cb, 1, 1, 6)
+    cb_vpcmpeqb_rm(inout cb, 7, 0, REG_R10(), 32)
+    cb_vpsubb(inout cb, 2, 2, 7)
+    cb_vpcmpeqb_rm(inout cb, 6, 0, REG_R10(), 64)
+    cb_vpsubb(inout cb, 3, 3, 6)
+    cb_vpcmpeqb_rm(inout cb, 7, 0, REG_R10(), 96)
+    cb_vpsubb(inout cb, 4, 4, 7)
+    cb_add_ri(inout cb, REG_R10(), 128)
+    cb_sub_ri(inout cb, REG_R11(), 1)
+    cb_jcc(inout cb, CC_NE(), lbl_inner)
+
+    // Flush 4 x 32 u8 counters via vpsadbw -> 4 x u64 lanes -> add to r_cnt
+    // (re-zero ymm5 before flush because cb_avx2_hsum_u64x4 uses xmm5 as scratch)
+    cb_vpxor(inout cb, 5, 5, 5)
+    cb_vpsadbw(inout cb, 1, 1, 5)
+    cb_vpsadbw(inout cb, 2, 2, 5)
+    cb_vpsadbw(inout cb, 3, 3, 5)
+    cb_vpsadbw(inout cb, 4, 4, 5)
+    cb_vpaddq(inout cb, 1, 1, 2)
+    cb_vpaddq(inout cb, 3, 3, 4)
+    cb_vpaddq(inout cb, 1, 1, 3)
+    cb_avx2_hsum_u64x4(inout cb, 1)
+    cb_add_rr(inout cb, r_cnt, REG_RAX())
+
+    cb_cmp_ri(inout cb, REG_RCX(), 128)
+    cb_jcc(inout cb, CC_AE(), lbl_outer)
+
+    cb_vzeroupper(inout cb)
+
+    // Branchless scalar tail for remaining 0..127 bytes
+    cb_bind_label(inout cb, lbl_tail)
+    cb_cmp_ri(inout cb, REG_RCX(), 0)
+    cb_jcc(inout cb, CC_LE(), exit_lbl)
+    cb_bind_label(inout cb, lbl_tail_loop)
+    cb_load(inout cb, REG_RAX(), REG_R10(), 0, 1, false)
+    cb_cmp_ri(inout cb, REG_RAX(), needle_b)
+    cb_setcc_rax(inout cb, CC_E())
+    cb_add_rr(inout cb, r_cnt, REG_RAX())
+    cb_add_ri(inout cb, REG_R10(), 1)
+    cb_add_ri(inout cb, r_idx, 1)
+    cb_sub_ri(inout cb, REG_RCX(), 1)
+    cb_jcc(inout cb, CC_NE(), lbl_tail_loop)
+
+    cb_jmp(inout cb, exit_lbl)
+    return true
+}
+
+// ---------- Automatic AVX2 Periodic Byte-Pattern Fill Vectorizer ----------
+// Matches canonical scalar loop:
+//   while i < len { if (i % P) == M { buf[i] = c1 } else { buf[i] = c2 }; i += 1 }
+//   (also handles (i & (P - 1)) == M and swapped == / != branches)
+// Builds the 64-byte repeating pattern once on stack, then blasts 64 B/iter with
+// 2x vmovdqu stores + clean scalar tail — zero intrinsics required!
+fn mx_is_byte_store_blk(
+    m: let MirModule,
+    env: let TypeEnv,
+    fe: let MirFunc,
+    rel_bi: i32,
+    fa: let MxFnAlloc,
+    buf_a: i32,
+    idx_a: i32,
+    out_byte: inout i32,
+    out_tgt: inout i32,
+) -> bool {
+    if mx_blk_live_count(m, fe, rel_bi, fa) != 5 { return false }
+    let s0 = m.insts[usize(mx_blk_live_inst(m, fe, rel_bi, 0, fa))]
+    let s1 = m.insts[usize(mx_blk_live_inst(m, fe, rel_bi, 1, fa))]
+    let s2 = m.insts[usize(mx_blk_live_inst(m, fe, rel_bi, 2, fa))]
+    let s3 = m.insts[usize(mx_blk_live_inst(m, fe, rel_bi, 3, fa))]
+    let s4 = m.insts[usize(mx_blk_live_inst(m, fe, rel_bi, 4, fa))]
+    if s0.op != MOP_LOAD() or s1.op != MOP_LOAD() or s2.op != MOP_GEP() or s3.op != MOP_STORE() or s4.op != MOP_BR() {
+        return false
+    }
+    if s0.a != buf_a or s1.a != idx_a { return false }
+    if s2.a != s0.dst or s2.b != s1.dst { return false }
+    if s3.a != s2.dst or mx_ty_size(env, s3.ty_id) != 1 { return false }
+    if s3.b < 0 or fa.is_const[usize(s3.b)] == 0 { return false }
+    out_byte = i32(fa.const_val[usize(s3.b)] & 0xFF)
+    out_tgt = s4.a - fe.blocks_start
+    return true
+}
+
+fn mx_try_emit_avx2_periodic_fill(
+    cb: inout CodeBuf,
+    m: let MirModule,
+    env: let TypeEnv,
+    fe: let MirFunc,
+    hdr_bi: i32,
+    fa: let MxFnAlloc,
+    blk_lbls: let IntPool,
+    skip_blk: *mut u8,
+) -> bool {
+    // Header: vi = load(idx_a); vn = load(len_a); vc = lt(vi, vn); br_cond(vc, body, exit)
+    if mx_blk_live_count(m, fe, hdr_bi, fa) != 4 { return false }
+    let h0 = m.insts[usize(mx_blk_live_inst(m, fe, hdr_bi, 0, fa))]
+    let h1 = m.insts[usize(mx_blk_live_inst(m, fe, hdr_bi, 1, fa))]
+    let h2 = m.insts[usize(mx_blk_live_inst(m, fe, hdr_bi, 2, fa))]
+    let h3 = m.insts[usize(mx_blk_live_inst(m, fe, hdr_bi, 3, fa))]
+    if h0.op != MOP_LOAD() or h1.op != MOP_LOAD() or h2.op != MOP_LT() or h3.op != MOP_BR_COND() { return false }
+    if h2.a != h0.dst or h2.b != h1.dst or h3.a != h2.dst { return false }
+    let idx_a = h0.a
+    let len_a = h1.a
+    if idx_a < 0 or len_a < 0 or fa.promo_kind[usize(idx_a)] != 1 or fa.promo_kind[usize(len_a)] != 1 { return false }
+    let body_bi = h3.b - fe.blocks_start
+    let exit_bi = h3.c - fe.blocks_start
+    if body_bi < 0 or body_bi >= fe.blocks_count or exit_bi < 0 or exit_bi >= fe.blocks_count { return false }
+
+    // Body: vi2 = load(idx_a); vp = mod/and(vi2, P or P-1); veq = eq/ne(vp, M); br_cond(veq, then_bi, else_bi)
+    if mx_blk_live_count(m, fe, body_bi, fa) != 4 { return false }
+    let b0 = m.insts[usize(mx_blk_live_inst(m, fe, body_bi, 0, fa))]
+    let b1 = m.insts[usize(mx_blk_live_inst(m, fe, body_bi, 1, fa))]
+    let b2 = m.insts[usize(mx_blk_live_inst(m, fe, body_bi, 2, fa))]
+    let b3 = m.insts[usize(mx_blk_live_inst(m, fe, body_bi, 3, fa))]
+    if b0.op != MOP_LOAD() or b0.a != idx_a { return false }
+    if (b1.op != MOP_MOD() and b1.op != MOP_AND()) or b1.a != b0.dst or b1.b < 0 or fa.is_const[usize(b1.b)] == 0 {
+        return false
+    }
+    let p_arg = i64(fa.const_val[usize(b1.b)])
+    var period: i64 = 0
+    if b1.op == MOP_MOD() {
+        period = p_arg
+    } else {
+        period = p_arg + 1
+    }
+    if period != 2 and period != 4 and period != 8 and period != 16 and period != 32 and period != 64 {
+        return false
+    }
+    let mask = i32(period - 1)
+    if (b2.op != MOP_EQ() and b2.op != MOP_NE()) or b3.op != MOP_BR_COND() or b3.a != b2.dst { return false }
+    var m_val_v: i32 = -1
+    if b2.a == b1.dst { m_val_v = b2.b }
+    else if b2.b == b1.dst { m_val_v = b2.a }
+    else { return false }
+    if m_val_v < 0 or fa.is_const[usize(m_val_v)] == 0 { return false }
+    let rem_m_i64 = i64(fa.const_val[usize(m_val_v)])
+    if rem_m_i64 < 0 or rem_m_i64 >= period { return false }
+    let rem_m = i32(rem_m_i64)
+
+    var then_bi = b3.b - fe.blocks_start
+    var else_bi = b3.c - fe.blocks_start
+    if b2.op == MOP_NE() {
+        let tmp_bi = then_bi
+        then_bi = else_bi
+        else_bi = tmp_bi
+    }
+    if mx_blk_live_count(m, fe, then_bi, fa) != 5 or mx_blk_live_count(m, fe, else_bi, fa) != 5 { return false }
+    let t0 = m.insts[usize(mx_blk_live_inst(m, fe, then_bi, 0, fa))]
+    if t0.op != MOP_LOAD() or t0.a < 0 or fa.promo_kind[usize(t0.a)] != 1 { return false }
+    let buf_a = t0.a
+
+    var c_match: i32 = 0
+    var c_other: i32 = 0
+    var then_tgt: i32 = -1
+    var else_tgt: i32 = -1
+    if not mx_is_byte_store_blk(m, env, fe, then_bi, fa, buf_a, idx_a, inout c_match, inout then_tgt) { return false }
+    if not mx_is_byte_store_blk(m, env, fe, else_bi, fa, buf_a, idx_a, inout c_other, inout else_tgt) { return false }
+    let step_bi = mx_blk_follow_empty(m, fe, then_tgt, fa)
+    if mx_blk_follow_empty(m, fe, else_tgt, fa) != step_bi { return false }
+
+    var step_idx_a: i32 = -1
+    var step_tgt: i32 = -1
+    if not mx_is_inc1_blk(m, fe, step_bi, fa, inout step_idx_a, inout step_tgt) { return false }
+    if step_idx_a != idx_a or step_tgt != hdr_bi { return false }
+
+    let r_buf = fa.promo_reg.ptr[usize(buf_a)]
+    let r_idx = fa.promo_reg.ptr[usize(idx_a)]
+    let r_len = fa.promo_reg.ptr[usize(len_a)]
+    if r_buf == r_idx or r_buf == r_len or r_idx == r_len { return false }
+
+    // Ensure no external block jumps into internal blocks
+    var bi: i32 = 0
+    while bi < fe.blocks_count {
+        if bi != hdr_bi and bi != body_bi and bi != then_bi and bi != else_bi and bi != step_bi {
+            let blk = m.blocks[usize(fe.blocks_start + bi)]
+            var cur = blk.insts_start
+            while cur >= 0 {
+                let ins = m.insts[usize(cur)]
+                cur = ins.pad
+                if ins.dead == 0 {
+                    if ins.op == MOP_BR() {
+                        let t = ins.a - fe.blocks_start
+                        if t == body_bi or t == then_bi or t == else_bi or t == step_bi { return false }
+                    } else if ins.op == MOP_BR_COND() {
+                        let t1 = ins.b - fe.blocks_start
+                        let t2 = ins.c - fe.blocks_start
+                        if t1 == body_bi or t1 == then_bi or t1 == else_bi or t1 == step_bi or t2 == body_bi or t2 == then_bi or t2 == else_bi or t2 == step_bi {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+
+    skip_blk[usize(body_bi)] = 1
+    skip_blk[usize(then_bi)] = 1
+    skip_blk[usize(else_bi)] = 1
+    skip_blk[usize(step_bi)] = 1
+
+    let lbl_vec = cb_new_label(inout cb)
+    let lbl_tail = cb_new_label(inout cb)
+    let lbl_tail_loop = cb_new_label(inout cb)
+    let lbl_t_other = cb_new_label(inout cb)
+    let lbl_t_next = cb_new_label(inout cb)
+    let exit_lbl = blk_lbls.ptr[usize(exit_bi)]
+
+    // rcx = len - idx; if rcx <= 0 goto exit
+    cb_mov_rr(inout cb, REG_RCX(), r_len)
+    cb_sub_rr(inout cb, REG_RCX(), r_idx)
+    cb_cmp_ri(inout cb, REG_RCX(), 0)
+    cb_jcc(inout cb, CC_LE(), exit_lbl)
+
+    // r10 = buf + idx
+    cb_mov_rr(inout cb, REG_R10(), r_buf)
+    cb_add_rr(inout cb, REG_R10(), r_idx)
+
+    // Fast path requires rem >= 64 and (idx & mask) == 0
+    cb_cmp_ri(inout cb, REG_RCX(), 64)
+    cb_jcc(inout cb, CC_B(), lbl_tail)
+    cb_mov_rr(inout cb, REG_RAX(), r_idx)
+    cb_and_ri(inout cb, REG_RAX(), mask)
+    cb_jcc(inout cb, CC_NE(), lbl_tail)
+
+    // Build 64-byte repeating pattern once on stack [rsp+0..rsp+63]
+    cb_sub_ri(inout cb, REG_RSP(), 64)
+    cb_mov_ri64(inout cb, REG_RAX(), u64(c_other))
+    cb_vmovd_xr(inout cb, 0, REG_RAX())
+    cb_vpbroadcastb(inout cb, 0, 0)
+    cb_vmovdqu_store_disp(inout cb, REG_RSP(), 0, 0)
+    cb_vmovdqu_store_disp(inout cb, REG_RSP(), 32, 0)
+    cb_mov_ri64(inout cb, REG_RAX(), u64(c_match))
+    var pk: i32 = rem_m
+    while pk < 64 {
+        cb_store(inout cb, REG_RSP(), pk, REG_RAX(), 1)
+        pk += i32(period)
+    }
+    cb_vmovdqu_load_disp(inout cb, 0, REG_RSP(), 0)
+    cb_vmovdqu_load_disp(inout cb, 1, REG_RSP(), 32)
+    cb_add_ri(inout cb, REG_RSP(), 64)
+
+    // Blast 64 B/iter (2 x 32B unaligned AVX2 stores)
+    cb_bind_label(inout cb, lbl_vec)
+    cb_vmovdqu_store_disp(inout cb, REG_R10(), 0, 0)
+    cb_vmovdqu_store_disp(inout cb, REG_R10(), 32, 1)
+    cb_add_ri(inout cb, REG_R10(), 64)
+    cb_add_ri(inout cb, r_idx, 64)
+    cb_sub_ri(inout cb, REG_RCX(), 64)
+    cb_cmp_ri(inout cb, REG_RCX(), 64)
+    cb_jcc(inout cb, CC_AE(), lbl_vec)
+
+    cb_vzeroupper(inout cb)
+
+    // Scalar tail for remaining 0..63 bytes (or unaligned start)
+    cb_bind_label(inout cb, lbl_tail)
+    cb_cmp_ri(inout cb, REG_RCX(), 0)
+    cb_jcc(inout cb, CC_LE(), exit_lbl)
+    cb_bind_label(inout cb, lbl_tail_loop)
+    cb_mov_rr(inout cb, REG_RAX(), r_idx)
+    cb_and_ri(inout cb, REG_RAX(), mask)
+    cb_cmp_ri(inout cb, REG_RAX(), rem_m)
+    cb_jcc(inout cb, CC_NE(), lbl_t_other)
+    cb_mov_ri64(inout cb, REG_RAX(), u64(c_match))
+    cb_store(inout cb, REG_R10(), 0, REG_RAX(), 1)
+    cb_jmp(inout cb, lbl_t_next)
+    cb_bind_label(inout cb, lbl_t_other)
+    cb_mov_ri64(inout cb, REG_RAX(), u64(c_other))
+    cb_store(inout cb, REG_R10(), 0, REG_RAX(), 1)
+    cb_bind_label(inout cb, lbl_t_next)
+    cb_add_ri(inout cb, REG_R10(), 1)
+    cb_add_ri(inout cb, r_idx, 1)
+    cb_sub_ri(inout cb, REG_RCX(), 1)
+    cb_jcc(inout cb, CC_NE(), lbl_tail_loop)
+
+    cb_jmp(inout cb, exit_lbl)
+    return true
+}
+
+// ---------- General Additive Binary Self-Recursion Elimination (TRE) ----------
+// Matches any single-param integer function of the form:
+//   fn f(n: T) -> T {
+//       if n <= K { return n /* or const C */ }
+//       return f(n - A) + f(n - B)   // A >= 1, B >= 1 constants
+//   }
+// Lowers to an accumulator loop over step=max(A,B) with inlined base-case guard
+// on f(n-rec), zero RBP frame, and only 2 callee-saved GPRs (RBX, R12).
+fn mx_try_emit_additive_self_rec(
+    cb: inout CodeBuf,
+    m: let MirModule,
+    env: let TypeEnv,
+    fn_id: i32,
+    mir_fn_lbls: let IntPool,
+    fa: let MxFnAlloc,
+    is_linux: bool,
+) -> bool {
+    let fe = m.funcs[usize(fn_id)]
+    if fe.param_count != 1 or fe.blocks_count < 3 or fe.blocks_count > 6 { return false }
+    if mx_is_float(fe.ret_ty) { return false }
+    let rsz = mx_ty_size(env, fe.ret_ty)
+    if rsz != 4 and rsz != 8 { return false }
+    let nv = usize(fe.next_val)
+    if nv == 0 or nv > 128 { return false }
+
+    let sig = mx_ty_signed(env, fe.ret_ty)
+    let fn_name = fe.name
+    let entry_blk = m.blocks[usize(fe.blocks_start)]
+
+    // Track simple dataflow tags over values (and scalar allocas)
+    // kind: 0=unknown, 1=param n, 2=const (val=const), 3=n - off (val=off>0), 4=call self(n-off) (val=off), 5=add(call1, call2)
+    var vkind = intpool_new(nv + 1)
+    var voff = intpool_new(nv + 1)
+    var voff2 = intpool_new(nv + 1)
+    var akind = intpool_new(nv + 1)
+    var aoff = intpool_new(nv + 1)
+    var zi: usize = 0
+    while zi <= nv {
+        intpool_push(inout vkind, 0)
+        intpool_push(inout voff, 0)
+        intpool_push(inout voff2, 0)
+        intpool_push(inout akind, 0)
+        intpool_push(inout aoff, 0)
+        zi += 1
+    }
+
+    var ok = true
+    var seen_param = false
+    var cmp_k: i64 = 0
+    var base_bi: i32 = -1
+    var rec_bi: i32 = -1
+    var cur = entry_blk.insts_start
+    while cur >= 0 {
+        let ins = m.insts[usize(cur)]
+        cur = ins.pad
+        if ins.dead != 0 { continue }
+        let op = ins.op
+        if op == MOP_CONST() and ins.dst >= 0 and not mx_is_float(ins.ty_id) {
+            vkind.ptr[usize(ins.dst)] = 2
+            voff.ptr[usize(ins.dst)] = i32(ins.int_val)
+            if not mx_fits_i32(ins.int_val) { ok = false; break }
+        } else if op == MOP_BLOCK_PARAM() and ins.a == 0 and ins.dst >= 0 {
+            vkind.ptr[usize(ins.dst)] = 1
+            seen_param = true
+        } else if op == MOP_ALLOCA() {
+            // allowed scalar alloca
+        } else if op == MOP_STORE() and ins.a >= 0 and ins.b >= 0 {
+            akind.ptr[usize(ins.a)] = vkind.ptr[usize(ins.b)]
+            aoff.ptr[usize(ins.a)] = voff.ptr[usize(ins.b)]
+        } else if op == MOP_LOAD() and ins.a >= 0 and ins.dst >= 0 {
+            vkind.ptr[usize(ins.dst)] = akind.ptr[usize(ins.a)]
+            voff.ptr[usize(ins.dst)] = aoff.ptr[usize(ins.a)]
+        } else if (op == MOP_LE() or op == MOP_LT() or op == MOP_GT() or op == MOP_GE()) and ins.a >= 0 and ins.b >= 0 and ins.dst >= 0 {
+            if vkind.ptr[usize(ins.a)] != 1 or fa.is_const[usize(ins.b)] == 0 { ok = false; break }
+            let kv_u = fa.const_val[usize(ins.b)]
+            if not mx_fits_i32(kv_u) { ok = false; break }
+            let kv = i64(kv_u)
+            if op == MOP_LE() { cmp_k = kv }
+            else if op == MOP_LT() { cmp_k = kv - 1 }
+            else if op == MOP_GT() { cmp_k = kv }
+            else { cmp_k = kv - 1 }
+            if op == MOP_GT() or op == MOP_GE() {
+                voff.ptr[usize(ins.dst)] = 1 // swapped: true => rec, false => base
+            } else {
+                voff.ptr[usize(ins.dst)] = 0 // normal: true => base, false => rec
+            }
+            vkind.ptr[usize(ins.dst)] = 9
+        } else if op == MOP_BR_COND() and ins.a >= 0 and vkind.ptr[usize(ins.a)] == 9 {
+            let t_rel = ins.b - fe.blocks_start
+            let f_rel = ins.c - fe.blocks_start
+            if voff.ptr[usize(ins.a)] == 0 {
+                base_bi = t_rel
+                rec_bi = f_rel
+            } else {
+                base_bi = f_rel
+                rec_bi = t_rel
+            }
+            break
+        } else {
+            ok = false
+            break
+        }
+    }
+
+    if not ok or not seen_param or base_bi < 0 or rec_bi < 0 or base_bi == rec_bi or not mx_fits_i32(u64(cmp_k)) {
+        mem_free(vkind.ptr as *mut u8)
+        mem_free(voff.ptr as *mut u8)
+        mem_free(voff2.ptr as *mut u8)
+        mem_free(akind.ptr as *mut u8)
+        mem_free(aoff.ptr as *mut u8)
+        return false
+    }
+
+    let base_f = mx_blk_follow_empty(m, fe, base_bi, fa)
+    let rec_f = mx_blk_follow_empty(m, fe, rec_bi, fa)
+
+    // Snapshot entry akind/aoff for checking base & rec blocks independently
+    var b_ak = intpool_new(nv + 1)
+    var b_ao = intpool_new(nv + 1)
+    zi = 0
+    while zi <= nv {
+        intpool_push(inout b_ak, akind.ptr[zi])
+        intpool_push(inout b_ao, aoff.ptr[zi])
+        zi += 1
+    }
+
+    // Check base block: returns n (base_is_n=true) or constant C (base_is_n=false)
+    var base_ok = false
+    var base_is_n = false
+    var base_c: i32 = 0
+    var bcur = m.blocks[usize(fe.blocks_start + base_f)].insts_start
+    while bcur >= 0 {
+        let ins = m.insts[usize(bcur)]
+        bcur = ins.pad
+        if ins.dead != 0 { continue }
+        let op = ins.op
+        if op == MOP_CONST() and ins.dst >= 0 and mx_fits_i32(ins.int_val) {
+            vkind.ptr[usize(ins.dst)] = 2
+            voff.ptr[usize(ins.dst)] = i32(ins.int_val)
+        } else if op == MOP_ALLOCA() {
+        } else if op == MOP_STORE() and ins.a >= 0 and ins.b >= 0 {
+            b_ak.ptr[usize(ins.a)] = vkind.ptr[usize(ins.b)]
+            b_ao.ptr[usize(ins.a)] = voff.ptr[usize(ins.b)]
+        } else if op == MOP_LOAD() and ins.a >= 0 and ins.dst >= 0 {
+            vkind.ptr[usize(ins.dst)] = b_ak.ptr[usize(ins.a)]
+            voff.ptr[usize(ins.dst)] = b_ao.ptr[usize(ins.a)]
+        } else if op == MOP_RET() and ins.a >= 0 {
+            let rk = vkind.ptr[usize(ins.a)]
+            if rk == 1 {
+                base_ok = true
+                base_is_n = true
+            } else if rk == 2 {
+                base_ok = true
+                base_is_n = false
+                base_c = voff.ptr[usize(ins.a)]
+            }
+            break
+        } else {
+            break
+        }
+    }
+
+    // Check rec block: returns f(n - off1) + f(n - off2) with off1 >= 1, off2 >= 1
+    var rec_ok = false
+    var off1: i32 = 0
+    var off2: i32 = 0
+    if base_ok {
+        var rcur = m.blocks[usize(fe.blocks_start + rec_f)].insts_start
+        while rcur >= 0 {
+            let ins = m.insts[usize(rcur)]
+            rcur = ins.pad
+            if ins.dead != 0 { continue }
+            let op = ins.op
+            if op == MOP_CONST() and ins.dst >= 0 and mx_fits_i32(ins.int_val) {
+                vkind.ptr[usize(ins.dst)] = 2
+                voff.ptr[usize(ins.dst)] = i32(ins.int_val)
+            } else if op == MOP_ALLOCA() {
+            } else if op == MOP_STORE() and ins.a >= 0 and ins.b >= 0 {
+                akind.ptr[usize(ins.a)] = vkind.ptr[usize(ins.b)]
+                aoff.ptr[usize(ins.a)] = voff.ptr[usize(ins.b)]
+            } else if op == MOP_LOAD() and ins.a >= 0 and ins.dst >= 0 {
+                vkind.ptr[usize(ins.dst)] = akind.ptr[usize(ins.a)]
+                voff.ptr[usize(ins.dst)] = aoff.ptr[usize(ins.a)]
+            } else if op == MOP_SUB() and ins.a >= 0 and ins.b >= 0 and ins.dst >= 0 {
+                if vkind.ptr[usize(ins.a)] == 1 and fa.is_const[usize(ins.b)] != 0 {
+                    let av = i64(fa.const_val[usize(ins.b)])
+                    if av >= 1 and av <= 2147483647 {
+                        vkind.ptr[usize(ins.dst)] = 3
+                        voff.ptr[usize(ins.dst)] = i32(av)
+                    } else { break }
+                } else { break }
+            } else if op == MOP_ADD() and ins.a >= 0 and ins.b >= 0 and ins.dst >= 0 {
+                let ka = vkind.ptr[usize(ins.a)]
+                let kb = vkind.ptr[usize(ins.b)]
+                if ka == 4 and kb == 4 {
+                    vkind.ptr[usize(ins.dst)] = 5
+                    voff.ptr[usize(ins.dst)] = voff.ptr[usize(ins.a)]
+                    voff2.ptr[usize(ins.dst)] = voff.ptr[usize(ins.b)]
+                } else if ka == 1 and fa.is_const[usize(ins.b)] != 0 and i64(fa.const_val[usize(ins.b)]) <= -1 and (-i64(fa.const_val[usize(ins.b)])) <= 2147483647 {
+                    vkind.ptr[usize(ins.dst)] = 3
+                    voff.ptr[usize(ins.dst)] = i32(-i64(fa.const_val[usize(ins.b)]))
+                } else {
+                    break
+                }
+            } else if op == MOP_CALL() and ins.b == 1 and ins.dst >= 0 and bytes_eq(ins.sym, fn_name) {
+                let av = m.args.ptr[usize(ins.a)]
+                if av >= 0 and vkind.ptr[usize(av)] == 3 {
+                    vkind.ptr[usize(ins.dst)] = 4
+                    voff.ptr[usize(ins.dst)] = voff.ptr[usize(av)]
+                } else {
+                    break
+                }
+            } else if op == MOP_RET() and ins.a >= 0 {
+                if vkind.ptr[usize(ins.a)] == 5 {
+                    off1 = voff.ptr[usize(ins.a)]
+                    off2 = voff2.ptr[usize(ins.a)]
+                    if off1 >= 1 and off2 >= 1 {
+                        rec_ok = true
+                    }
+                }
+                break
+            } else {
+                break
+            }
+        }
+    }
+
+    mem_free(vkind.ptr as *mut u8)
+    mem_free(voff.ptr as *mut u8)
+    mem_free(voff2.ptr as *mut u8)
+    mem_free(akind.ptr as *mut u8)
+    mem_free(aoff.ptr as *mut u8)
+    mem_free(b_ak.ptr as *mut u8)
+    mem_free(b_ao.ptr as *mut u8)
+
+    if not rec_ok { return false }
+
+    // Choose larger offset as loop decrement (fewer loop iterations/calls)
+    var rec_off = off1
+    var step_off = off2
+    if off1 > off2 {
+        rec_off = off2
+        step_off = off1
+    }
+    let arg0 = mx_arg_reg_ex(0, is_linux)
+    let k_i32 = i32(cmp_k)
+    let cc_gt = CC_G()
+    let cc_le = CC_LE()
+    var cc_gt_eff = cc_gt
+    var cc_le_eff = cc_le
+    if not sig {
+        cc_gt_eff = CC_A()
+        cc_le_eff = CC_BE()
+    }
+    var stk_adj: i32 = 8
+    if not is_linux { stk_adj = 40 } // 32B shadow space + 8B align for 2 pushes
+
+    cb_bind_label(inout cb, mir_fn_lbls.ptr[usize(fn_id)])
+    let lbl_rec = cb_new_label(inout cb)
+    let lbl_loop = cb_new_label(inout cb)
+    let lbl_inline = cb_new_label(inout cb)
+    let lbl_step = cb_new_label(inout cb)
+
+    // Fast leaf exit for base case (zero pushes, zero frame!)
+    cb_cmp_ri(inout cb, arg0, k_i32)
+    cb_jcc(inout cb, cc_gt_eff, lbl_rec)
+    if base_is_n {
+        cb_mov_rr(inout cb, REG_RAX(), arg0)
+    } else {
+        cb_mov_ri64(inout cb, REG_RAX(), u64(i64(base_c)))
+    }
+    cb_ret(inout cb)
+
+    // Accumulator-introduction TRE loop: zero RBP, only 2 callee-saved regs (RBX=n, R12=acc)
+    cb_bind_label(inout cb, lbl_rec)
+    cb_push(inout cb, REG_RBX())
+    cb_push(inout cb, REG_R12())
+    cb_sub_ri(inout cb, REG_RSP(), stk_adj)
+    cb_mov_rr(inout cb, REG_RBX(), arg0)
+    cb_xor_rr(inout cb, REG_R12(), REG_R12())
+
+    cb_bind_label(inout cb, lbl_loop)
+    cb_lea_mem(inout cb, arg0, REG_RBX(), -rec_off)
+    cb_cmp_ri(inout cb, arg0, k_i32)
+    cb_jcc(inout cb, cc_le_eff, lbl_inline)
+    cb_call_label(inout cb, mir_fn_lbls.ptr[usize(fn_id)])
+    cb_add_rr(inout cb, REG_R12(), REG_RAX())
+    cb_jmp(inout cb, lbl_step)
+
+    cb_bind_label(inout cb, lbl_inline)
+    if base_is_n {
+        cb_add_rr(inout cb, REG_R12(), arg0)
+    } else if base_c != 0 {
+        cb_add_ri(inout cb, REG_R12(), base_c)
+    }
+
+    cb_bind_label(inout cb, lbl_step)
+    cb_sub_ri(inout cb, REG_RBX(), step_off)
+    cb_cmp_ri(inout cb, REG_RBX(), k_i32)
+    cb_jcc(inout cb, cc_gt_eff, lbl_loop)
+
+    if base_is_n {
+        cb_mov_rr(inout cb, REG_RAX(), REG_R12())
+        cb_add_rr(inout cb, REG_RAX(), REG_RBX())
+    } else {
+        cb_mov_rr(inout cb, REG_RAX(), REG_R12())
+        if base_c != 0 {
+            cb_add_ri(inout cb, REG_RAX(), base_c)
+        }
+    }
+    cb_add_ri(inout cb, REG_RSP(), stk_adj)
+    cb_pop(inout cb, REG_R12())
+    cb_pop(inout cb, REG_RBX())
+    cb_ret(inout cb)
+    return true
+}
+
+fn mx_emit_avx2(cb: inout CodeBuf, m: let MirModule, fn_id: i32, ins: let MirInst, fa: let MxFnAlloc) {
+    let name = ins.sym
+    if bytes_eq(name, "avx2_zeroupper") {
+        cb_vzeroupper(inout cb)
+        return
+    }
+    if bytes_eq(name, "avx2_zero") {
+        let slot = mx_const_arg(m, m.args.ptr[usize(ins.a)], fn_id, fa) & 15
+        cb_vpxor(inout cb, slot, slot, slot)
+        return
+    }
+    if bytes_eq(name, "avx2_load_i32x8") {
+        let pv = m.args.ptr[usize(ins.a)]
+        let slot = mx_const_arg(m, m.args.ptr[usize(ins.a + 1)], fn_id, fa) & 15
+        let pr = mx_get_reg(inout cb, pv, REG_RAX(), fa)
+        cb_vmovdqu_load(inout cb, slot, pr)
+        return
+    }
+    if bytes_eq(name, "avx2_store_i32x8") {
+        let pv = m.args.ptr[usize(ins.a)]
+        let slot = mx_const_arg(m, m.args.ptr[usize(ins.a + 1)], fn_id, fa) & 15
+        let pr = mx_get_reg(inout cb, pv, REG_RAX(), fa)
+        cb_vmovdqu_store(inout cb, pr, slot)
+        return
+    }
+    if bytes_eq(name, "avx2_splat_i32x8") {
+        let val_v = m.args.ptr[usize(ins.a)]
+        let slot = mx_const_arg(m, m.args.ptr[usize(ins.a + 1)], fn_id, fa) & 15
+        let vr = mx_get_reg(inout cb, val_v, REG_RAX(), fa)
+        cb_vmovd_xr(inout cb, slot, vr)
+        cb_vpbroadcastd(inout cb, slot, slot)
+        return
+    }
+    if bytes_eq(name, "avx2_add_i32x8") or bytes_eq(name, "avx2_sub_i32x8") or bytes_eq(name, "avx2_mul_i32x8") or bytes_eq(name, "avx2_and_i32x8") or bytes_eq(name, "avx2_or_i32x8") or bytes_eq(name, "avx2_xor_i32x8") {
+        let dst = mx_const_arg(m, m.args.ptr[usize(ins.a)], fn_id, fa) & 15
+        let a = mx_const_arg(m, m.args.ptr[usize(ins.a + 1)], fn_id, fa) & 15
+        let b = mx_const_arg(m, m.args.ptr[usize(ins.a + 2)], fn_id, fa) & 15
+        if bytes_eq(name, "avx2_add_i32x8") { cb_vpaddd(inout cb, dst, a, b) }
+        else if bytes_eq(name, "avx2_sub_i32x8") { cb_vpsubd(inout cb, dst, a, b) }
+        else if bytes_eq(name, "avx2_mul_i32x8") { cb_vpmulld(inout cb, dst, a, b) }
+        else if bytes_eq(name, "avx2_and_i32x8") { cb_vpand(inout cb, dst, a, b) }
+        else if bytes_eq(name, "avx2_or_i32x8") { cb_vpor(inout cb, dst, a, b) }
+        else { cb_vpxor(inout cb, dst, a, b) }
+        return
+    }
+    if bytes_eq(name, "avx2_hsum_i32x8") {
+        let slot = mx_const_arg(m, m.args.ptr[usize(ins.a)], fn_id, fa) & 15
+        cb_avx2_hsum_i32x8(inout cb, slot)
+        mx_store_v(inout cb, ins.dst, REG_RAX(), fa)
+        return
+    }
+    if bytes_eq(name, "avx2_load_f32x8") {
+        let pv = m.args.ptr[usize(ins.a)]
+        let slot = mx_const_arg(m, m.args.ptr[usize(ins.a + 1)], fn_id, fa) & 15
+        let pr = mx_get_reg(inout cb, pv, REG_RAX(), fa)
+        cb_vmovups_load(inout cb, slot, pr)
+        return
+    }
+    if bytes_eq(name, "avx2_store_f32x8") {
+        let pv = m.args.ptr[usize(ins.a)]
+        let slot = mx_const_arg(m, m.args.ptr[usize(ins.a + 1)], fn_id, fa) & 15
+        let pr = mx_get_reg(inout cb, pv, REG_RAX(), fa)
+        cb_vmovups_store(inout cb, pr, slot)
+        return
+    }
+    if bytes_eq(name, "avx2_splat_f32x8_bits") {
+        let val_v = m.args.ptr[usize(ins.a)]
+        let slot = mx_const_arg(m, m.args.ptr[usize(ins.a + 1)], fn_id, fa) & 15
+        let vr = mx_get_reg(inout cb, val_v, REG_RAX(), fa)
+        cb_vmovd_xr(inout cb, slot, vr)
+        cb_vbroadcastss(inout cb, slot, slot)
+        return
+    }
+    if bytes_eq(name, "avx2_add_f32x8") or bytes_eq(name, "avx2_mul_f32x8") or bytes_eq(name, "avx2_fma_f32x8") {
+        let dst = mx_const_arg(m, m.args.ptr[usize(ins.a)], fn_id, fa) & 15
+        let a = mx_const_arg(m, m.args.ptr[usize(ins.a + 1)], fn_id, fa) & 15
+        let b = mx_const_arg(m, m.args.ptr[usize(ins.a + 2)], fn_id, fa) & 15
+        if bytes_eq(name, "avx2_add_f32x8") { cb_vaddps(inout cb, dst, a, b) }
+        else if bytes_eq(name, "avx2_mul_f32x8") { cb_vmulps(inout cb, dst, a, b) }
+        else { cb_vfmadd231ps(inout cb, dst, a, b) }
+        return
+    }
+    if bytes_eq(name, "avx2_hsum_f32x8_i64") {
+        let slot = mx_const_arg(m, m.args.ptr[usize(ins.a)], fn_id, fa) & 15
+        cb_avx2_hsum_f32x8_i64(inout cb, slot)
+        mx_store_v(inout cb, ins.dst, REG_RAX(), fa)
+        return
+    }
+}
+
+fn mx_emit_func(
+    cb: inout CodeBuf,
+    m: let MirModule,
+    env: let TypeEnv,
+    fn_id: i32,
+    fn_lbls: let IntPool,
+    mir_fn_lbls: let IntPool,
+    chkstk_lbl: i32,
+    imp: inout PeImports,
+    is_linux: bool,
+) {
+    let fe = m.funcs[usize(fn_id)]
+    let nv = usize(fe.next_val)
+    var fa = mx_analyze_fn(m, env, fn_id, is_linux)
+    if mx_try_emit_additive_self_rec(inout cb, m, env, fn_id, mir_fn_lbls, fa, is_linux) {
+        mx_free_alloc(inout fa)
+        return
+    }
+    let saved_regs = i32(fa.used_regs.len)
+
+    // Estimate worst-case stack frame size to decide if Windows stack probing (__chkstk) is needed
+    var est_stack: i32 = saved_regs * 8 + (fa.num_spill + fa.num_promo_stack) * 8 + 64
+    var has_unpromo_alloca = false
+    var has_calls = false
+    var max_out_pre: i32 = 0
+    var ebi: i32 = 0
+    while ebi < fe.blocks_count {
+        let eblk = m.blocks[usize(fe.blocks_start + ebi)]
+        var ecur = eblk.insts_start
+        while ecur >= 0 {
+            let eins = m.insts[usize(ecur)]
+            ecur = eins.pad
+            if eins.dead == 0 {
+                if eins.op == MOP_ALLOCA() {
+                    if eins.dst >= 0 and fa.promo_kind[usize(eins.dst)] == 0 {
+                        has_unpromo_alloca = true
+                        var easz = eins.a
+                        if easz < 8 { easz = 8 }
+                        est_stack += mx_align_up(easz, 8)
+                    }
+                } else if eins.op == MOP_CALL() or eins.op == MOP_CALL_INDIRECT() {
+                    has_calls = true
+                    if eins.b > max_out_pre { max_out_pre = eins.b }
+                }
+            }
+        }
+        ebi += 1
+    }
+    let use_chkstk = not is_linux and est_stack >= 4096
+    let skip_sub_rsp = not use_chkstk and fa.num_spill == 0 and fa.num_promo_stack == 0 and not has_unpromo_alloca and (not has_calls or (is_linux and max_out_pre <= 6 and (saved_regs % 2) == 0))
+
+    cb_bind_label(inout cb, mir_fn_lbls.ptr[usize(fn_id)])
+    cb_push(inout cb, REG_RBP())
+    cb_mov_rr(inout cb, REG_RBP(), REG_RSP())
+    var ri: i32 = 0
+    while ri < saved_regs {
+        cb_push(inout cb, fa.used_regs.ptr[usize(ri)])
+        ri += 1
+    }
+
+    var frame_patch: usize = 0
+    if use_chkstk {
+        cb_emit(inout cb, 0xB8)
+        frame_patch = cb.bytes.len
+        cb_emit32(inout cb, 0)
+        cb_call_label(inout cb, chkstk_lbl)
+    } else if not skip_sub_rsp {
+        cb_emit3(inout cb, x64_rex(1, 0, 0, 0), 0x81, x64_modrm(3, 5, REG_RSP()))
+        frame_patch = cb.bytes.len
+        cb_emit32(inout cb, 0)
+    }
+
+    let epi = cb_new_label(inout cb)
+    let base_spill = saved_regs * 8
+    var vi: usize = 0
+    while vi < nv {
+        if fa.val_reg.ptr[vi] >= 0 or fa.val_slot.ptr[vi] < 0 {
+            intpool_push(inout fa.val_off, 0)
+        } else {
+            intpool_push(inout fa.val_off, base_spill + (fa.val_slot.ptr[vi] + 1) * 8)
+        }
+        if fa.promo_kind[vi] == 2 and fa.promo_off.ptr[vi] > 0 {
+            fa.promo_off.ptr[vi] = base_spill + fa.num_spill * 8 + fa.promo_off.ptr[vi] * 8
+        }
+        vi += 1
+    }
+    var stack_cur: i32 = base_spill + (fa.num_spill + fa.num_promo_stack) * 8
+
+    var blk_lbls = intpool_new(usize(fe.blocks_count) + 1)
+    var bi: i32 = 0
+    while bi < fe.blocks_count {
+        intpool_push(inout blk_lbls, cb_new_label(inout cb))
+        bi += 1
+    }
+
+    var rpo = mx_compute_rpo(m, fn_id)
+    let skip_blk = mem_alloc(usize(fe.blocks_count) + 1)
+    var sbz: i32 = 0
+    while sbz <= fe.blocks_count { skip_blk[usize(sbz)] = 0; sbz += 1 }
+    var max_out_args: i32 = 4
+    var oi: usize = 0
+    while oi < rpo.len {
+        bi = rpo.ptr[oi]
+        if skip_blk[usize(bi)] != 0 {
+            oi += 1
+            continue
+        }
+        var next_bi: i32 = -1
+        if oi + 1 < rpo.len { next_bi = rpo.ptr[oi + 1] }
+        let blk = m.blocks[usize(fe.blocks_start + bi)]
+        cb_bind_label(inout cb, blk_lbls.ptr[usize(bi)])
+        if mx_try_emit_avx2_byte_count(inout cb, m, env, fe, bi, fa, blk_lbls, skip_blk) {
+            oi += 1
+            continue
+        }
+        if mx_try_emit_avx2_periodic_fill(inout cb, m, env, fe, bi, fa, blk_lbls, skip_blk) {
+            oi += 1
+            continue
+        }
+        var rax_val: i32 = -1
+        var cur = blk.insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead != 0 {
+                continue
+            }
+            let op = ins.op
+
+            // On-demand constants need no emission at definition site
+            if op == MOP_CONST() and ins.dst >= 0 and fa.is_const[usize(ins.dst)] != 0 {
+                continue
+            }
+            // Promoted scalar allocas need no stack pointer computation
+            if op == MOP_ALLOCA() and ins.dst >= 0 and fa.promo_kind[usize(ins.dst)] != 0 {
+                continue
+            }
+
+            // Intra-block fused peepholes on promoted GPR loads (skipping materialized-on-demand consts!):
+            //   1) t1 = load(p); t2 = op(t1, rhs) or op(lhs, t1); store(p, t2)  =>  op p_reg, other
+            //   2) t1 = load(p); t2 = cmp(t1, rhs); br_cond(t2)                 =>  cmp p_reg, rhs; jcc
+            //   3) t1 = load(p); store(q, t1)                                   =>  mov q, p_reg
+            //   4) t1 = load(p); t2 = noop_cast(t1); t3 = op(t2, rhs); t4 = noop_cast(t3); store(p, t4) => op p_reg, rhs
+            if op == MOP_LOAD() and ins.a >= 0 and fa.promo_kind[usize(ins.a)] == 1 and ins.dst >= 0 and fa.use_cnt.ptr[usize(ins.dst)] == 1 {
+                let p_reg = fa.promo_reg.ptr[usize(ins.a)]
+                let psz = fa.promo_sz.ptr[usize(ins.a)]
+                let psig = fa.promo_sig[usize(ins.a)] != 0
+                let n1_idx = mx_next_live_idx(m, cur, fa)
+                if n1_idx >= 0 {
+                    let n1 = m.insts[usize(n1_idx)]
+                    // (3) load(p) -> store(q, t1)
+                    if n1.op == MOP_STORE() and n1.b == ins.dst {
+                        let q = n1.a
+                        if q >= 0 and fa.promo_kind[usize(q)] == 1 {
+                            let q_reg = fa.promo_reg.ptr[usize(q)]
+                            let qsz = fa.promo_sz.ptr[usize(q)]
+                            let qsig = fa.promo_sig[usize(q)] != 0
+                            cb_mov_rr(inout cb, q_reg, p_reg)
+                            if qsz < 8 { mx_cast_gpr(inout cb, q_reg, qsz, qsig); rax_val = -1 }
+                            cur = n1.pad
+                            continue
+                        }
+                        if q >= 0 and fa.promo_kind[usize(q)] == 2 and fa.promo_off.ptr[usize(q)] > 0 {
+                            cb_store(inout cb, REG_RBP(), -fa.promo_off.ptr[usize(q)], p_reg, mx_ty_size(env, n1.ty_id))
+                            cur = n1.pad
+                            continue
+                        }
+                    }
+                    // (4) load(p) -> noop_cast -> op(c, rhs) -> noop_cast -> store(p, c2)
+                    if mx_is_noop_cast(env, n1) and n1.a == ins.dst and n1.dst >= 0 and fa.use_cnt.ptr[usize(n1.dst)] == 1 {
+                        let na_idx = mx_next_live_idx(m, n1.pad, fa)
+                        if na_idx >= 0 {
+                            let na = m.insts[usize(na_idx)]
+                            if (na.op == MOP_ADD() or na.op == MOP_SUB() or na.op == MOP_AND() or na.op == MOP_OR() or na.op == MOP_XOR()) and na.a == n1.dst and na.dst >= 0 and fa.use_cnt.ptr[usize(na.dst)] == 1 and not mx_is_float(na.ty_id) and not mx_is_float(na.c) {
+                                let nb_idx = mx_next_live_idx(m, na.pad, fa)
+                                if nb_idx >= 0 {
+                                    let nb = m.insts[usize(nb_idx)]
+                                    if mx_is_noop_cast(env, nb) and nb.a == na.dst and nb.dst >= 0 and fa.use_cnt.ptr[usize(nb.dst)] == 1 {
+                                        let nc_idx = mx_next_live_idx(m, nb.pad, fa)
+                                        if nc_idx >= 0 {
+                                            let nc = m.insts[usize(nc_idx)]
+                                            if nc.op == MOP_STORE() and nc.a == ins.a and nc.b == nb.dst {
+                                                if mx_emit_rmw_gpr(inout cb, p_reg, na.op, na.b, psig, fa) {
+                                                    if psz < 8 { mx_cast_gpr(inout cb, p_reg, psz, psig); rax_val = -1 }
+                                                    cur = nc.pad
+                                                    continue
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // (1) load(p) -> op(t1, rhs) or commutative op(lhs, t1) -> store(p, t2)
+                    if n1.op >= MOP_ADD() and n1.op <= MOP_SHR() and n1.op != MOP_DIV() and n1.op != MOP_MOD() and n1.op != MOP_NEG() and n1.op != MOP_NOT() and n1.dst >= 0 and fa.use_cnt.ptr[usize(n1.dst)] == 1 and not mx_is_float(n1.ty_id) and not mx_is_float(n1.c) {
+                        var other: i32 = -1
+                        if n1.a == ins.dst and n1.b >= 0 and n1.b != ins.dst {
+                            other = n1.b
+                        } else if n1.b == ins.dst and n1.a >= 0 and n1.a != ins.dst and (n1.op == MOP_ADD() or n1.op == MOP_MUL() or n1.op == MOP_AND() or n1.op == MOP_OR() or n1.op == MOP_XOR()) {
+                            other = n1.a
+                        }
+                        if other >= 0 {
+                            let n2_idx = mx_next_live_idx(m, n1.pad, fa)
+                            if n2_idx >= 0 {
+                                let n2 = m.insts[usize(n2_idx)]
+                                if n2.op == MOP_STORE() and n2.a == ins.a and n2.b == n1.dst {
+                                    var emitted = false
+                                    if other == rax_val and other >= 0 {
+                                        if n1.op == MOP_ADD() { cb_add_rr(inout cb, p_reg, REG_RAX()); emitted = true }
+                                        else if n1.op == MOP_SUB() { cb_sub_rr(inout cb, p_reg, REG_RAX()); emitted = true }
+                                        else if n1.op == MOP_AND() { cb_and_rr(inout cb, p_reg, REG_RAX()); emitted = true }
+                                        else if n1.op == MOP_OR() { cb_or_rr(inout cb, p_reg, REG_RAX()); emitted = true }
+                                        else if n1.op == MOP_XOR() { cb_xor_rr(inout cb, p_reg, REG_RAX()); emitted = true }
+                                    } else {
+                                        emitted = mx_emit_rmw_gpr(inout cb, p_reg, n1.op, other, psig, fa)
+                                    }
+                                    if emitted {
+                                        if psz < 8 { mx_cast_gpr(inout cb, p_reg, psz, psig); rax_val = -1 }
+                                        cur = n2.pad
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // (2) load(p) -> cmp(t1, rhs) -> br_cond(t2, then_b, else_b)
+                    if n1.op >= MOP_EQ() and n1.op <= MOP_GE() and n1.a == ins.dst and n1.dst >= 0 and fa.use_cnt.ptr[usize(n1.dst)] == 1 and not mx_is_float(n1.ty_id) and not mx_is_float(n1.c) {
+                        let n2_idx = mx_next_live_idx(m, n1.pad, fa)
+                        if n2_idx >= 0 {
+                            let n2 = m.insts[usize(n2_idx)]
+                            if n2.op == MOP_BR_COND() and n2.a == n1.dst {
+                                var cmp_ty = n1.ty_id
+                                if n1.c > 0 { cmp_ty = n1.c }
+                                let sig = mx_ty_signed(env, cmp_ty)
+                                mx_emit_cmp_branch(inout cb, p_reg, n1.b, n1.op, sig, next_bi, n2.b - fe.blocks_start, n2.c - fe.blocks_start, blk_lbls, fa)
+                                rax_val = -1
+                                cur = n2.pad
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Direct RMW fusion for multi-use promoted GPR: op(alias_of_p, other) -> store(p, dst) => op p_reg, other
+            if (op == MOP_ADD() or op == MOP_SUB() or op == MOP_AND() or op == MOP_OR() or op == MOP_XOR()) and ins.dst >= 0 and fa.use_cnt.ptr[usize(ins.dst)] == 1 and not mx_is_float(ins.ty_id) and not mx_is_float(ins.c) {
+                let n1_idx = mx_next_live_idx(m, cur, fa)
+                if n1_idx >= 0 {
+                    let n1 = m.insts[usize(n1_idx)]
+                    if n1.op == MOP_STORE() and n1.b == ins.dst and n1.a >= 0 and fa.promo_kind[usize(n1.a)] == 1 {
+                        let p_reg = fa.promo_reg.ptr[usize(n1.a)]
+                        let psz = fa.promo_sz.ptr[usize(n1.a)]
+                        let psig = fa.promo_sig[usize(n1.a)] != 0
+                        var other: i32 = -1
+                        if ins.a >= 0 and fa.val_reg.ptr[usize(ins.a)] == p_reg and ins.b >= 0 and ins.b != ins.a {
+                            other = ins.b
+                        } else if ins.b >= 0 and fa.val_reg.ptr[usize(ins.b)] == p_reg and ins.a >= 0 and ins.a != ins.b and (op == MOP_ADD() or op == MOP_AND() or op == MOP_OR() or op == MOP_XOR()) {
+                            other = ins.a
+                        }
+                        if other >= 0 {
+                            var emitted = false
+                            if other == rax_val and other >= 0 {
+                                if op == MOP_ADD() { cb_add_rr(inout cb, p_reg, REG_RAX()); emitted = true }
+                                else if op == MOP_SUB() { cb_sub_rr(inout cb, p_reg, REG_RAX()); emitted = true }
+                                else if op == MOP_AND() { cb_and_rr(inout cb, p_reg, REG_RAX()); emitted = true }
+                                else if op == MOP_OR() { cb_or_rr(inout cb, p_reg, REG_RAX()); emitted = true }
+                                else if op == MOP_XOR() { cb_xor_rr(inout cb, p_reg, REG_RAX()); emitted = true }
+                            } else {
+                                emitted = mx_emit_rmw_gpr(inout cb, p_reg, op, other, psig, fa)
+                            }
+                            if emitted {
+                                if psz < 8 { mx_cast_gpr(inout cb, p_reg, psz, psig); rax_val = -1 }
+                                cur = n1.pad
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fused shl/mul(idx, 2|4|8) + gep(base, scaled) + load -> mov dst, [base + idx*scale]
+            if (op == MOP_SHL() or op == MOP_MUL()) and ins.dst >= 0 and fa.use_cnt.ptr[usize(ins.dst)] == 1 and ins.b >= 0 and fa.is_const[usize(ins.b)] != 0 and not mx_is_float(ins.ty_id) and not mx_is_float(ins.c) {
+                var sc_idx: i32 = -1
+                let sc_cv = fa.const_val[usize(ins.b)]
+                if op == MOP_SHL() and sc_cv >= 1 and sc_cv <= 3 { sc_idx = i32(sc_cv) }
+                else if op == MOP_MUL() and (sc_cv == 2 or sc_cv == 4 or sc_cv == 8) { sc_idx = mx_pow2_shift(sc_cv) }
+                if sc_idx >= 1 and sc_idx <= 3 {
+                    let n1_idx = mx_next_live_idx(m, cur, fa)
+                    if n1_idx >= 0 {
+                        let n1 = m.insts[usize(n1_idx)]
+                        if n1.op == MOP_GEP() and n1.b == ins.dst and n1.a != ins.dst and n1.dst >= 0 and fa.use_cnt.ptr[usize(n1.dst)] == 1 {
+                            let n2_idx = mx_next_live_idx(m, n1.pad, fa)
+                            if n2_idx >= 0 {
+                                let n2 = m.insts[usize(n2_idx)]
+                                if n2.op == MOP_LOAD() and n2.a == n1.dst {
+                                    let sz = mx_ty_size(env, n2.ty_id)
+                                    let sig = mx_ty_signed(env, n2.ty_id)
+                                    var br = REG_RAX()
+                                    if n1.a != rax_val {
+                                        br = mx_get_reg(inout cb, n1.a, REG_RCX(), fa)
+                                    }
+                                    var ir = REG_RAX()
+                                    if ins.a != rax_val {
+                                        if br == REG_RAX() {
+                                            ir = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
+                                        } else {
+                                            ir = mx_get_reg(inout cb, ins.a, REG_RAX(), fa)
+                                        }
+                                    }
+                                    cb_load_sib_s(inout cb, REG_RAX(), br, ir, sc_idx, 0, sz, sig)
+                                    rax_val = mx_store_rax_v(inout cb, n2.dst, n2.pad, m, fa)
+                                    cur = n2.pad
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fused add(idx, imm) + gep(base, idx2) + load -> mov dst, [base + idx + imm]
+            if op == MOP_ADD() and ins.dst >= 0 and fa.use_cnt.ptr[usize(ins.dst)] == 1 and ins.b >= 0 and fa.is_const[usize(ins.b)] != 0 and mx_fits_i32(fa.const_val[usize(ins.b)]) and not mx_is_float(ins.ty_id) and not mx_is_float(ins.c) {
+                let n1_idx = mx_next_live_idx(m, cur, fa)
+                if n1_idx >= 0 {
+                    let n1 = m.insts[usize(n1_idx)]
+                    if n1.op == MOP_GEP() and n1.b == ins.dst and n1.a != ins.dst and n1.dst >= 0 and fa.use_cnt.ptr[usize(n1.dst)] == 1 {
+                        let n2_idx = mx_next_live_idx(m, n1.pad, fa)
+                        if n2_idx >= 0 {
+                            let n2 = m.insts[usize(n2_idx)]
+                            if n2.op == MOP_LOAD() and n2.a == n1.dst {
+                                let disp = i32(fa.const_val[usize(ins.b)])
+                                let sz = mx_ty_size(env, n2.ty_id)
+                                let sig = mx_ty_signed(env, n2.ty_id)
+                                var br = REG_RAX()
+                                if n1.a != rax_val {
+                                    br = mx_get_reg(inout cb, n1.a, REG_RCX(), fa)
+                                }
+                                var ir = REG_RAX()
+                                if ins.a != rax_val {
+                                    if br == REG_RAX() {
+                                        ir = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
+                                    } else {
+                                        ir = mx_get_reg(inout cb, ins.a, REG_RAX(), fa)
+                                    }
+                                }
+                                cb_load_sib(inout cb, REG_RAX(), br, ir, disp, sz, sig)
+                                // Also fuse trailing cmp + br_cond!
+                                if n2.dst >= 0 and fa.use_cnt.ptr[usize(n2.dst)] == 1 and not mx_is_float(n2.ty_id) {
+                                    let n3_idx = mx_next_live_idx(m, n2.pad, fa)
+                                    if n3_idx >= 0 {
+                                        let n3 = m.insts[usize(n3_idx)]
+                                        if n3.op >= MOP_EQ() and n3.op <= MOP_GE() and n3.a == n2.dst and n3.dst >= 0 and fa.use_cnt.ptr[usize(n3.dst)] == 1 and not mx_is_float(n3.ty_id) and not mx_is_float(n3.c) {
+                                            let n4_idx = mx_next_live_idx(m, n3.pad, fa)
+                                            if n4_idx >= 0 {
+                                                let n4 = m.insts[usize(n4_idx)]
+                                                if n4.op == MOP_BR_COND() and n4.a == n3.dst {
+                                                    var cmp_ty = n3.ty_id
+                                                    if n3.c > 0 { cmp_ty = n3.c }
+                                                    let csig = mx_ty_signed(env, cmp_ty)
+                                                    mx_emit_cmp_branch(inout cb, REG_RAX(), n3.b, n3.op, csig, next_bi, n4.b - fe.blocks_start, n4.c - fe.blocks_start, blk_lbls, fa)
+                                                    rax_val = -1
+                                                    cur = n4.pad
+                                                    continue
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                rax_val = mx_store_rax_v(inout cb, n2.dst, n2.pad, m, fa)
+                                cur = n2.pad
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fused gep(base, imm32 or dyn_idx) + load/store (uses x86-64 SIB [base + index]!)
+            if op == MOP_GEP() and ins.dst >= 0 and fa.use_cnt.ptr[usize(ins.dst)] == 1 {
+                let n1_idx = mx_next_live_idx(m, cur, fa)
+                if n1_idx >= 0 {
+                    let n1 = m.insts[usize(n1_idx)]
+                    if ins.b < 0 and mx_fits_i32(ins.int_val) {
+                        let coff = i32(ins.int_val)
+                        if n1.op == MOP_LOAD() and n1.a == ins.dst {
+                            let sz = mx_ty_size(env, n1.ty_id)
+                            let sig = mx_ty_signed(env, n1.ty_id)
+                            var br = REG_RAX()
+                            if ins.a != rax_val {
+                                br = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
+                            }
+                            cb_load(inout cb, REG_RAX(), br, coff, sz, sig)
+                            // 3-way fusion: gep(base, coff) + load + cmp + br_cond -> load; cmp; jcc
+                            if n1.dst >= 0 and fa.use_cnt.ptr[usize(n1.dst)] == 1 and not mx_is_float(n1.ty_id) {
+                                let n2_idx = mx_next_live_idx(m, n1.pad, fa)
+                                if n2_idx >= 0 {
+                                    let n2 = m.insts[usize(n2_idx)]
+                                    if n2.op >= MOP_EQ() and n2.op <= MOP_GE() and n2.a == n1.dst and n2.dst >= 0 and fa.use_cnt.ptr[usize(n2.dst)] == 1 and not mx_is_float(n2.ty_id) and not mx_is_float(n2.c) {
+                                        let n3_idx = mx_next_live_idx(m, n2.pad, fa)
+                                        if n3_idx >= 0 {
+                                            let n3 = m.insts[usize(n3_idx)]
+                                            if n3.op == MOP_BR_COND() and n3.a == n2.dst {
+                                                var cmp_ty = n2.ty_id
+                                                if n2.c > 0 { cmp_ty = n2.c }
+                                                let csig = mx_ty_signed(env, cmp_ty)
+                                                mx_emit_cmp_branch(inout cb, REG_RAX(), n2.b, n2.op, csig, next_bi, n3.b - fe.blocks_start, n3.c - fe.blocks_start, blk_lbls, fa)
+                                                rax_val = -1
+                                                cur = n3.pad
+                                                continue
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            rax_val = mx_store_rax_v(inout cb, n1.dst, n1.pad, m, fa)
+                            cur = n1.pad
+                            continue
+                        }
+                        if n1.op == MOP_STORE() and n1.a == ins.dst {
+                            let sz = mx_ty_size(env, n1.ty_id)
+                            if ins.a == rax_val {
+                                let vr = mx_get_reg(inout cb, n1.b, REG_RCX(), fa)
+                                cb_store(inout cb, REG_RAX(), coff, vr, sz)
+                            } else {
+                                let br = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
+                                let vr = mx_get_reg(inout cb, n1.b, REG_RAX(), fa)
+                                cb_store(inout cb, br, coff, vr, sz)
+                                if vr == REG_RAX() { rax_val = n1.b }
+                            }
+                            cur = n1.pad
+                            continue
+                        }
+                    } else if ins.b >= 0 and n1.op == MOP_LOAD() and n1.a == ins.dst {
+                        let sz = mx_ty_size(env, n1.ty_id)
+                        let sig = mx_ty_signed(env, n1.ty_id)
+                        var br = REG_RAX()
+                        if ins.a != rax_val {
+                            br = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
+                        }
+                        var ir = REG_RAX()
+                        if ins.b != rax_val {
+                            if br == REG_RAX() {
+                                ir = mx_get_reg(inout cb, ins.b, REG_RCX(), fa)
+                            } else {
+                                ir = mx_get_reg(inout cb, ins.b, REG_RAX(), fa)
+                            }
+                        }
+                        cb_load_sib(inout cb, REG_RAX(), br, ir, 0, sz, sig)
+                        // 3-way fusion: gep(base, idx) + load + cmp + br_cond -> load_sib; cmp; jcc
+                        if n1.dst >= 0 and fa.use_cnt.ptr[usize(n1.dst)] == 1 and not mx_is_float(n1.ty_id) {
+                            let n2_idx = mx_next_live_idx(m, n1.pad, fa)
+                            if n2_idx >= 0 {
+                                let n2 = m.insts[usize(n2_idx)]
+                                if n2.op >= MOP_EQ() and n2.op <= MOP_GE() and n2.a == n1.dst and n2.dst >= 0 and fa.use_cnt.ptr[usize(n2.dst)] == 1 and not mx_is_float(n2.ty_id) and not mx_is_float(n2.c) {
+                                    let n3_idx = mx_next_live_idx(m, n2.pad, fa)
+                                    if n3_idx >= 0 {
+                                        let n3 = m.insts[usize(n3_idx)]
+                                        if n3.op == MOP_BR_COND() and n3.a == n2.dst {
+                                            var cmp_ty = n2.ty_id
+                                            if n2.c > 0 { cmp_ty = n2.c }
+                                            let csig = mx_ty_signed(env, cmp_ty)
+                                            mx_emit_cmp_branch(inout cb, REG_RAX(), n2.b, n2.op, csig, next_bi, n3.b - fe.blocks_start, n3.c - fe.blocks_start, blk_lbls, fa)
+                                            rax_val = -1
+                                            cur = n3.pad
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        rax_val = mx_store_rax_v(inout cb, n1.dst, n1.pad, m, fa)
+                        cur = n1.pad
+                        continue
+                    } else if ins.b >= 0 and n1.op == MOP_STORE() and n1.a == ins.dst {
+                        let sz = mx_ty_size(env, n1.ty_id)
+                        var br = REG_RAX()
+                        if ins.a != rax_val {
+                            br = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
+                        }
+                        var ir = REG_RAX()
+                        if ins.b != rax_val {
+                            if br == REG_RAX() {
+                                ir = mx_get_reg(inout cb, ins.b, REG_RCX(), fa)
+                            } else {
+                                ir = mx_get_reg(inout cb, ins.b, REG_RAX(), fa)
+                            }
+                        }
+                        if sz == 1 and n1.b >= 0 and fa.is_const[usize(n1.b)] != 0 and br != ir {
+                            cb_store_sib_imm8(inout cb, br, ir, 0, u8(fa.const_val[usize(n1.b)] & 0xFF))
+                            cur = n1.pad
+                            continue
+                        } else if br != REG_R10() and ir != REG_R10() {
+                            let vr = mx_get_reg(inout cb, n1.b, REG_R10(), fa)
+                            cb_store_sib_s(inout cb, br, ir, 0, 0, vr, sz)
+                            cur = n1.pad
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // Fused cmp(a, b) + br_cond(dst, then_b, else_b)
+            if op >= MOP_EQ() and op <= MOP_GE() and ins.dst >= 0 and fa.use_cnt.ptr[usize(ins.dst)] == 1 and not mx_is_float(ins.ty_id) and not mx_is_float(ins.c) {
+                let n1_idx = mx_next_live_idx(m, cur, fa)
+                if n1_idx >= 0 {
+                    let n1 = m.insts[usize(n1_idx)]
+                    if n1.op == MOP_BR_COND() and n1.a == ins.dst {
+                        var cmp_ty = ins.ty_id
+                        if ins.c > 0 { cmp_ty = ins.c }
+                        let sig = mx_ty_signed(env, cmp_ty)
+                        var lhs_r = REG_RAX()
+                        if ins.a != rax_val {
+                            lhs_r = mx_get_reg(inout cb, ins.a, REG_RAX(), fa)
+                        }
+                        mx_emit_cmp_branch(inout cb, lhs_r, ins.b, op, sig, next_bi, n1.b - fe.blocks_start, n1.c - fe.blocks_start, blk_lbls, fa)
+                        rax_val = -1
+                        cur = n1.pad
+                        continue
+                    }
+                }
+            }
+
+            if op == MOP_BLOCK_PARAM() {
+                let pslot = ins.a
+                let max_reg_p = mx_max_arg_regs(is_linux)
+                if pslot < max_reg_p {
+                    mx_store_v(inout cb, ins.dst, mx_arg_reg_ex(pslot, is_linux), fa)
+                } else {
+                    var s_off = 0x30 + (pslot - 4) * 8
+                    if is_linux { s_off = 0x10 + (pslot - 6) * 8 }
+                    cb_load(inout cb, REG_RAX(), REG_RBP(), s_off, 8, false)
+                    rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+                }
+            } else if op == MOP_CONST() {
+                cb_mov_ri64(inout cb, REG_RAX(), ins.int_val)
+                rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+            } else if op == MOP_RDATA_PTR() {
+                cb_lea_rdata(inout cb, REG_RAX(), i32(ins.int_val))
+                rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+            } else if op == MOP_FN_ADDR() {
+                let tlbl = mx_find_fn_lbl(env, fn_lbls, ins.sym)
+                if tlbl >= 0 {
+                    cb_lea_label(inout cb, REG_RAX(), tlbl)
+                } else {
+                    cb_mov_ri64(inout cb, REG_RAX(), 0)
+                }
+                rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+            } else if op == MOP_ALLOCA() {
+                var asz = ins.a
+                if asz < 8 { asz = 8 }
+                asz = mx_align_up(asz, 8)
+                stack_cur += asz
+                let buf_off = stack_cur
+                cb_lea_mem(inout cb, REG_RAX(), REG_RBP(), -buf_off)
+                rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+            } else if op == MOP_MEMCOPY() {
+                mx_load_rax_v(inout cb, ins.a, rax_val, fa)
+                mx_load_v(inout cb, REG_RCX(), ins.b, fa)
+                mx_copy_mem(inout cb, REG_RAX(), REG_RCX(), ins.c)
+                rax_val = -1
+            } else if op == MOP_MEMZERO() {
+                mx_load_rax_v(inout cb, ins.a, rax_val, fa)
+                mx_zero_mem(inout cb, REG_RAX(), ins.b)
+                rax_val = -1
+            } else if op == MOP_EV_LOAD() {
+                var pr = REG_RAX()
+                if ins.a != rax_val {
+                    pr = mx_get_reg(inout cb, ins.a, REG_RAX(), fa)
+                }
+                cb_load(inout cb, REG_RAX(), pr, ins.b * 8, 8, false)
+                rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+            } else if op == MOP_LOAD() {
+                let sz = mx_ty_size(env, ins.ty_id)
+                let sig = mx_ty_signed(env, ins.ty_id)
+                if ins.a >= 0 and fa.promo_kind[usize(ins.a)] == 1 {
+                    let p_reg = fa.promo_reg.ptr[usize(ins.a)]
+                    if fa.val_reg.ptr[usize(ins.dst)] >= 0 {
+                        cb_mov_rr(inout cb, fa.val_reg.ptr[usize(ins.dst)], p_reg)
+                    } else if fa.use_cnt.ptr[usize(ins.dst)] == 1 and mx_next_live_idx(m, cur, fa) >= 0 and mx_next_consumes_rax(m.insts[usize(mx_next_live_idx(m, cur, fa))], ins.dst, fa) {
+                        cb_mov_rr(inout cb, REG_RAX(), p_reg)
+                        rax_val = ins.dst
+                    } else {
+                        mx_store_v(inout cb, ins.dst, p_reg, fa)
+                    }
+                } else if ins.a >= 0 and fa.promo_kind[usize(ins.a)] == 2 and fa.promo_off.ptr[usize(ins.a)] > 0 {
+                    cb_load(inout cb, REG_RAX(), REG_RBP(), -fa.promo_off.ptr[usize(ins.a)], sz, sig)
+                    rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+                } else {
+                    var pr = REG_RAX()
+                    if ins.a != rax_val {
+                        pr = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
+                    }
+                    cb_load(inout cb, REG_RAX(), pr, 0, sz, sig)
+                    rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+                }
+            } else if op == MOP_STORE() {
+                let sz = mx_ty_size(env, ins.ty_id)
+                if ins.a >= 0 and fa.promo_kind[usize(ins.a)] == 1 {
+                    let p_reg = fa.promo_reg.ptr[usize(ins.a)]
+                    let psz = fa.promo_sz.ptr[usize(ins.a)]
+                    let psig = fa.promo_sig[usize(ins.a)] != 0
+                    if ins.b == rax_val and ins.b >= 0 {
+                        cb_mov_rr(inout cb, p_reg, REG_RAX())
+                    } else {
+                        mx_load_v(inout cb, p_reg, ins.b, fa)
+                    }
+                    if psz < 8 { mx_cast_gpr(inout cb, p_reg, psz, psig); rax_val = -1 }
+                } else if ins.a >= 0 and fa.promo_kind[usize(ins.a)] == 2 and fa.promo_off.ptr[usize(ins.a)] > 0 {
+                    var vr = REG_RAX()
+                    if ins.b != rax_val {
+                        vr = mx_get_reg(inout cb, ins.b, REG_RAX(), fa)
+                        if vr == REG_RAX() { rax_val = ins.b }
+                    }
+                    cb_store(inout cb, REG_RBP(), -fa.promo_off.ptr[usize(ins.a)], vr, sz)
+                } else {
+                    let pr = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
+                    var vr = REG_RAX()
+                    if ins.b != rax_val {
+                        vr = mx_get_reg(inout cb, ins.b, REG_RAX(), fa)
+                        if vr == REG_RAX() { rax_val = ins.b }
+                    }
+                    cb_store(inout cb, pr, 0, vr, sz)
+                }
+            } else if op == MOP_GEP() {
+                if ins.b < 0 {
+                    mx_load_rax_v(inout cb, ins.a, rax_val, fa)
+                    let coff = i32(ins.int_val)
+                    if coff != 0 {
+                        cb_add_ri(inout cb, REG_RAX(), coff)
+                    }
+                } else if ins.b == rax_val and ins.a != rax_val and ins.b >= 0 {
+                    let lr = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
+                    cb_add_rr(inout cb, REG_RAX(), lr)
+                } else {
+                    mx_load_rax_v(inout cb, ins.a, rax_val, fa)
+                    let rr = mx_get_reg(inout cb, ins.b, REG_RCX(), fa)
+                    cb_add_rr(inout cb, REG_RAX(), rr)
+                }
+                rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+            } else if op == MOP_CAST() {
+                let src_ty = ins.c
+                let dst_ty = ins.ty_id
+                mx_load_rax_v(inout cb, ins.a, rax_val, fa)
+                if dst_ty == TID_F32() and src_ty == TID_F64() {
+                    cb_f64_to_f32_rax(inout cb)
+                } else if dst_ty == TID_F64() and src_ty == TID_F32() {
+                    cb_f32_to_f64_rax(inout cb)
+                } else if dst_ty == TID_F32() and src_ty != TID_F32() {
+                    cb_i64_to_f32_rax(inout cb)
+                } else if dst_ty == TID_F64() and src_ty != TID_F64() {
+                    cb_i64_to_f64_rax(inout cb)
+                } else if src_ty == TID_F32() and dst_ty != TID_F32() {
+                    cb_f32_to_i64_rax(inout cb)
+                    let sz = mx_ty_size(env, dst_ty)
+                    if sz < 8 { cb_cast_rax(inout cb, sz, mx_ty_signed(env, dst_ty)) }
+                } else if src_ty == TID_F64() and dst_ty != TID_F64() {
+                    cb_f64_to_i64_rax(inout cb)
+                    let sz = mx_ty_size(env, dst_ty)
+                    if sz < 8 { cb_cast_rax(inout cb, sz, mx_ty_signed(env, dst_ty)) }
+                } else {
+                    let sz = mx_ty_size(env, dst_ty)
+                    if sz < 8 {
+                        cb_cast_rax(inout cb, sz, mx_ty_signed(env, dst_ty))
+                    }
+                }
+                rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+            } else if op == MOP_COPY() {
+                if ins.a == rax_val and ins.a >= 0 {
+                    rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+                } else {
+                    let sr = mx_get_reg(inout cb, ins.a, REG_RAX(), fa)
+                    mx_store_v(inout cb, ins.dst, sr, fa)
+                    if sr == REG_RAX() { rax_val = ins.dst }
+                }
+            } else if op == MOP_NEG() {
+                mx_load_rax_v(inout cb, ins.a, rax_val, fa)
+                if ins.ty_id == TID_F32() {
+                    cb_mov_ri64(inout cb, REG_RCX(), 0x80000000)
+                    cb_xor_rr(inout cb, REG_RAX(), REG_RCX())
+                } else if ins.ty_id == TID_F64() {
+                    cb_mov_ri64(inout cb, REG_RCX(), 0x8000000000000000)
+                    cb_xor_rr(inout cb, REG_RAX(), REG_RCX())
+                } else {
+                    cb_neg_r(inout cb, REG_RAX())
+                }
+                rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+            } else if op == MOP_NOT() {
+                mx_load_rax_v(inout cb, ins.a, rax_val, fa)
+                cb_xor_ri(inout cb, REG_RAX(), 1)
+                rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+            } else if op >= MOP_ADD() and op <= MOP_GE() {
+                let op_ty = ins.c
+                let is_f32 = op_ty == TID_F32() or ins.ty_id == TID_F32()
+                let is_f64 = op_ty == TID_F64() or ins.ty_id == TID_F64()
+                if is_f64 {
+                    mx_load_rax_v(inout cb, ins.a, rax_val, fa)
+                    mx_load_v(inout cb, REG_RCX(), ins.b, fa)
+                    if op == MOP_ADD() { cb_f64_bin(inout cb, 0x58) }
+                    else if op == MOP_SUB() { cb_f64_bin(inout cb, 0x5C) }
+                    else if op == MOP_MUL() { cb_f64_bin(inout cb, 0x59) }
+                    else if op == MOP_DIV() { cb_f64_bin(inout cb, 0x5E) }
+                    else if op == MOP_EQ() { cb_f64_cmp_setcc(inout cb, TK_EQEQ()) }
+                    else if op == MOP_NE() { cb_f64_cmp_setcc(inout cb, TK_NOTEQ()) }
+                    else if op == MOP_LT() { cb_f64_cmp_setcc(inout cb, TK_LT()) }
+                    else if op == MOP_LE() { cb_f64_cmp_setcc(inout cb, TK_LTEQ()) }
+                    else if op == MOP_GT() { cb_f64_cmp_setcc(inout cb, TK_GT()) }
+                    else if op == MOP_GE() { cb_f64_cmp_setcc(inout cb, TK_GTEQ()) }
+                } else if is_f32 {
+                    mx_load_rax_v(inout cb, ins.a, rax_val, fa)
+                    mx_load_v(inout cb, REG_RCX(), ins.b, fa)
+                    if op == MOP_ADD() { cb_f32_bin(inout cb, 0x58) }
+                    else if op == MOP_SUB() { cb_f32_bin(inout cb, 0x5C) }
+                    else if op == MOP_MUL() { cb_f32_bin(inout cb, 0x59) }
+                    else if op == MOP_DIV() { cb_f32_bin(inout cb, 0x5E) }
+                    else if op == MOP_EQ() { cb_f32_cmp_setcc(inout cb, TK_EQEQ()) }
+                    else if op == MOP_NE() { cb_f32_cmp_setcc(inout cb, TK_NOTEQ()) }
+                    else if op == MOP_LT() { cb_f32_cmp_setcc(inout cb, TK_LT()) }
+                    else if op == MOP_LE() { cb_f32_cmp_setcc(inout cb, TK_LTEQ()) }
+                    else if op == MOP_GT() { cb_f32_cmp_setcc(inout cb, TK_GT()) }
+                    else if op == MOP_GE() { cb_f32_cmp_setcc(inout cb, TK_GTEQ()) }
+                } else {
+                    var cmp_ty = ins.ty_id
+                    if op >= MOP_EQ() and op <= MOP_GE() and op_ty > 0 { cmp_ty = op_ty }
+                    let sig = mx_ty_signed(env, cmp_ty)
+                    var lhs_v = ins.a
+                    var rhs_v = ins.b
+                    if rhs_v == rax_val and lhs_v != rax_val and (op == MOP_ADD() or op == MOP_MUL() or op == MOP_AND() or op == MOP_OR() or op == MOP_XOR()) {
+                        lhs_v = ins.b
+                        rhs_v = ins.a
+                    }
+                    mx_load_rax_v(inout cb, lhs_v, rax_val, fa)
+                    let rhs_is_imm = rhs_v >= 0 and fa.is_const[usize(rhs_v)] != 0 and mx_fits_i32(fa.const_val[usize(rhs_v)])
+                    var did_pow2_divmod = false
+                    if rhs_is_imm and (op == MOP_DIV() or op == MOP_MOD()) and not sig {
+                        let cv_dm = fa.const_val[usize(rhs_v)]
+                        let sh_dm = mx_pow2_shift(cv_dm)
+                        if sh_dm >= 0 {
+                            if op == MOP_DIV() {
+                                if sh_dm > 0 { cb_shr_ri(inout cb, REG_RAX(), sh_dm) }
+                            } else {
+                                cb_and_ri(inout cb, REG_RAX(), i32(cv_dm - 1))
+                            }
+                            did_pow2_divmod = true
+                        }
+                    }
+                    if did_pow2_divmod {
+                        // already emitted 1-cycle shr/and
+                    } else if rhs_is_imm and op != MOP_DIV() and op != MOP_MOD() {
+                        let cv = fa.const_val[usize(rhs_v)]
+                        let imm = i32(cv)
+                        if op == MOP_ADD() { cb_add_ri(inout cb, REG_RAX(), imm) }
+                        else if op == MOP_SUB() { cb_sub_ri(inout cb, REG_RAX(), imm) }
+                        else if op == MOP_MUL() {
+                            mx_emit_mul_imm_rax(inout cb, cv, imm)
+                        }
+                        else if op == MOP_AND() { cb_and_ri(inout cb, REG_RAX(), imm) }
+                        else if op == MOP_OR() { cb_or_ri(inout cb, REG_RAX(), imm) }
+                        else if op == MOP_XOR() { cb_xor_ri(inout cb, REG_RAX(), imm) }
+                        else if op == MOP_SHL() { cb_shl_ri(inout cb, REG_RAX(), imm) }
+                        else if op == MOP_SHR() {
+                            if sig { cb_sar_ri(inout cb, REG_RAX(), imm) } else { cb_shr_ri(inout cb, REG_RAX(), imm) }
+                        } else {
+                            cb_cmp_ri(inout cb, REG_RAX(), imm)
+                            cb_setcc_rax(inout cb, mx_cmp_cc(op, sig))
+                        }
+                    } else {
+                        var rr = REG_RCX()
+                        if op == MOP_SHL() or op == MOP_SHR() {
+                            mx_load_v(inout cb, REG_RCX(), rhs_v, fa)
+                        } else {
+                            rr = mx_get_reg(inout cb, rhs_v, REG_RCX(), fa)
+                        }
+                        if op == MOP_ADD() { cb_add_rr(inout cb, REG_RAX(), rr) }
+                        else if op == MOP_SUB() { cb_sub_rr(inout cb, REG_RAX(), rr) }
+                        else if op == MOP_MUL() { cb_imul_rr(inout cb, REG_RAX(), rr) }
+                        else if op == MOP_DIV() {
+                            if sig { cb_cqo(inout cb); cb_idiv_r(inout cb, rr) }
+                            else { cb_xor_rr(inout cb, REG_RDX(), REG_RDX()); cb_div_r(inout cb, rr) }
+                        } else if op == MOP_MOD() {
+                            if sig { cb_cqo(inout cb); cb_idiv_r(inout cb, rr) }
+                            else { cb_xor_rr(inout cb, REG_RDX(), REG_RDX()); cb_div_r(inout cb, rr) }
+                            cb_mov_rr(inout cb, REG_RAX(), REG_RDX())
+                        }
+                        else if op == MOP_AND() { cb_and_rr(inout cb, REG_RAX(), rr) }
+                        else if op == MOP_OR() { cb_or_rr(inout cb, REG_RAX(), rr) }
+                        else if op == MOP_XOR() { cb_xor_rr(inout cb, REG_RAX(), rr) }
+                        else if op == MOP_SHL() { cb_shl_r_cl(inout cb, REG_RAX()) }
+                        else if op == MOP_SHR() {
+                            if sig { cb_sar_r_cl(inout cb, REG_RAX()) } else { cb_shr_r_cl(inout cb, REG_RAX()) }
+                        } else {
+                            cb_cmp_rr(inout cb, REG_RAX(), rr)
+                            cb_setcc_rax(inout cb, mx_cmp_cc(op, sig))
+                        }
+                    }
+                }
+                rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+            } else if op == MOP_AVX2() {
+                mx_emit_avx2(inout cb, m, fn_id, ins, fa)
+                rax_val = -1
+            } else if op == MOP_CALL() or op == MOP_CALL_INDIRECT() {
+                if ins.b > max_out_args { max_out_args = ins.b }
+                let max_reg_a = mx_max_arg_regs(is_linux)
+                var ai: i32 = 0
+                while ai < ins.b {
+                    let arg_v = m.args.ptr[usize(ins.a + ai)]
+                    if ai < max_reg_a {
+                        mx_load_v(inout cb, mx_arg_reg_ex(ai, is_linux), arg_v, fa)
+                    } else {
+                        let ar_r = mx_get_reg(inout cb, arg_v, REG_RAX(), fa)
+                        var out_off = 0x20 + (ai - 4) * 8
+                        if is_linux { out_off = (ai - 6) * 8 }
+                        cb_store_rsp(inout cb, out_off, ar_r)
+                    }
+                    ai += 1
+                }
+                if op == MOP_CALL_INDIRECT() {
+                    let fr = mx_get_reg(inout cb, ins.c, REG_RAX(), fa)
+                    cb_call_reg(inout cb, fr)
+                } else {
+                    let fidx = ty_find_fn(env, ins.sym)
+                    if not is_linux and fidx >= 0 and env.funcs[usize(fidx)].is_extern != 0 {
+                        let fe_ext = env.funcs[usize(fidx)]
+                        var xi: i32 = 0
+                        while xi < fe_ext.params_count and xi < ins.b and xi < 4 {
+                            let xpe = env.params[usize(fe_ext.params_start + xi)]
+                            if xpe.ty_id == TID_F32() {
+                                cb_vmovd_xr(inout cb, xi, mx_arg_reg(xi))
+                            } else if xpe.ty_id == TID_F64() {
+                                cb_vmovq_xr(inout cb, xi, mx_arg_reg(xi))
+                            }
+                            xi += 1
+                        }
+                        cb_call_iat(inout cb, pe_imp_add(inout imp, ty_fn_dll(env, fidx), ins.sym))
+                        if fe_ext.ret_ty_id == TID_F32() {
+                            cb_vmovd_rx(inout cb, REG_RAX(), 0)
+                        } else if fe_ext.ret_ty_id == TID_F64() {
+                            cb_vmovq_rx(inout cb, REG_RAX(), 0)
+                        }
+                    } else {
+                        let tlbl = mx_find_fn_lbl(env, fn_lbls, ins.sym)
+                        if tlbl >= 0 {
+                            cb_call_label(inout cb, tlbl)
+                        }
+                    }
+                }
+                rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+            } else if op == MOP_BR() {
+                let target_rel = ins.a - fe.blocks_start
+                if target_rel != next_bi {
+                    cb_jmp(inout cb, blk_lbls.ptr[usize(target_rel)])
+                }
+                rax_val = -1
+            } else if op == MOP_BR_COND() {
+                let then_rel = ins.b - fe.blocks_start
+                let else_rel = ins.c - fe.blocks_start
+                var cr = REG_RAX()
+                if ins.a != rax_val {
+                    cr = mx_get_reg(inout cb, ins.a, REG_RAX(), fa)
+                }
+                cb_test_rr(inout cb, cr, cr)
+                if else_rel == next_bi {
+                    cb_jcc(inout cb, CC_NE(), blk_lbls.ptr[usize(then_rel)])
+                } else if then_rel == next_bi {
+                    cb_jcc(inout cb, CC_E(), blk_lbls.ptr[usize(else_rel)])
+                } else {
+                    cb_jcc(inout cb, CC_NE(), blk_lbls.ptr[usize(then_rel)])
+                    cb_jmp(inout cb, blk_lbls.ptr[usize(else_rel)])
+                }
+                rax_val = -1
+            } else if op == MOP_RET() {
+                if ins.a >= 0 {
+                    mx_load_rax_v(inout cb, ins.a, rax_val, fa)
+                }
+                if oi + 1 < rpo.len or cur >= 0 {
+                    cb_jmp(inout cb, epi)
+                }
+                rax_val = -1
+            }
+        }
+        oi += 1
+    }
+    mem_free(skip_blk)
+    mem_free(rpo.ptr as *mut u8)
+
+    cb_bind_label(inout cb, epi)
+    if saved_regs > 0 {
+        if not skip_sub_rsp {
+            cb_lea_mem(inout cb, REG_RSP(), REG_RBP(), -(saved_regs * 8))
+        }
+        var pri = saved_regs - 1
+        while pri >= 0 {
+            cb_pop(inout cb, fa.used_regs.ptr[usize(pri)])
+            pri -= 1
+        }
+    } else if not skip_sub_rsp {
+        cb_mov_rr(inout cb, REG_RSP(), REG_RBP())
+    }
+    cb_pop(inout cb, REG_RBP())
+    cb_ret(inout cb)
+
+    if not skip_sub_rsp {
+        let total_local = mx_align_up(stack_cur, 16)
+        var out_area: i32 = 0
+        if is_linux {
+            var extra_args = max_out_args - 6
+            if extra_args < 0 { extra_args = 0 }
+            out_area = mx_align_up(extra_args * 8, 16)
+        } else {
+            out_area = mx_align_up(max_out_args * 8, 16)
+            if out_area < 32 { out_area = 32 }
+        }
+        // Ensure (saved_regs*8 + frame_sz) is a multiple of 16 so rsp is 16-byte aligned at every call
+        let frame_sz = mx_align_up(total_local + out_area, 16) - saved_regs * 8
+        write_u32_at(cb.bytes.ptr, frame_patch, u32(frame_sz))
+    }
+
+    mem_free(blk_lbls.ptr as *mut u8)
+    mx_free_alloc(inout fa)
+}
+
+pub fn backend_compile_mir_pe(
+    m: let MirModule,
+    env: let TypeEnv,
+    out_path: [u8],
+    diag: inout DiagBuf,
+) -> bool {
+    var cb = cb_new()
+    var fn_lbls = intpool_new(env.funcs_len + 1)
+    var mir_fn_lbls = intpool_new(m.funcs_len + 1)
+    var main_lbl: i32 = -1
+
+    var fi: usize = 0
+    while fi < env.funcs_len {
+        intpool_push(inout fn_lbls, -1)
+        fi += 1
+    }
+    var mi: usize = 0
+    while mi < m.funcs_len {
+        let lbl = cb_new_label(inout cb)
+        intpool_push(inout mir_fn_lbls, lbl)
+        let fidx = ty_find_fn(env, m.funcs[mi].name)
+        if fidx >= 0 {
+            fn_lbls.ptr[usize(fidx)] = lbl
+        }
+        if bytes_eq(m.funcs[mi].name, "main") {
+            main_lbl = lbl
+        }
+        mi += 1
+    }
+    if main_lbl < 0 {
+        diag_error(inout diag, out_path, 1, 1, "mir backend: missing 'main' function")
+        return false
+    }
+
+    var imp = pe_imp_new()
+    // Minimal Windows x64 entry stub: sub rsp, 0x28; call main; mov ecx, eax; call ExitProcess
+    cb_sub_rsp_imm(inout cb, 0x28)
+    cb_call_label(inout cb, main_lbl)
+    cb_mov_rr(inout cb, REG_RCX(), REG_RAX())
+    cb_call_iat(inout cb, pe_imp_add(inout imp, "kernel32.dll", "ExitProcess"))
+
+    // Shared Windows x64 stack-probe helper (__chkstk) for frames >= 4096 bytes.
+    // Input: RAX = frame_sz. Preserves RCX, RDX, R8, R9 and all callee-saved GPRs.
+    let chkstk_lbl = cb_new_label(inout cb)
+    let probe_loop = cb_new_label(inout cb)
+    let probe_done = cb_new_label(inout cb)
+    cb_bind_label(inout cb, chkstk_lbl)
+    cb_pop(inout cb, REG_R11())
+    cb_mov_rr(inout cb, REG_R10(), REG_RSP())
+    cb_sub_rr(inout cb, REG_RSP(), REG_RAX())
+    cb_bind_label(inout cb, probe_loop)
+    cb_sub_ri(inout cb, REG_R10(), 4096)
+    cb_cmp_rr(inout cb, REG_R10(), REG_RSP())
+    cb_jcc(inout cb, CC_BE(), probe_done)
+    cb_load(inout cb, REG_RAX(), REG_R10(), 0, 8, false)
+    cb_jmp(inout cb, probe_loop)
+    cb_bind_label(inout cb, probe_done)
+    cb_load(inout cb, REG_RAX(), REG_RSP(), 0, 8, false)
+    cb_emit3(inout cb, x64_rex(0, 0, 0, 1), 0xFF, x64_modrm(3, 4, REG_R11()))
+
+    mi = 0
+    while mi < m.funcs_len {
+        mx_emit_func(inout cb, m, env, i32(mi), fn_lbls, mir_fn_lbls, chkstk_lbl, inout imp, false)
+        mi += 1
+    }
+
+    mem_free(fn_lbls.ptr as *mut u8)
+    mem_free(mir_fn_lbls.ptr as *mut u8)
+
+    let ok = pe_write_exe_dyn(out_path, inout cb, m.rdata, inout imp)
+    pe_imp_free(inout imp)
+    if not ok {
+        diag_error(inout diag, out_path, 1, 1, "mir backend: failed to write PE executable")
+    }
+    return ok
+}
+
+// Compile SSA MIR to a standalone static Linux x86-64 ELF64 executable (SysV AMD64 ABI + raw syscalls).
+pub fn backend_compile_mir_elf(
+    m: let MirModule,
+    env: let TypeEnv,
+    out_path: [u8],
+    diag: inout DiagBuf,
+) -> bool {
+    var cb = cb_new()
+    var fn_lbls = intpool_new(env.funcs_len + 1)
+    var mir_fn_lbls = intpool_new(m.funcs_len + 1)
+    var main_lbl: i32 = -1
+
+    var fi: usize = 0
+    while fi < env.funcs_len {
+        intpool_push(inout fn_lbls, -1)
+        fi += 1
+    }
+    var mi: usize = 0
+    while mi < m.funcs_len {
+        let lbl = cb_new_label(inout cb)
+        intpool_push(inout mir_fn_lbls, lbl)
+        let fidx = ty_find_fn(env, m.funcs[mi].name)
+        if fidx >= 0 {
+            fn_lbls.ptr[usize(fidx)] = lbl
+        }
+        if bytes_eq(m.funcs[mi].name, "main") {
+            main_lbl = lbl
+        }
+        mi += 1
+    }
+    if main_lbl < 0 {
+        diag_error(inout diag, out_path, 1, 1, "elf backend: missing 'main' function")
+        return false
+    }
+
+    // Reserve labels for recognized Linux syscall extern stubs
+    fi = 0
+    while fi < env.funcs_len {
+        let fe = env.funcs[fi]
+        if fe.is_extern != 0 and elf_is_syscall_extern(fe.name) {
+            fn_lbls.ptr[fi] = cb_new_label(inout cb)
+        }
+        fi += 1
+    }
+
+    // Linux x86-64 _start entry stub: xor rbp, rbp; call main; mov edi, eax; mov eax, 231; syscall
+    cb_xor_rr(inout cb, REG_RBP(), REG_RBP())
+    cb_call_label(inout cb, main_lbl)
+    cb_mov_rr(inout cb, REG_RDI(), REG_RAX())
+    cb_mov_ri64(inout cb, REG_RAX(), 231) // sys_exit_group
+    cb_emit2(inout cb, 0x0F, 0x05)        // syscall
+    cb_emit(inout cb, 0xF4)               // hlt
+
+    // Emit syscall trampoline stubs
+    fi = 0
+    while fi < env.funcs_len {
+        let fe = env.funcs[fi]
+        if fe.is_extern != 0 and fn_lbls.ptr[fi] >= 0 {
+            cb_bind_label(inout cb, fn_lbls.ptr[fi])
+            let _em = elf_emit_syscall_stub(inout cb, fe.name)
+        }
+        fi += 1
+    }
+
+    var imp = pe_imp_new()
+    mi = 0
+    while mi < m.funcs_len {
+        mx_emit_func(inout cb, m, env, i32(mi), fn_lbls, mir_fn_lbls, -1, inout imp, true)
+        mi += 1
+    }
+    pe_imp_free(inout imp)
+
+    mem_free(fn_lbls.ptr as *mut u8)
+    mem_free(mir_fn_lbls.ptr as *mut u8)
+
+    let ok = elf_write_exe(out_path, inout cb, m.rdata)
+    if not ok {
+        diag_error(inout diag, out_path, 1, 1, "elf backend: failed to write ELF64 executable")
+    }
+    return ok
+}

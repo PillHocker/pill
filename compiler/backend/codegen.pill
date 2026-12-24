@@ -1,0 +1,2397 @@
+// compiler/backend/codegen.pill — Pure Pill AST -> x86-64 native code generator
+// Targets Microsoft x64 ABI (Windows PE32+) with zero external tools/linker/LLVM.
+
+// sizeof(CgVar) = 40 bytes (16 + 6 * i32)
+pub struct CgVar {
+    name: [u8],
+    offset: i32,      // positive magnitude; slot at [rbp - offset]
+    ty_id: i32,
+    is_indirect: i32, // 1 for inout or aggregate params passed by pointer
+    scope_depth: i32,
+    reg: i32,         // -1 = stack slot, >=0 = callee-saved GPR
+    ptr_reg: i32,     // >=0 if read-only slice param whose .ptr is cached in a callee-saved GPR
+}
+
+// sizeof(CgFnLabel) = 24 bytes
+pub struct CgFnLabel {
+    name: [u8],
+    label: i32,
+    fn_idx: i32,
+}
+
+pub struct Codegen {
+    cb: CodeBuf,
+    rdata: ByteBuf,
+    fn_labels: *mut CgFnLabel,
+    fn_labels_len: usize,
+    fn_labels_cap: usize,
+    vars: *mut CgVar,
+    vars_len: usize,
+    vars_cap: usize,
+    scope_depth: i32,
+    stack_cur: i32,
+    max_stack: i32,
+    max_out_args: i32,
+    sret_off: i32,
+    ev_ctx_off: i32,
+    cur_ret_ty: i32,
+    epilogue: i32,
+    break_lbls: IntPool,
+    cont_lbls: IntPool,
+    ra: RegAlloc,
+    imp: PeImports,
+}
+
+fn cg_new() -> Codegen {
+    return Codegen {
+        cb: cb_new(),
+        rdata: bytebuf_new(1024),
+        fn_labels: mem_alloc(usize(256 * 24)) as *mut CgFnLabel,
+        fn_labels_len: 0,
+        fn_labels_cap: 256,
+        vars: mem_alloc(usize(256 * 40)) as *mut CgVar,
+        vars_len: 0,
+        vars_cap: 256,
+        scope_depth: 0,
+        stack_cur: 0,
+        max_stack: 0,
+        max_out_args: 4,
+        sret_off: 0,
+        ev_ctx_off: 0,
+        cur_ret_ty: 0,
+        epilogue: 0,
+        break_lbls: intpool_new(16),
+        cont_lbls: intpool_new(16),
+        ra: ra_new(),
+        imp: pe_imp_new(),
+    }
+}
+
+fn cg_arg_reg(slot: i32) -> i32 {
+    if slot == 0 { return REG_RCX() }
+    if slot == 1 { return REG_RDX() }
+    if slot == 2 { return REG_R8() }
+    return REG_R9()
+}
+
+fn cg_align_up(n: i32, a: i32) -> i32 {
+    if a <= 1 { return n }
+    let rem = n % a
+    if rem == 0 { return n }
+    return n + (a - rem)
+}
+
+fn cg_is_agg(env: let TypeEnv, tid: i32) -> bool {
+    if tid < 0 or usize(tid) >= env.types_len {
+        return false
+    }
+    let k = env.types[usize(tid)].kind
+    return k == TY_SLICE() or k == TY_STRUCT() or k == TY_ENUM()
+}
+
+fn cg_ty_size(env: let TypeEnv, tid: i32) -> i32 {
+    if tid < 0 or usize(tid) >= env.types_len {
+        return 8
+    }
+    let s = env.types[usize(tid)].size
+    if s < 1 { return 8 }
+    return s
+}
+
+fn cg_ty_signed(env: let TypeEnv, tid: i32) -> bool {
+    if tid < 0 or usize(tid) >= env.types_len {
+        return false
+    }
+    let t = env.types[usize(tid)]
+    return t.kind == TY_INT() and t.signed_or_mut != 0
+}
+
+fn cg_alloc(cg: inout Codegen, size: i32) -> i32 {
+    var s = size
+    if s < 8 { s = 8 }
+    s = cg_align_up(s, 8)
+    cg.stack_cur += s
+    if cg.stack_cur > cg.max_stack {
+        cg.max_stack = cg.stack_cur
+    }
+    return cg.stack_cur
+}
+
+fn cg_add_fn_label(cg: inout Codegen, name: [u8], lbl: i32, fn_idx: i32) {
+    if cg.fn_labels_len >= cg.fn_labels_cap {
+        let ncap = cg.fn_labels_cap * 2
+        let np = mem_alloc(ncap * 24) as *mut CgFnLabel
+        mem_copy(np as *mut u8, cg.fn_labels as *u8, cg.fn_labels_len * 24)
+        mem_free(cg.fn_labels as *mut u8)
+        cg.fn_labels = np
+        cg.fn_labels_cap = ncap
+    }
+    cg.fn_labels[cg.fn_labels_len] = CgFnLabel { name: name, label: lbl, fn_idx: fn_idx }
+    cg.fn_labels_len += 1
+}
+
+fn cg_find_fn_label(cg: let Codegen, name: [u8]) -> i32 {
+    var i: usize = 0
+    while i < cg.fn_labels_len {
+        if bytes_eq(cg.fn_labels[i].name, name) {
+            return cg.fn_labels[i].label
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn cg_push_var(cg: inout Codegen, name: [u8], off: i32, tid: i32, is_ind: i32, reg: i32) {
+    if cg.vars_len >= cg.vars_cap {
+        let ncap = cg.vars_cap * 2
+        let np = mem_alloc(ncap * 40) as *mut CgVar
+        mem_copy(np as *mut u8, cg.vars as *u8, cg.vars_len * 40)
+        mem_free(cg.vars as *mut u8)
+        cg.vars = np
+        cg.vars_cap = ncap
+    }
+    cg.vars[cg.vars_len] = CgVar {
+        name: name, offset: off, ty_id: tid, is_indirect: is_ind, scope_depth: cg.scope_depth, reg: reg, ptr_reg: -1,
+    }
+    cg.vars_len += 1
+}
+
+fn cg_is_simple_no_call(ar: let AstArena, eid: i32) -> bool {
+    if eid <= 0 { return true }
+    let e = ar.ptr[usize(eid)]
+    if e.kind == NK_INT() or e.kind == NK_BYTE() or e.kind == NK_BOOL() or e.kind == NK_IDENT() {
+        return true
+    }
+    if e.kind == NK_UNARY() and (e.a == TK_MINUS() or e.a == TK_NOT()) {
+        return cg_is_simple_no_call(ar, e.b)
+    }
+    if e.kind == NK_BINARY() and e.b != TK_AND() and e.b != TK_OR() and e.b != TK_SLASH() and e.b != TK_PERCENT() and e.b != TK_SHL() and e.b != TK_SHR() {
+        return cg_is_simple_no_call(ar, e.a) and cg_is_simple_no_call(ar, e.c)
+    }
+    return false
+}
+
+// Check if expr is `raw[idx]` or `raw[idx + const]` where `raw` is a slice/ptr and `idx` is in a GPR.
+// Emits load of the element into RAX with minimal instructions (returns true if handled).
+fn cg_try_emit_fast_index_load(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, eid: i32, diag: inout DiagBuf) -> bool {
+    let e = ar.ptr[usize(eid)]
+    if e.kind != NK_INDEX() { return false }
+    let obj = ar.ptr[usize(e.a)]
+    if obj.kind != NK_IDENT() { return false }
+    let ot = obj.ty_id
+    let elem_tid = env.types[usize(ot)].elem_or_sym
+    let esz = cg_ty_size(env, elem_tid)
+    let esig = cg_ty_signed(env, elem_tid)
+    if esz != 1 and esz != 2 and esz != 4 and esz != 8 { return false }
+
+    let vi = cg_find_var(cg, ast_name(ar, e.a))
+    if vi < 0 { return false }
+    let v = cg.vars[usize(vi)]
+
+    var ireg: i32 = -1
+    var disp: i32 = 0
+    let idx_n = ar.ptr[usize(e.b)]
+    if idx_n.kind == NK_IDENT() {
+        ireg = cg_var_reg_of_expr(cg, ar, e.b)
+    } else if idx_n.kind == NK_BINARY() and idx_n.b == TK_PLUS() {
+        let rn = ar.ptr[usize(idx_n.c)]
+        if rn.kind == NK_INT() and cg_fits_i32(rn.int_val) {
+            ireg = cg_var_reg_of_expr(cg, ar, idx_n.a)
+            disp = i32(rn.int_val) * esz
+        }
+    }
+    if ireg < 0 { return false }
+
+    // Determine base register holding pointer
+    var base_reg: i32 = -1
+    if env.types[usize(ot)].kind == TY_PTR() {
+        if v.reg >= 0 { base_reg = v.reg }
+        else { cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -v.offset, 8, false); base_reg = REG_RCX() }
+    } else {
+        if v.ptr_reg >= 0 {
+            base_reg = v.ptr_reg
+        } else if v.is_indirect != 0 {
+            cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -v.offset, 8, false)
+            cb_load(inout cg.cb, REG_RCX(), REG_RCX(), 0, 8, false)
+            base_reg = REG_RCX()
+        } else {
+            cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -v.offset, 8, false)
+            base_reg = REG_RCX()
+        }
+    }
+    if esz == 1 {
+        cb_load_sib(inout cg.cb, REG_RAX(), base_reg, ireg, disp, 1, esig)
+        return true
+    }
+    let sh = cg_pow2_shift(u64(esz))
+    if sh >= 0 {
+        cb_mov_rr(inout cg.cb, REG_R10(), ireg)
+        if sh > 0 { cb_shl_ri(inout cg.cb, REG_R10(), sh) }
+        cb_load_sib(inout cg.cb, REG_RAX(), base_reg, REG_R10(), disp, esz, esig)
+        return true
+    }
+    return false
+}
+
+fn cg_fits_i32(v: u64) -> bool {
+    return v <= 0x7FFFFFFF
+}
+
+fn cg_pow2_shift(v: u64) -> i32 {
+    if v == 1 { return 0 }
+    if v == 2 { return 1 }
+    if v == 4 { return 2 }
+    if v == 8 { return 3 }
+    if v == 16 { return 4 }
+    if v == 32 { return 5 }
+    if v == 64 { return 6 }
+    if v == 128 { return 7 }
+    if v == 256 { return 8 }
+    if v == 512 { return 9 }
+    if v == 1024 { return 10 }
+    return -1
+}
+
+fn cg_var_reg_of_expr(cg: let Codegen, ar: let AstArena, eid: i32) -> i32 {
+    let e = ar.ptr[usize(eid)]
+    if e.kind == NK_IDENT() {
+        let vi = cg_find_var(cg, ast_name(ar, eid))
+        if vi >= 0 {
+            return cg.vars[usize(vi)].reg
+        }
+    }
+    return -1
+}
+
+fn cg_find_var(cg: let Codegen, name: [u8]) -> i32 {
+    var i = isize(cg.vars_len) - 1
+    while i >= 0 {
+        if bytes_eq(cg.vars[usize(i)].name, name) {
+            return i32(i)
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn cg_add_rdata(cg: inout Codegen, data: [u8]) -> i32 {
+    while (cg.rdata.len % 8) != 0 {
+        bytebuf_push(inout cg.rdata, 0)
+    }
+    let off = i32(cg.rdata.len)
+    bytebuf_append(inout cg.rdata, data)
+    bytebuf_push(inout cg.rdata, 0) // NUL-terminate for Win32 A-APIs
+    return off
+}
+
+fn cg_hex_nibble(ch: u8) -> u8 {
+    if ch >= b'0' and ch <= b'9' { return ch - b'0' }
+    if ch >= b'a' and ch <= b'f' { return ch - b'a' + 10 }
+    return ch - b'A' + 10
+}
+
+fn cg_decode_string(raw: [u8]) -> ByteBuf {
+    var out = bytebuf_new(raw.len + 1)
+    var i: usize = 0
+    var end = raw.len
+    if raw.len >= 2 and raw[0] == b'"' and raw[raw.len - 1] == b'"' {
+        i = 1
+        end = raw.len - 1
+    }
+    while i < end {
+        let ch = raw[i]
+        if ch == b'\\' and i + 1 < end {
+            i += 1
+            let e = raw[i]
+            i += 1
+            if e == b'n' { bytebuf_push(inout out, b'\n') }
+            else if e == b'r' { bytebuf_push(inout out, b'\r') }
+            else if e == b't' { bytebuf_push(inout out, b'\t') }
+            else if e == b'0' { bytebuf_push(inout out, 0) }
+            else if e == b'\\' { bytebuf_push(inout out, b'\\') }
+            else if e == b'\'' { bytebuf_push(inout out, b'\'') }
+            else if e == b'"' { bytebuf_push(inout out, b'"') }
+            else if e == b'x' and i + 1 < end {
+                let hi = cg_hex_nibble(raw[i])
+                let lo = cg_hex_nibble(raw[i + 1])
+                i += 2
+                bytebuf_push(inout out, hi * 16 + lo)
+            } else {
+                bytebuf_push(inout out, e)
+            }
+        } else {
+            bytebuf_push(inout out, ch)
+            i += 1
+        }
+    }
+    return out
+}
+
+// Copy n bytes from [src] to [dst] using R10 as scratch
+fn cg_copy_mem(cb: inout CodeBuf, dst: i32, src: i32, n: i32) {
+    var off: i32 = 0
+    while n - off >= 8 {
+        cb_load(inout cb, REG_R10(), src, off, 8, false)
+        cb_store(inout cb, dst, off, REG_R10(), 8)
+        off += 8
+    }
+    while n - off >= 4 {
+        cb_load(inout cb, REG_R10(), src, off, 4, false)
+        cb_store(inout cb, dst, off, REG_R10(), 4)
+        off += 4
+    }
+    while n - off >= 2 {
+        cb_load(inout cb, REG_R10(), src, off, 2, false)
+        cb_store(inout cb, dst, off, REG_R10(), 2)
+        off += 2
+    }
+    if n - off >= 1 {
+        cb_load(inout cb, REG_R10(), src, off, 1, false)
+        cb_store(inout cb, dst, off, REG_R10(), 1)
+    }
+}
+
+fn cg_zero_mem(cb: inout CodeBuf, dst: i32, n: i32) {
+    cb_mov_ri64(inout cb, REG_R10(), 0)
+    var off: i32 = 0
+    while n - off >= 8 {
+        cb_store(inout cb, dst, off, REG_R10(), 8)
+        off += 8
+    }
+    while off < n {
+        cb_store(inout cb, dst, off, REG_R10(), 1)
+        off += 1
+    }
+}
+
+fn cg_variant_field_offset(env: let TypeEnv, ve: let VariantEntry, idx: i32) -> i32 {
+    var off: i32 = 8
+    var i: i32 = 0
+    while i < ve.types_count {
+        let ftid = env.var_tys.ptr[usize(ve.types_start + i)]
+        let ft = env.types[usize(ftid)]
+        var al = ft.align
+        if al < 1 { al = 1 }
+        off = cg_align_up(off, al)
+        if i == idx {
+            return off
+        }
+        off += ft.size
+        i += 1
+    }
+    return 8
+}
+
+fn cg_find_struct_field_idx(env: let TypeEnv, se: let StructEntry, fname: [u8]) -> i32 {
+    var i: i32 = 0
+    while i < se.fields_count {
+        let fe = env.fields[usize(se.fields_start + i)]
+        if bytes_eq(fe.name, fname) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn cg_find_enum_variant_idx(env: let TypeEnv, ee: let EnumEntry, vname: [u8]) -> i32 {
+    var i: i32 = 0
+    while i < ee.vars_count {
+        let ve = env.variants[usize(ee.vars_start + i)]
+        if bytes_eq(ve.name, vname) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn cg_is_addressable(ar: let AstArena, eid: i32) -> bool {
+    let k = ar.ptr[usize(eid)].kind
+    if k == NK_IDENT() or k == NK_FIELD_EXPR() or k == NK_INDEX() {
+        return true
+    }
+    if k == NK_UNARY() and ar.ptr[usize(eid)].a == TK_STAR() {
+        return true
+    }
+    return false
+}
+
+// Entry point: compile typed AST to standalone Windows PE32+ executable
+pub fn backend_compile_pe(env: let TypeEnv, ar: let AstArena, out_path: [u8], diag: inout DiagBuf) -> bool {
+    let main_idx = ty_find_fn(env, "main")
+    if main_idx < 0 {
+        diag_error(inout diag, "<program>", 1, 1, "missing 'main' function")
+        return false
+    }
+    var cg = cg_new()
+
+    // Register labels for all non-extern functions and dynamic DLL imports for externs
+    var fi: usize = 0
+    while fi < env.funcs_len {
+        let fe = env.funcs[fi]
+        if fe.is_extern != 0 {
+            let _sl = pe_imp_add(inout cg.imp, ty_fn_dll(env, i32(fi)), fe.name)
+        } else {
+            let lbl = cb_new_label(inout cg.cb)
+            cg_add_fn_label(inout cg, fe.name, lbl, i32(fi))
+        }
+        fi += 1
+    }
+
+    // _start entry point at offset 0 of .text
+    let main_lbl = cg_find_fn_label(cg, "main")
+    let main_ret = env.funcs[usize(main_idx)].ret_ty_id
+    cb_sub_rsp_imm(inout cg.cb, 40)
+    cb_call_label(inout cg.cb, main_lbl)
+    if main_ret == TID_VOID() {
+        cb_mov_ri64(inout cg.cb, REG_RCX(), 0)
+    } else {
+        cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+    }
+    cb_call_iat(inout cg.cb, pe_imp_add(inout cg.imp, "kernel32.dll", "ExitProcess"))
+    cb_emit(inout cg.cb, 0xCC)
+
+    // Emit each function body
+    fi = 0
+    while fi < env.funcs_len {
+        let fe = env.funcs[fi]
+        if fe.is_extern == 0 {
+            cg_emit_fn(inout cg, env, ar, i32(fi), inout diag)
+        }
+        fi += 1
+    }
+
+    if diag.err_count > 0 {
+        pe_imp_free(inout cg.imp)
+        return false
+    }
+    let ok = pe_write_exe_dyn(out_path, inout cg.cb, cg.rdata, inout cg.imp)
+    pe_imp_free(inout cg.imp)
+    if not ok {
+        diag_error(inout diag, out_path, 1, 1, "failed to write executable")
+    }
+    return ok
+}
+
+fn cg_emit_fn(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, fn_idx: i32, diag: inout DiagBuf) {
+    let fe = env.funcs[usize(fn_idx)]
+    let fn_node = ar.ptr[usize(fe.decl_id)]
+    let lbl = cg_find_fn_label(cg, fe.name)
+
+    // Run loop-weighted callee-saved register allocator
+    ra_free(inout cg.ra)
+    cg.ra = ra_analyze_fn(env, ar, fn_idx)
+
+    // Cache read-only slice parameters' .ptr field in any remaining free callee-saved GPRs
+    var sp_regs = intpool_new(8)
+    var spi: i32 = 0
+    while spi < fe.params_count and cg.ra.used_regs.len < 7 {
+        let pe = env.params[usize(fe.params_start + spi)]
+        if pe.mode == MODE_LET() and env.types[usize(pe.ty_id)].kind == TY_SLICE() {
+            let slot_r = i32(cg.ra.used_regs.len)
+            let pr = ra_callee_reg(slot_r)
+            intpool_push(inout cg.ra.used_regs, pr)
+            intpool_push(inout sp_regs, pr)
+        } else {
+            intpool_push(inout sp_regs, -1)
+        }
+        spi += 1
+    }
+    let saved_regs = i32(cg.ra.used_regs.len)
+
+    cg.vars_len = 0
+    cg.scope_depth = 1
+    cg.stack_cur = saved_regs * 8
+    cg.max_stack = saved_regs * 8
+    cg.max_out_args = 4
+    cg.cur_ret_ty = fe.ret_ty_id
+    cg.epilogue = cb_new_label(inout cg.cb)
+    cg.break_lbls.len = 0
+    cg.cont_lbls.len = 0
+
+    cb_bind_label(inout cg.cb, lbl)
+    cb_push(inout cg.cb, REG_RBP())
+    cb_mov_rr(inout cg.cb, REG_RBP(), REG_RSP())
+    // Save used callee-saved registers at [rbp - 8 .. rbp - saved_regs*8]
+    var ri: i32 = 0
+    while ri < saved_regs {
+        let r = cg.ra.used_regs.ptr[usize(ri)]
+        cb_push(inout cg.cb, r)
+        ri += 1
+    }
+    // Placeholder sub rsp, imm32
+    cb_emit3(inout cg.cb, x64_rex(1, 0, 0, 0), 0x81, x64_modrm(3, 5, REG_RSP()))
+    let frame_patch = cg.cb.bytes.len
+    cb_emit32(inout cg.cb, 0)
+
+    var arg_idx: i32 = 0
+    if cg_is_agg(env, fe.ret_ty_id) {
+        cg.sret_off = cg_alloc(inout cg, 8)
+        let sret_o = cg.sret_off
+        cb_store(inout cg.cb, REG_RBP(), -sret_o, REG_RCX(), 8)
+        arg_idx = 1
+    } else {
+        cg.sret_off = 0
+    }
+
+    // Set up algebraic-effect evidence context pointer (zero cost when program has no effects)
+    let fn_has_ev = (fe.pad & 128) != 0 and not bytes_eq(fe.name, "main")
+    if fn_has_ev {
+        cg.ev_ctx_off = cg_alloc(inout cg, 8)
+        let ev_slot = arg_idx + fe.params_count
+        if ev_slot < 4 {
+            cb_mov_rr(inout cg.cb, REG_RAX(), cg_arg_reg(ev_slot))
+        } else {
+            cb_load(inout cg.cb, REG_RAX(), REG_RBP(), 0x30 + (ev_slot - 4) * 8, 8, false)
+        }
+        let evo = cg.ev_ctx_off
+        cb_store(inout cg.cb, REG_RBP(), -evo, REG_RAX(), 8)
+    } else if env.effects_len > 0 {
+        let ev_buf_sz = i32(env.effects_len) * 8
+        let ev_buf = cg_alloc(inout cg, ev_buf_sz)
+        cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -ev_buf)
+        cg_zero_mem(inout cg.cb, REG_RAX(), ev_buf_sz)
+        cg.ev_ctx_off = cg_alloc(inout cg, 8)
+        let evo = cg.ev_ctx_off
+        cb_store(inout cg.cb, REG_RBP(), -evo, REG_RAX(), 8)
+    } else {
+        cg.ev_ctx_off = 0
+    }
+
+    // Spill incoming parameters into their register or local stack slot
+    var pi: i32 = 0
+    while pi < fe.params_count {
+        let pe = env.params[usize(fe.params_start + pi)]
+        let is_ind = pe.mode == MODE_INOUT() or cg_is_agg(env, pe.ty_id)
+        var ind_i: i32 = 0
+        if is_ind { ind_i = 1 }
+        var preg: i32 = -1
+        if not is_ind {
+            preg = ra_reg_for(cg.ra, pe.name)
+        }
+        let slot = arg_idx + pi
+        if preg >= 0 {
+            if slot < 4 {
+                cb_mov_rr(inout cg.cb, preg, cg_arg_reg(slot))
+            } else {
+                cb_load(inout cg.cb, preg, REG_RBP(), 0x30 + (slot - 4) * 8, 8, false)
+            }
+            cg_push_var(inout cg, pe.name, 0, pe.ty_id, 0, preg)
+        } else {
+            var slot_sz = cg_ty_size(env, pe.ty_id)
+            if is_ind { slot_sz = 8 }
+            let off = cg_alloc(inout cg, slot_sz)
+            if slot < 4 {
+                cb_mov_rr(inout cg.cb, REG_RAX(), cg_arg_reg(slot))
+            } else {
+                cb_load(inout cg.cb, REG_RAX(), REG_RBP(), 0x30 + (slot - 4) * 8, 8, false)
+            }
+            if is_ind {
+                cb_store(inout cg.cb, REG_RBP(), -off, REG_RAX(), 8)
+            } else {
+                cb_store(inout cg.cb, REG_RBP(), -off, REG_RAX(), cg_ty_size(env, pe.ty_id))
+            }
+            cg_push_var(inout cg, pe.name, off, pe.ty_id, ind_i, -1)
+            if pi < i32(sp_regs.len) {
+                let pr = sp_regs.ptr[usize(pi)]
+                if pr >= 0 {
+                    cb_load(inout cg.cb, pr, REG_RAX(), 0, 8, false)
+                    cg.vars[cg.vars_len - 1].ptr_reg = pr
+                }
+            }
+        }
+        pi += 1
+    }
+    mem_free(sp_regs.ptr as *mut u8)
+
+    let body_id = fn_node.d
+    let body_tail = ar.ptr[usize(body_id)].c
+    if cg_is_agg(env, fe.ret_ty_id) and body_tail > 0 {
+        let rsz = cg_ty_size(env, fe.ret_ty_id)
+        let tmp = cg_alloc(inout cg, rsz)
+        cg_emit_block(inout cg, env, ar, body_id, tmp, inout diag)
+        let sret_o = cg.sret_off
+        cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -sret_o, 8, false)
+        cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -tmp)
+        cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), rsz)
+    } else {
+        cg_emit_block(inout cg, env, ar, body_id, 0, inout diag)
+    }
+
+    let epi = cg.epilogue
+    cb_bind_label(inout cg.cb, epi)
+    if saved_regs > 0 {
+        cb_lea_mem(inout cg.cb, REG_RSP(), REG_RBP(), -(saved_regs * 8))
+        var pri = saved_regs - 1
+        while pri >= 0 {
+            let r = cg.ra.used_regs.ptr[usize(pri)]
+            cb_pop(inout cg.cb, r)
+            pri -= 1
+        }
+    } else {
+        cb_mov_rr(inout cg.cb, REG_RSP(), REG_RBP())
+    }
+    cb_pop(inout cg.cb, REG_RBP())
+    cb_ret(inout cg.cb)
+
+    let total_local = cg_align_up(cg.max_stack, 16)
+    var out_area = cg_align_up(cg.max_out_args * 8, 16)
+    if out_area < 32 { out_area = 32 }
+    // Ensure (saved_regs*8 + frame_sz) is a multiple of 16 so rsp is 16-byte aligned at every call
+    let frame_sz = cg_align_up(total_local + out_area, 16) - saved_regs * 8
+    write_u32_at(cg.cb.bytes.ptr, frame_patch, u32(frame_sz))
+}
+
+// Check if variable `name` is mutated or taken by address/inout anywhere inside AST subtree `nid`.
+fn cg_is_var_mutated_in(ar: let AstArena, nid: i32, name: [u8]) -> bool {
+    if nid <= 0 { return false }
+    let n = ar.ptr[usize(nid)]
+    if n.kind == NK_BLOCK() {
+        var i: i32 = 0
+        while i < n.b {
+            if cg_is_var_mutated_in(ar, ar.extra.ptr[usize(n.a + i)], name) { return true }
+            i += 1
+        }
+        return cg_is_var_mutated_in(ar, n.c, name)
+    }
+    if n.kind == NK_VAR() {
+        return cg_is_var_mutated_in(ar, n.c, name)
+    }
+    if n.kind == NK_ASSIGN() {
+        let tgt = ar.ptr[usize(n.a)]
+        if tgt.kind == NK_IDENT() and bytes_eq(ast_name(ar, n.a), name) { return true }
+        return cg_is_var_mutated_in(ar, n.a, name) or cg_is_var_mutated_in(ar, n.c, name)
+    }
+    if n.kind == NK_RETURN() or n.kind == NK_EXPR_STMT() {
+        return cg_is_var_mutated_in(ar, n.a, name)
+    }
+    if n.kind == NK_WHILE() {
+        return cg_is_var_mutated_in(ar, n.a, name) or cg_is_var_mutated_in(ar, n.b, name)
+    }
+    if n.kind == NK_FOR() {
+        if bytes_eq(ast_name(ar, nid), name) { return true }
+        return cg_is_var_mutated_in(ar, n.a, name) or cg_is_var_mutated_in(ar, n.b, name)
+    }
+    if n.kind == NK_IF() {
+        return cg_is_var_mutated_in(ar, n.a, name) or cg_is_var_mutated_in(ar, n.b, name) or cg_is_var_mutated_in(ar, n.c, name)
+    }
+    if n.kind == NK_WITH() {
+        return cg_is_var_mutated_in(ar, n.c, name)
+    }
+    if n.kind == NK_TRY() or n.kind == NK_CAST() or n.kind == NK_FIELD_EXPR() {
+        return cg_is_var_mutated_in(ar, n.a, name)
+    }
+    if n.kind == NK_BINARY() {
+        return cg_is_var_mutated_in(ar, n.a, name) or cg_is_var_mutated_in(ar, n.c, name)
+    }
+    if n.kind == NK_UNARY() {
+        if (n.a == TK_AMP() or n.a == TK_INOUT()) and ar.ptr[usize(n.b)].kind == NK_IDENT() and bytes_eq(ast_name(ar, n.b), name) {
+            return true
+        }
+        return cg_is_var_mutated_in(ar, n.b, name)
+    }
+    if n.kind == NK_CALL() {
+        var i: i32 = 0
+        while i < n.c {
+            let aid = ar.extra.ptr[usize(n.b + i)]
+            let an = ar.ptr[usize(aid)]
+            if an.a == MODE_INOUT() and ar.ptr[usize(an.b)].kind == NK_IDENT() and bytes_eq(ast_name(ar, an.b), name) {
+                return true
+            }
+            if cg_is_var_mutated_in(ar, an.b, name) { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
+// Check if pure expression `eid` depends only on outer-scope locals NOT mutated in `loop_body`.
+fn cg_is_expr_invariant(cg: let Codegen, ar: let AstArena, eid: i32, loop_body: i32) -> bool {
+    if eid <= 0 { return true }
+    let e = ar.ptr[usize(eid)]
+    if e.kind == NK_INT() or e.kind == NK_BYTE() or e.kind == NK_BOOL() {
+        return true
+    }
+    if e.kind == NK_IDENT() {
+        let name = ast_name(ar, eid)
+        if cg_find_var(cg, name) < 0 {
+            return false
+        }
+        return not cg_is_var_mutated_in(ar, loop_body, name)
+    }
+    if e.kind == NK_UNARY() and (e.a == TK_MINUS() or e.a == TK_NOT()) {
+        return cg_is_expr_invariant(cg, ar, e.b, loop_body)
+    }
+    if e.kind == NK_BINARY() and e.b != TK_SLASH() and e.b != TK_PERCENT() and e.b != TK_SHL() and e.b != TK_SHR() and e.b != TK_AND() and e.b != TK_OR() {
+        return cg_is_expr_invariant(cg, ar, e.a, loop_body) and cg_is_expr_invariant(cg, ar, e.c, loop_body)
+    }
+    return false
+}
+
+fn cg_emit_block(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, blk_id: i32, dest_off: i32, diag: inout DiagBuf) {
+    if blk_id <= 0 {
+        return
+    }
+    let saved_vars = cg.vars_len
+    let saved_stack = cg.stack_cur
+    cg.scope_depth += 1
+
+    let blk = ar.ptr[usize(blk_id)]
+    var i: i32 = 0
+    while i < blk.b {
+        let sid = ar.extra.ptr[usize(blk.a + i)]
+        cg_emit_stmt(inout cg, env, ar, sid, inout diag)
+        i += 1
+    }
+    if blk.c > 0 {
+        cg_emit_expr(inout cg, env, ar, blk.c, dest_off, inout diag)
+    }
+
+    cg.scope_depth -= 1
+    cg.vars_len = saved_vars
+    cg.stack_cur = saved_stack
+}
+
+fn cg_emit_stmt(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, sid: i32, diag: inout DiagBuf) {
+    let s = ar.ptr[usize(sid)]
+    if s.kind == NK_WITH() {
+        let saved = cg.stack_cur
+        let ename = ast_name(ar, sid)
+        let eff_id = ty_find_effect(env, ename)
+        let ee = env.effects[usize(eff_id)]
+        let vt_off = cg_alloc(inout cg, ee.ops_count * 8)
+        var hi: i32 = 0
+        while hi < ee.ops_count {
+            let hid = ar.extra.ptr[usize(s.a + hi)]
+            let hlbl = cg_find_fn_label(cg, ast_name(ar, hid))
+            cb_lea_label(inout cg.cb, REG_RAX(), hlbl)
+            cb_store(inout cg.cb, REG_RBP(), -vt_off + hi * 8, REG_RAX(), 8)
+            hi += 1
+        }
+        let evo = cg.ev_ctx_off
+        let saved_vt_off = cg_alloc(inout cg, 8)
+        // Save previous handler vtable pointer and install new one
+        cb_load(inout cg.cb, REG_R10(), REG_RBP(), -evo, 8, false)
+        cb_load(inout cg.cb, REG_RAX(), REG_R10(), eff_id * 8, 8, false)
+        cb_store(inout cg.cb, REG_RBP(), -saved_vt_off, REG_RAX(), 8)
+        cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -vt_off)
+        cb_store(inout cg.cb, REG_R10(), eff_id * 8, REG_RAX(), 8)
+
+        cg_emit_block(inout cg, env, ar, s.c, 0, inout diag)
+
+        // Restore previous handler vtable pointer on lexical exit
+        cb_load(inout cg.cb, REG_R10(), REG_RBP(), -evo, 8, false)
+        cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -saved_vt_off, 8, false)
+        cb_store(inout cg.cb, REG_R10(), eff_id * 8, REG_RAX(), 8)
+        cg.stack_cur = saved
+        return
+    }
+    if s.kind == NK_VAR() {
+        let tid = s.ty_id
+        let vname = ast_name(ar, sid)
+        let vreg = ra_reg_for(cg.ra, vname)
+        if vreg >= 0 {
+            let init_n = ar.ptr[usize(s.c)]
+            if init_n.kind == NK_INT() or init_n.kind == NK_BYTE() or init_n.kind == NK_BOOL() or (init_n.kind == NK_FLOAT() and tid != TID_F64()) {
+                cb_mov_ri64(inout cg.cb, vreg, init_n.int_val)
+            } else {
+                cg_emit_expr(inout cg, env, ar, s.c, 0, inout diag)
+                cb_mov_rr(inout cg.cb, vreg, REG_RAX())
+            }
+            cg_push_var(inout cg, vname, 0, tid, 0, vreg)
+            return
+        }
+        let off = cg_alloc(inout cg, cg_ty_size(env, tid))
+        if cg_is_agg(env, tid) {
+            cg_emit_expr(inout cg, env, ar, s.c, off, inout diag)
+        } else {
+            cg_emit_expr(inout cg, env, ar, s.c, 0, inout diag)
+            cb_store(inout cg.cb, REG_RBP(), -off, REG_RAX(), cg_ty_size(env, tid))
+        }
+        cg_push_var(inout cg, vname, off, tid, 0, -1)
+        return
+    }
+    if s.kind == NK_ASSIGN() {
+        let tid = ar.ptr[usize(s.a)].ty_id
+        let sz = cg_ty_size(env, tid)
+        let signed = cg_ty_signed(env, tid)
+        // Fast path: target is a register-allocated local variable
+        let treg = cg_var_reg_of_expr(cg, ar, s.a)
+        if treg >= 0 {
+            let rhs_n = ar.ptr[usize(s.c)]
+            if s.b == TK_EQ() {
+                if rhs_n.kind == NK_INT() or rhs_n.kind == NK_BYTE() or rhs_n.kind == NK_BOOL() or (rhs_n.kind == NK_FLOAT() and tid != TID_F64()) {
+                    cb_mov_ri64(inout cg.cb, treg, rhs_n.int_val)
+                } else {
+                    let rreg = cg_var_reg_of_expr(cg, ar, s.c)
+                    if rreg >= 0 {
+                        cb_mov_rr(inout cg.cb, treg, rreg)
+                    } else {
+                        cg_emit_expr(inout cg, env, ar, s.c, 0, inout diag)
+                        cb_mov_rr(inout cg.cb, treg, REG_RAX())
+                    }
+                }
+                return
+            }
+            // Fast compound op: r += imm / r += ry
+            if (rhs_n.kind == NK_INT() or rhs_n.kind == NK_BYTE()) and cg_fits_i32(rhs_n.int_val) {
+                let imm = i32(rhs_n.int_val)
+                if s.b == TK_PLUSEQ() { cb_add_ri(inout cg.cb, treg, imm); return }
+                if s.b == TK_MINUSEQ() { cb_sub_ri(inout cg.cb, treg, imm); return }
+                if s.b == TK_STAREQ() {
+                    let sh = cg_pow2_shift(rhs_n.int_val)
+                    if sh >= 0 { cb_shl_ri(inout cg.cb, treg, sh) } else { cb_imul_rri(inout cg.cb, treg, treg, imm) }
+                    return
+                }
+            }
+            let rreg = cg_var_reg_of_expr(cg, ar, s.c)
+            if rreg >= 0 {
+                if s.b == TK_PLUSEQ() { cb_add_rr(inout cg.cb, treg, rreg); return }
+                if s.b == TK_MINUSEQ() { cb_sub_rr(inout cg.cb, treg, rreg); return }
+                if s.b == TK_STAREQ() { cb_imul_rr(inout cg.cb, treg, rreg); return }
+            }
+            cg_emit_expr(inout cg, env, ar, s.c, 0, inout diag)
+            if s.b == TK_PLUSEQ() { cb_add_rr(inout cg.cb, treg, REG_RAX()) }
+            else if s.b == TK_MINUSEQ() { cb_sub_rr(inout cg.cb, treg, REG_RAX()) }
+            else if s.b == TK_STAREQ() { cb_imul_rr(inout cg.cb, treg, REG_RAX()) }
+            else if s.b == TK_SLASHEQ() {
+                cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+                cb_mov_rr(inout cg.cb, REG_RAX(), treg)
+                if signed { cb_cqo(inout cg.cb); cb_idiv_r(inout cg.cb, REG_RCX()) }
+                else { cb_mov_ri64(inout cg.cb, REG_RDX(), 0); cb_div_r(inout cg.cb, REG_RCX()) }
+                cb_mov_rr(inout cg.cb, treg, REG_RAX())
+            }
+            return
+        }
+        let saved = cg.stack_cur
+        if s.b == TK_EQ() {
+            if cg_is_agg(env, tid) {
+                let tmp = cg_alloc(inout cg, sz)
+                cg_emit_expr(inout cg, env, ar, s.c, tmp, inout diag)
+                cg_emit_addr(inout cg, env, ar, s.a, inout diag)
+                cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -tmp)
+                cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), sz)
+            } else {
+                cg_emit_expr(inout cg, env, ar, s.c, 0, inout diag)
+                let vtmp = cg_alloc(inout cg, 8)
+                cb_store(inout cg.cb, REG_RBP(), -vtmp, REG_RAX(), 8)
+                cg_emit_addr(inout cg, env, ar, s.a, inout diag)
+                cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -vtmp, 8, false)
+                cb_store(inout cg.cb, REG_RAX(), 0, REG_RCX(), sz)
+            }
+        } else {
+            cg_emit_addr(inout cg, env, ar, s.a, inout diag)
+            let atmp = cg_alloc(inout cg, 8)
+            cb_store(inout cg.cb, REG_RBP(), -atmp, REG_RAX(), 8)
+            cg_emit_expr(inout cg, env, ar, s.c, 0, inout diag)
+            cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+            cb_load(inout cg.cb, REG_R8(), REG_RBP(), -atmp, 8, false)
+            cb_load(inout cg.cb, REG_RAX(), REG_R8(), 0, sz, signed)
+            if s.b == TK_PLUSEQ() { cb_add_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+            else if s.b == TK_MINUSEQ() { cb_sub_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+            else if s.b == TK_STAREQ() { cb_imul_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+            else if s.b == TK_SLASHEQ() {
+                if signed {
+                    cb_cqo(inout cg.cb)
+                    cb_idiv_r(inout cg.cb, REG_RCX())
+                } else {
+                    cb_mov_ri64(inout cg.cb, REG_RDX(), 0)
+                    cb_div_r(inout cg.cb, REG_RCX())
+                }
+            } else if s.b == TK_PERCENTEQ() {
+                if signed {
+                    cb_cqo(inout cg.cb)
+                    cb_idiv_r(inout cg.cb, REG_RCX())
+                } else {
+                    cb_mov_ri64(inout cg.cb, REG_RDX(), 0)
+                    cb_div_r(inout cg.cb, REG_RCX())
+                }
+                cb_mov_rr(inout cg.cb, REG_RAX(), REG_RDX())
+            } else if s.b == TK_AMPEQ() { cb_and_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+            else if s.b == TK_PIPEEQ() { cb_or_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+            else if s.b == TK_CARETEQ() { cb_xor_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+            cb_store(inout cg.cb, REG_R8(), 0, REG_RAX(), sz)
+        }
+        cg.stack_cur = saved
+        return
+    }
+    if s.kind == NK_RETURN() {
+        let saved = cg.stack_cur
+        if s.a > 0 {
+            let rty = cg.cur_ret_ty
+            if cg_is_agg(env, rty) {
+                let rsz = cg_ty_size(env, rty)
+                let tmp = cg_alloc(inout cg, rsz)
+                cg_emit_expr(inout cg, env, ar, s.a, tmp, inout diag)
+                let sret_o = cg.sret_off
+                cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -sret_o, 8, false)
+                cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -tmp)
+                cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), rsz)
+            } else {
+                cg_emit_expr(inout cg, env, ar, s.a, 0, inout diag)
+            }
+        }
+        let epi = cg.epilogue
+        cb_jmp(inout cg.cb, epi)
+        cg.stack_cur = saved
+        return
+    }
+    if s.kind == NK_WHILE() {
+        let lbl_top = cb_new_label(inout cg.cb)
+        let lbl_end = cb_new_label(inout cg.cb)
+        intpool_push(inout cg.break_lbls, lbl_end)
+        intpool_push(inout cg.cont_lbls, lbl_top)
+
+        // LICM: hoist leading pure loop-invariant `let v = expr` bindings into callee-saved regs
+        let saved_vars = cg.vars_len
+        let saved_stack = cg.stack_cur
+        cg.scope_depth += 1
+        var hoisted = intpool_new(4)
+        let body_blk = ar.ptr[usize(s.b)]
+        var hi: i32 = 0
+        while hi < body_blk.b {
+            let bsid = ar.extra.ptr[usize(body_blk.a + hi)]
+            let bs = ar.ptr[usize(bsid)]
+            if bs.kind != NK_VAR() or bs.a != 0 { break }
+            let hname = ast_name(ar, bsid)
+            let hreg = ra_reg_for(cg.ra, hname)
+            if hreg >= 0 and cg_is_expr_invariant(cg, ar, bs.c, s.b) {
+                cg_emit_expr(inout cg, env, ar, bs.c, 0, inout diag)
+                cb_mov_rr(inout cg.cb, hreg, REG_RAX())
+                cg_push_var(inout cg, hname, 0, bs.ty_id, 0, hreg)
+                intpool_push(inout hoisted, bsid)
+            } else {
+                break
+            }
+            hi += 1
+        }
+        let skip_count = i32(hoisted.len)
+        mem_free(hoisted.ptr as *mut u8)
+
+        cb_bind_label(inout cg.cb, lbl_top)
+        let saved = cg.stack_cur
+        cg_emit_branch_false_ex(inout cg, env, ar, s.a, lbl_end, false, inout diag)
+        cg.stack_cur = saved
+
+        // Emit remaining loop body statements (skipping hoisted prefix)
+        let bsaved_vars = cg.vars_len
+        let bsaved_stack = cg.stack_cur
+        cg.scope_depth += 1
+        var bi = skip_count
+        while bi < body_blk.b {
+            let bsid = ar.extra.ptr[usize(body_blk.a + bi)]
+            cg_emit_stmt(inout cg, env, ar, bsid, inout diag)
+            bi += 1
+        }
+        if body_blk.c > 0 {
+            cg_emit_expr(inout cg, env, ar, body_blk.c, 0, inout diag)
+        }
+        cg.scope_depth -= 1
+        cg.vars_len = bsaved_vars
+        cg.stack_cur = bsaved_stack
+
+        cb_jmp(inout cg.cb, lbl_top)
+        cb_bind_label(inout cg.cb, lbl_end)
+        cg.scope_depth -= 1
+        cg.vars_len = saved_vars
+        cg.stack_cur = saved_stack
+        cg.break_lbls.len -= 1
+        cg.cont_lbls.len -= 1
+        return
+    }
+    if s.kind == NK_FOR() {
+        let lbl_top = cb_new_label(inout cg.cb)
+        let lbl_step = cb_new_label(inout cg.cb)
+        let lbl_end = cb_new_label(inout cg.cb)
+        intpool_push(inout cg.break_lbls, lbl_end)
+        intpool_push(inout cg.cont_lbls, lbl_step)
+        let saved_vars = cg.vars_len
+        let saved_stack = cg.stack_cur
+        cg.scope_depth += 1
+
+        let iter_n = ar.ptr[usize(s.a)]
+        if iter_n.kind == NK_RANGE() {
+            let etid = iter_n.ty_id
+            let esz = cg_ty_size(env, etid)
+            let esig = cg_ty_signed(env, etid)
+            let var_off = cg_alloc(inout cg, esz)
+            let end_tmp = cg_alloc(inout cg, 8)
+            cg_emit_expr(inout cg, env, ar, iter_n.a, 0, inout diag)
+            cb_store(inout cg.cb, REG_RBP(), -var_off, REG_RAX(), esz)
+            cg_emit_expr(inout cg, env, ar, iter_n.b, 0, inout diag)
+            cb_store(inout cg.cb, REG_RBP(), -end_tmp, REG_RAX(), 8)
+            cg_push_var(inout cg, ast_name(ar, sid), var_off, etid, 0, -1)
+
+            cb_bind_label(inout cg.cb, lbl_top)
+            cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -var_off, esz, esig)
+            cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -end_tmp, 8, esig)
+            cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX())
+            if esig { cb_jcc(inout cg.cb, CC_GE(), lbl_end) } else { cb_jcc(inout cg.cb, CC_AE(), lbl_end) }
+            cg_emit_block(inout cg, env, ar, s.b, 0, inout diag)
+            cb_bind_label(inout cg.cb, lbl_step)
+            cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -var_off, esz, esig)
+            cb_add_ri(inout cg.cb, REG_RAX(), 1)
+            cb_store(inout cg.cb, REG_RBP(), -var_off, REG_RAX(), esz)
+            cb_jmp(inout cg.cb, lbl_top)
+        } else {
+            let sl_tid = iter_n.ty_id
+            let etid = env.types[usize(sl_tid)].elem_or_sym
+            let esz = cg_ty_size(env, etid)
+            let esig = cg_ty_signed(env, etid)
+            let sl_tmp = cg_alloc(inout cg, 16)
+            let idx_tmp = cg_alloc(inout cg, 8)
+            let var_off = cg_alloc(inout cg, esz)
+            cg_emit_expr(inout cg, env, ar, s.a, sl_tmp, inout diag)
+            cb_mov_ri64(inout cg.cb, REG_RAX(), 0)
+            cb_store(inout cg.cb, REG_RBP(), -idx_tmp, REG_RAX(), 8)
+            cg_push_var(inout cg, ast_name(ar, sid), var_off, etid, 0, -1)
+
+            cb_bind_label(inout cg.cb, lbl_top)
+            cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -idx_tmp, 8, false)
+            cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -(sl_tmp - 8), 8, false)
+            cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX())
+            cb_jcc(inout cg.cb, CC_AE(), lbl_end)
+            cb_imul_rri(inout cg.cb, REG_RAX(), REG_RAX(), esz)
+            cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -sl_tmp, 8, false)
+            cb_add_rr(inout cg.cb, REG_RCX(), REG_RAX())
+            if cg_is_agg(env, etid) {
+                cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -var_off)
+                cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), esz)
+            } else {
+                cb_load(inout cg.cb, REG_RAX(), REG_RCX(), 0, esz, esig)
+                cb_store(inout cg.cb, REG_RBP(), -var_off, REG_RAX(), esz)
+            }
+            cg_emit_block(inout cg, env, ar, s.b, 0, inout diag)
+            cb_bind_label(inout cg.cb, lbl_step)
+            cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -idx_tmp, 8, false)
+            cb_add_ri(inout cg.cb, REG_RAX(), 1)
+            cb_store(inout cg.cb, REG_RBP(), -idx_tmp, REG_RAX(), 8)
+            cb_jmp(inout cg.cb, lbl_top)
+        }
+
+        cb_bind_label(inout cg.cb, lbl_end)
+        cg.scope_depth -= 1
+        cg.vars_len = saved_vars
+        cg.stack_cur = saved_stack
+        cg.break_lbls.len -= 1
+        cg.cont_lbls.len -= 1
+        return
+    }
+    if s.kind == NK_BREAK() {
+        let lbl = cg.break_lbls.ptr[cg.break_lbls.len - 1]
+        cb_jmp(inout cg.cb, lbl)
+        return
+    }
+    if s.kind == NK_CONTINUE() {
+        let lbl = cg.cont_lbls.ptr[cg.cont_lbls.len - 1]
+        cb_jmp(inout cg.cb, lbl)
+        return
+    }
+    if s.kind == NK_EXPR_STMT() {
+        let saved = cg.stack_cur
+        cg_emit_expr(inout cg, env, ar, s.a, 0, inout diag)
+        cg.stack_cur = saved
+        return
+    }
+}
+
+fn cg_emit_addr(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, eid: i32, diag: inout DiagBuf) {
+    let e = ar.ptr[usize(eid)]
+    if e.kind == NK_IDENT() {
+        let vi = cg_find_var(cg, ast_name(ar, eid))
+        if vi < 0 {
+            diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "codegen: unknown local for addr")
+            return
+        }
+        let v = cg.vars[usize(vi)]
+        if v.is_indirect != 0 {
+            cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -v.offset, 8, false)
+        } else {
+            cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -v.offset)
+        }
+        return
+    }
+    if e.kind == NK_UNARY() {
+        if e.a == TK_STAR() {
+            cg_emit_expr(inout cg, env, ar, e.b, 0, inout diag)
+            return
+        }
+        if e.a == TK_INOUT() or e.a == TK_SINK() {
+            cg_emit_addr(inout cg, env, ar, e.b, inout diag)
+            return
+        }
+    }
+    if e.kind == NK_FIELD_EXPR() {
+        var ot = ar.ptr[usize(e.a)].ty_id
+        if env.types[usize(ot)].kind == TY_PTR() {
+            cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
+            ot = env.types[usize(ot)].elem_or_sym
+        } else {
+            cg_emit_addr(inout cg, env, ar, e.a, inout diag)
+        }
+        let fname = ast_name(ar, eid)
+        var off: i32 = 0
+        if env.types[usize(ot)].kind == TY_SLICE() {
+            if bytes_eq(fname, "len") { off = 8 }
+        } else if env.types[usize(ot)].kind == TY_STRUCT() {
+            let sid = env.types[usize(ot)].elem_or_sym
+            let se = env.structs[usize(sid)]
+            let fi = cg_find_struct_field_idx(env, se, fname)
+            if fi >= 0 {
+                off = env.fields[usize(se.fields_start + fi)].offset
+            }
+        }
+        if off != 0 {
+            cb_add_ri(inout cg.cb, REG_RAX(), off)
+        }
+        return
+    }
+    if e.kind == NK_INDEX() {
+        let ot = ar.ptr[usize(e.a)].ty_id
+        let elem_tid = env.types[usize(ot)].elem_or_sym
+        let esz = cg_ty_size(env, elem_tid)
+        let ireg = cg_var_reg_of_expr(cg, ar, e.b)
+        if ireg >= 0 {
+            if env.types[usize(ot)].kind == TY_PTR() {
+                let preg = cg_var_reg_of_expr(cg, ar, e.a)
+                if preg >= 0 { cb_mov_rr(inout cg.cb, REG_RAX(), preg) }
+                else { cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag) }
+            } else {
+                let obj = ar.ptr[usize(e.a)]
+                if obj.kind == NK_IDENT() {
+                    let vi = cg_find_var(cg, ast_name(ar, e.a))
+                    let v = cg.vars[usize(vi)]
+                    if v.is_indirect != 0 {
+                        cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -v.offset, 8, false)
+                        cb_load(inout cg.cb, REG_RAX(), REG_RAX(), 0, 8, false)
+                    } else {
+                        cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -v.offset, 8, false)
+                    }
+                } else {
+                    let sl_tmp = cg_alloc(inout cg, 16)
+                    cg_emit_expr(inout cg, env, ar, e.a, sl_tmp, inout diag)
+                    cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -sl_tmp, 8, false)
+                }
+            }
+            if esz == 1 {
+                cb_add_rr(inout cg.cb, REG_RAX(), ireg)
+            } else {
+                let sh = cg_pow2_shift(u64(esz))
+                cb_mov_rr(inout cg.cb, REG_RCX(), ireg)
+                if sh > 0 { cb_shl_ri(inout cg.cb, REG_RCX(), sh) }
+                else if sh < 0 { cb_imul_rri(inout cg.cb, REG_RCX(), REG_RCX(), esz) }
+                cb_add_rr(inout cg.cb, REG_RAX(), REG_RCX())
+            }
+            return
+        }
+        cg_emit_expr(inout cg, env, ar, e.b, 0, inout diag)
+        let idx_tmp = cg_alloc(inout cg, 8)
+        cb_store(inout cg.cb, REG_RBP(), -idx_tmp, REG_RAX(), 8)
+        if env.types[usize(ot)].kind == TY_PTR() {
+            cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
+        } else {
+            let obj = ar.ptr[usize(e.a)]
+            if obj.kind == NK_IDENT() {
+                let vi = cg_find_var(cg, ast_name(ar, e.a))
+                let v = cg.vars[usize(vi)]
+                if v.is_indirect != 0 {
+                    cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -v.offset, 8, false)
+                    cb_load(inout cg.cb, REG_RAX(), REG_RAX(), 0, 8, false)
+                } else {
+                    cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -v.offset, 8, false)
+                }
+            } else {
+                let sl_tmp = cg_alloc(inout cg, 16)
+                cg_emit_expr(inout cg, env, ar, e.a, sl_tmp, inout diag)
+                cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -sl_tmp, 8, false)
+            }
+        }
+        cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -idx_tmp, 8, false)
+        let sh2 = cg_pow2_shift(u64(esz))
+        if sh2 > 0 { cb_shl_ri(inout cg.cb, REG_RCX(), sh2) }
+        else if sh2 < 0 { cb_imul_rri(inout cg.cb, REG_RCX(), REG_RCX(), esz) }
+        cb_add_rr(inout cg.cb, REG_RAX(), REG_RCX())
+        return
+    }
+    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "codegen: expression is not addressable")
+}
+
+fn cg_emit_expr(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, eid: i32, dest_off_in: i32, diag: inout DiagBuf) {
+    if eid <= 0 {
+        return
+    }
+    let e = ar.ptr[usize(eid)]
+    let tid = e.ty_id
+    var dest_off = dest_off_in
+    if dest_off == 0 and cg_is_agg(env, tid) {
+        dest_off = cg_alloc(inout cg, cg_ty_size(env, tid))
+    }
+
+    if e.kind == NK_INT() or e.kind == NK_BYTE() or e.kind == NK_BOOL() {
+        cb_mov_ri64(inout cg.cb, REG_RAX(), e.int_val)
+        return
+    }
+    if e.kind == NK_FLOAT() {
+        cb_mov_ri64(inout cg.cb, REG_RAX(), e.int_val)
+        if tid == TID_F64() {
+            cb_f32_to_f64_rax(inout cg.cb)
+        }
+        return
+    }
+    if e.kind == NK_STRING() {
+        let dec = cg_decode_string(ast_name(ar, eid))
+        let off = cg_add_rdata(inout cg, bytebuf_slice(dec))
+        let dlen = dec.len
+        mem_free(dec.ptr)
+        cb_lea_rdata(inout cg.cb, REG_RAX(), off)
+        cb_store(inout cg.cb, REG_RBP(), -dest_off, REG_RAX(), 8)
+        cb_mov_ri64(inout cg.cb, REG_RAX(), u64(dlen))
+        cb_store(inout cg.cb, REG_RBP(), -(dest_off - 8), REG_RAX(), 8)
+        return
+    }
+    if e.kind == NK_IDENT() {
+        let name = ast_name(ar, eid)
+        let vi = cg_find_var(cg, name)
+        if vi < 0 {
+            // Unqualified unit enum variant (use expression's resolved enum type first)
+            let vidx = ty_find_variant_for(env, name, tid)
+            let ve = env.variants[usize(vidx)]
+            cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -dest_off)
+            cg_zero_mem(inout cg.cb, REG_RAX(), cg_ty_size(env, tid))
+            cb_mov_ri64(inout cg.cb, REG_R10(), u64(ve.tag))
+            cb_store(inout cg.cb, REG_RAX(), 0, REG_R10(), 8)
+            return
+        }
+        let v = cg.vars[usize(vi)]
+        if v.reg >= 0 {
+            cb_mov_rr(inout cg.cb, REG_RAX(), v.reg)
+            return
+        }
+        if cg_is_agg(env, tid) {
+            if v.is_indirect != 0 {
+                cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -v.offset, 8, false)
+            } else {
+                cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -v.offset)
+            }
+            cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -dest_off)
+            cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), cg_ty_size(env, tid))
+            return
+        }
+        let sz = cg_ty_size(env, tid)
+        let sig = cg_ty_signed(env, tid)
+        if v.is_indirect != 0 {
+            cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -v.offset, 8, false)
+            cb_load(inout cg.cb, REG_RAX(), REG_RCX(), 0, sz, sig)
+        } else {
+            cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -v.offset, sz, sig)
+        }
+        return
+    }
+    if e.kind == NK_UNARY() {
+        if e.a == TK_MINUS() {
+            cg_emit_expr(inout cg, env, ar, e.b, 0, inout diag)
+            if tid == TID_F32() {
+                cb_mov_ri64(inout cg.cb, REG_RCX(), 0x80000000)
+                cb_xor_rr(inout cg.cb, REG_RAX(), REG_RCX())
+            } else if tid == TID_F64() {
+                cb_mov_ri64(inout cg.cb, REG_RCX(), 0x8000000000000000)
+                cb_xor_rr(inout cg.cb, REG_RAX(), REG_RCX())
+            } else {
+                cb_neg_r(inout cg.cb, REG_RAX())
+            }
+            return
+        }
+        if e.a == TK_NOT() {
+            cg_emit_expr(inout cg, env, ar, e.b, 0, inout diag)
+            cb_xor_ri(inout cg.cb, REG_RAX(), 1)
+            return
+        }
+        if e.a == TK_AMP() {
+            cg_emit_addr(inout cg, env, ar, e.b, inout diag)
+            return
+        }
+        if e.a == TK_STAR() {
+            cg_emit_expr(inout cg, env, ar, e.b, 0, inout diag)
+            if cg_is_agg(env, tid) {
+                cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+                cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -dest_off)
+                cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), cg_ty_size(env, tid))
+            } else {
+                cb_load(inout cg.cb, REG_RAX(), REG_RAX(), 0, cg_ty_size(env, tid), cg_ty_signed(env, tid))
+            }
+            return
+        }
+        cg_emit_expr(inout cg, env, ar, e.b, dest_off, inout diag)
+        return
+    }
+    if e.kind == NK_BINARY() {
+        let op = e.b
+        if op == TK_AND() {
+            let lbl_f = cb_new_label(inout cg.cb)
+            let lbl_end = cb_new_label(inout cg.cb)
+            cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
+            cb_test_rr(inout cg.cb, REG_RAX(), REG_RAX())
+            cb_jcc(inout cg.cb, CC_E(), lbl_f)
+            cg_emit_expr(inout cg, env, ar, e.c, 0, inout diag)
+            cb_test_rr(inout cg.cb, REG_RAX(), REG_RAX())
+            cb_setcc_rax(inout cg.cb, CC_NE())
+            cb_jmp(inout cg.cb, lbl_end)
+            cb_bind_label(inout cg.cb, lbl_f)
+            cb_mov_ri64(inout cg.cb, REG_RAX(), 0)
+            cb_bind_label(inout cg.cb, lbl_end)
+            return
+        }
+        if op == TK_OR() {
+            let lbl_t = cb_new_label(inout cg.cb)
+            let lbl_end = cb_new_label(inout cg.cb)
+            cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
+            cb_test_rr(inout cg.cb, REG_RAX(), REG_RAX())
+            cb_jcc(inout cg.cb, CC_NE(), lbl_t)
+            cg_emit_expr(inout cg, env, ar, e.c, 0, inout diag)
+            cb_test_rr(inout cg.cb, REG_RAX(), REG_RAX())
+            cb_setcc_rax(inout cg.cb, CC_NE())
+            cb_jmp(inout cg.cb, lbl_end)
+            cb_bind_label(inout cg.cb, lbl_t)
+            cb_mov_ri64(inout cg.cb, REG_RAX(), 1)
+            cb_bind_label(inout cg.cb, lbl_end)
+            return
+        }
+        // Scalar f32 / f64 arithmetic (+, -, *, /) and comparisons (vucomiss / vucomisd)
+        let l_tid = ar.ptr[usize(e.a)].ty_id
+        let r_tid = ar.ptr[usize(e.c)].ty_id
+        if l_tid == TID_F32() or r_tid == TID_F32() or l_tid == TID_F64() or r_tid == TID_F64() {
+            let is_f64 = l_tid == TID_F64() or r_tid == TID_F64()
+            let fsaved = cg.stack_cur
+            cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
+            if is_f64 and l_tid == TID_F32() { cb_f32_to_f64_rax(inout cg.cb) }
+            let fltmp = cg_alloc(inout cg, 8)
+            cb_store(inout cg.cb, REG_RBP(), -fltmp, REG_RAX(), 8)
+            cg_emit_expr(inout cg, env, ar, e.c, 0, inout diag)
+            if is_f64 and r_tid == TID_F32() { cb_f32_to_f64_rax(inout cg.cb) }
+            cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+            cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -fltmp, 8, false)
+            cg.stack_cur = fsaved
+            if op == TK_EQEQ() or op == TK_NOTEQ() or op == TK_LT() or op == TK_LTEQ() or op == TK_GT() or op == TK_GTEQ() {
+                if is_f64 { cb_f64_cmp_setcc(inout cg.cb, op) }
+                else { cb_f32_cmp_setcc(inout cg.cb, op) }
+            } else if is_f64 {
+                if op == TK_PLUS() { cb_f64_bin(inout cg.cb, 0x58) }
+                else if op == TK_MINUS() { cb_f64_bin(inout cg.cb, 0x5C) }
+                else if op == TK_STAR() { cb_f64_bin(inout cg.cb, 0x59) }
+                else if op == TK_SLASH() { cb_f64_bin(inout cg.cb, 0x5E) }
+            } else {
+                if op == TK_PLUS() { cb_f32_bin(inout cg.cb, 0x58) }
+                else if op == TK_MINUS() { cb_f32_bin(inout cg.cb, 0x5C) }
+                else if op == TK_STAR() { cb_f32_bin(inout cg.cb, 0x59) }
+                else if op == TK_SLASH() { cb_f32_bin(inout cg.cb, 0x5E) }
+            }
+            return
+        }
+        // Fast paths: immediate rhs or register-allocated rhs (zero temp spill!)
+        let rhs_n = ar.ptr[usize(e.c)]
+        let signed = cg_ty_signed(env, ar.ptr[usize(e.a)].ty_id)
+        if (rhs_n.kind == NK_INT() or rhs_n.kind == NK_BYTE() or rhs_n.kind == NK_BOOL()) and cg_fits_i32(rhs_n.int_val) {
+            let imm = i32(rhs_n.int_val)
+            if op == TK_PLUS() or op == TK_MINUS() or op == TK_AMP() or op == TK_PIPE() or op == TK_STAR() or op == TK_SHL() or op == TK_SHR() or (op >= TK_EQEQ() and op <= TK_GTEQ()) {
+                let lreg = cg_var_reg_of_expr(cg, ar, e.a)
+                if lreg >= 0 {
+                    cb_mov_rr(inout cg.cb, REG_RAX(), lreg)
+                } else {
+                    cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
+                }
+                if op == TK_PLUS() { cb_add_ri(inout cg.cb, REG_RAX(), imm); return }
+                if op == TK_MINUS() { cb_sub_ri(inout cg.cb, REG_RAX(), imm); return }
+                if op == TK_AMP() { cb_and_ri(inout cg.cb, REG_RAX(), imm); return }
+                if op == TK_PIPE() { cb_or_ri(inout cg.cb, REG_RAX(), imm); return }
+                if op == TK_STAR() {
+                    if rhs_n.int_val == 3 { cb_lea_mul_pow2_plus1(inout cg.cb, REG_RAX(), REG_RAX(), 1); return }
+                    if rhs_n.int_val == 5 { cb_lea_mul_pow2_plus1(inout cg.cb, REG_RAX(), REG_RAX(), 2); return }
+                    if rhs_n.int_val == 9 { cb_lea_mul_pow2_plus1(inout cg.cb, REG_RAX(), REG_RAX(), 3); return }
+                    let sh = cg_pow2_shift(rhs_n.int_val)
+                    if sh >= 0 { cb_shl_ri(inout cg.cb, REG_RAX(), sh) } else { cb_imul_rri(inout cg.cb, REG_RAX(), REG_RAX(), imm) }
+                    return
+                }
+                if op == TK_SHL() { cb_shl_ri(inout cg.cb, REG_RAX(), imm); return }
+                if op == TK_SHR() {
+                    if signed { cb_sar_ri(inout cg.cb, REG_RAX(), imm) } else { cb_shr_ri(inout cg.cb, REG_RAX(), imm) }
+                    return
+                }
+                cb_cmp_ri(inout cg.cb, REG_RAX(), imm)
+                cb_setcc_rax(inout cg.cb, cg_cmp_cc(op, signed))
+                return
+            }
+        }
+        let rreg = cg_var_reg_of_expr(cg, ar, e.c)
+        if rreg >= 0 and op != TK_SLASH() and op != TK_PERCENT() and op != TK_SHL() and op != TK_SHR() {
+            let lreg = cg_var_reg_of_expr(cg, ar, e.a)
+            if lreg >= 0 {
+                cb_mov_rr(inout cg.cb, REG_RAX(), lreg)
+            } else {
+                cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
+            }
+            if op == TK_PLUS() { cb_add_rr(inout cg.cb, REG_RAX(), rreg) }
+            else if op == TK_MINUS() { cb_sub_rr(inout cg.cb, REG_RAX(), rreg) }
+            else if op == TK_STAR() { cb_imul_rr(inout cg.cb, REG_RAX(), rreg) }
+            else if op == TK_AMP() { cb_and_rr(inout cg.cb, REG_RAX(), rreg) }
+            else if op == TK_PIPE() { cb_or_rr(inout cg.cb, REG_RAX(), rreg) }
+            else if op == TK_CARET() { cb_xor_rr(inout cg.cb, REG_RAX(), rreg) }
+            else {
+                cb_cmp_rr(inout cg.cb, REG_RAX(), rreg)
+                cb_setcc_rax(inout cg.cb, cg_cmp_cc(op, signed))
+            }
+            return
+        }
+        // Fast path: pure register/const RHS without nested calls — save LHS in R11 (zero stack spill!)
+        if op != TK_SLASH() and op != TK_PERCENT() and op != TK_SHL() and op != TK_SHR() and cg_is_simple_no_call(ar, e.c) {
+            let r_rhs = ar.ptr[usize(e.c)]
+            if r_rhs.kind == NK_BINARY() {
+                let rr1 = cg_var_reg_of_expr(cg, ar, r_rhs.a)
+                let rr2 = cg_var_reg_of_expr(cg, ar, r_rhs.c)
+                if rr1 >= 0 and rr2 >= 0 {
+                    cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
+                    cb_mov_rr(inout cg.cb, REG_R11(), REG_RAX())
+                    cb_mov_rr(inout cg.cb, REG_RAX(), rr1)
+                    if r_rhs.b == TK_PLUS() { cb_add_rr(inout cg.cb, REG_RAX(), rr2) }
+                    else if r_rhs.b == TK_MINUS() { cb_sub_rr(inout cg.cb, REG_RAX(), rr2) }
+                    else if r_rhs.b == TK_STAR() { cb_imul_rr(inout cg.cb, REG_RAX(), rr2) }
+                    else if r_rhs.b == TK_AMP() { cb_and_rr(inout cg.cb, REG_RAX(), rr2) }
+                    else if r_rhs.b == TK_PIPE() { cb_or_rr(inout cg.cb, REG_RAX(), rr2) }
+                    else if r_rhs.b == TK_CARET() { cb_xor_rr(inout cg.cb, REG_RAX(), rr2) }
+                    cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+                    cb_mov_rr(inout cg.cb, REG_RAX(), REG_R11())
+                    if op == TK_PLUS() { cb_add_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+                    else if op == TK_MINUS() { cb_sub_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+                    else if op == TK_STAR() { cb_imul_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+                    else if op == TK_AMP() { cb_and_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+                    else if op == TK_PIPE() { cb_or_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+                    else if op == TK_CARET() { cb_xor_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+                    else {
+                        cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX())
+                        cb_setcc_rax(inout cg.cb, cg_cmp_cc(op, signed))
+                    }
+                    return
+                }
+            }
+        }
+        let saved = cg.stack_cur
+        cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
+        let ltmp = cg_alloc(inout cg, 8)
+        cb_store(inout cg.cb, REG_RBP(), -ltmp, REG_RAX(), 8)
+        cg_emit_expr(inout cg, env, ar, e.c, 0, inout diag)
+        cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+        cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -ltmp, 8, false)
+        cg.stack_cur = saved
+        if op == TK_PLUS() { cb_add_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+        else if op == TK_MINUS() { cb_sub_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+        else if op == TK_STAR() { cb_imul_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+        else if op == TK_SLASH() {
+            if signed { cb_cqo(inout cg.cb); cb_idiv_r(inout cg.cb, REG_RCX()) }
+            else { cb_mov_ri64(inout cg.cb, REG_RDX(), 0); cb_div_r(inout cg.cb, REG_RCX()) }
+        } else if op == TK_PERCENT() {
+            if signed { cb_cqo(inout cg.cb); cb_idiv_r(inout cg.cb, REG_RCX()) }
+            else { cb_mov_ri64(inout cg.cb, REG_RDX(), 0); cb_div_r(inout cg.cb, REG_RCX()) }
+            cb_mov_rr(inout cg.cb, REG_RAX(), REG_RDX())
+        } else if op == TK_AMP() { cb_and_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+        else if op == TK_PIPE() { cb_or_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+        else if op == TK_CARET() { cb_xor_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
+        else if op == TK_SHL() { cb_shl_r_cl(inout cg.cb, REG_RAX()) }
+        else if op == TK_SHR() {
+            if signed { cb_sar_r_cl(inout cg.cb, REG_RAX()) } else { cb_shr_r_cl(inout cg.cb, REG_RAX()) }
+        } else if op == TK_EQEQ() { cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX()); cb_setcc_rax(inout cg.cb, CC_E()) }
+        else if op == TK_NOTEQ() { cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX()); cb_setcc_rax(inout cg.cb, CC_NE()) }
+        else if op == TK_LT() {
+            cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX())
+            if signed { cb_setcc_rax(inout cg.cb, CC_L()) } else { cb_setcc_rax(inout cg.cb, CC_B()) }
+        } else if op == TK_LTEQ() {
+            cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX())
+            if signed { cb_setcc_rax(inout cg.cb, CC_LE()) } else { cb_setcc_rax(inout cg.cb, CC_BE()) }
+        } else if op == TK_GT() {
+            cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX())
+            if signed { cb_setcc_rax(inout cg.cb, CC_G()) } else { cb_setcc_rax(inout cg.cb, CC_A()) }
+        } else if op == TK_GTEQ() {
+            cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX())
+            if signed { cb_setcc_rax(inout cg.cb, CC_GE()) } else { cb_setcc_rax(inout cg.cb, CC_AE()) }
+        }
+        return
+    }
+    if e.kind == NK_CAST() {
+        cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
+        let tkind = env.types[usize(tid)].kind
+        if tkind == TY_INT() {
+            cb_cast_rax(inout cg.cb, cg_ty_size(env, tid), cg_ty_signed(env, tid))
+        } else if tkind == TY_BOOL() {
+            cb_test_rr(inout cg.cb, REG_RAX(), REG_RAX())
+            cb_setcc_rax(inout cg.cb, CC_NE())
+        }
+        return
+    }
+    if e.kind == NK_CALL() {
+        cg_emit_call(inout cg, env, ar, eid, dest_off, inout diag)
+        return
+    }
+    if e.kind == NK_FIELD_EXPR() {
+        if cg_try_emit_fast_index_field(inout cg, env, ar, eid, inout diag) {
+            return
+        }
+        let obj = ar.ptr[usize(e.a)]
+        let fname = ast_name(ar, eid)
+        // Qualified unit enum variant: Enum.Unit
+        if obj.kind == NK_IDENT() and cg_find_var(cg, ast_name(ar, e.a)) < 0 {
+            let eidx = ty_find_enum(env, ast_name(ar, e.a))
+            if eidx >= 0 {
+                let ee = env.enums[usize(eidx)]
+                let vix = cg_find_enum_variant_idx(env, ee, fname)
+                cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -dest_off)
+                cg_zero_mem(inout cg.cb, REG_RAX(), cg_ty_size(env, tid))
+                cb_mov_ri64(inout cg.cb, REG_R10(), u64(vix))
+                cb_store(inout cg.cb, REG_RAX(), 0, REG_R10(), 8)
+                return
+            }
+        }
+        let saved = cg.stack_cur
+        var ot = obj.ty_id
+        if env.types[usize(ot)].kind == TY_PTR() {
+            ot = env.types[usize(ot)].elem_or_sym
+            cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
+            cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+        } else if cg_is_addressable(ar, e.a) {
+            cg_emit_addr(inout cg, env, ar, e.a, inout diag)
+            cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+        } else {
+            let btmp = cg_alloc(inout cg, cg_ty_size(env, ot))
+            cg_emit_expr(inout cg, env, ar, e.a, btmp, inout diag)
+            cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -btmp)
+        }
+        var foff: i32 = 0
+        if env.types[usize(ot)].kind == TY_SLICE() {
+            if bytes_eq(fname, "len") { foff = 8 }
+        } else if env.types[usize(ot)].kind == TY_STRUCT() {
+            let sid = env.types[usize(ot)].elem_or_sym
+            let se = env.structs[usize(sid)]
+            let fi = cg_find_struct_field_idx(env, se, fname)
+            if fi >= 0 {
+                foff = env.fields[usize(se.fields_start + fi)].offset
+            }
+        }
+        if foff != 0 {
+            cb_add_ri(inout cg.cb, REG_RCX(), foff)
+        }
+        if cg_is_agg(env, tid) {
+            cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -dest_off)
+            cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), cg_ty_size(env, tid))
+        } else {
+            cb_load(inout cg.cb, REG_RAX(), REG_RCX(), 0, cg_ty_size(env, tid), cg_ty_signed(env, tid))
+        }
+        cg.stack_cur = saved
+        return
+    }
+    if e.kind == NK_INDEX() {
+        if not cg_is_agg(env, tid) and cg_try_emit_fast_index_load(inout cg, env, ar, eid, inout diag) {
+            return
+        }
+        let saved = cg.stack_cur
+        cg_emit_addr(inout cg, env, ar, eid, inout diag)
+        if cg_is_agg(env, tid) {
+            cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+            cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -dest_off)
+            cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), cg_ty_size(env, tid))
+        } else {
+            cb_load(inout cg.cb, REG_RAX(), REG_RAX(), 0, cg_ty_size(env, tid), cg_ty_signed(env, tid))
+        }
+        cg.stack_cur = saved
+        return
+    }
+    if e.kind == NK_SLICE() {
+        let saved = cg.stack_cur
+        let ot = ar.ptr[usize(e.a)].ty_id
+        let elem_tid = env.types[usize(ot)].elem_or_sym
+        let esz = cg_ty_size(env, elem_tid)
+        var ptr_tmp: i32 = 0
+        if env.types[usize(ot)].kind == TY_PTR() {
+            cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
+            ptr_tmp = cg_alloc(inout cg, 8)
+            cb_store(inout cg.cb, REG_RBP(), -ptr_tmp, REG_RAX(), 8)
+        } else {
+            ptr_tmp = cg_alloc(inout cg, 16)
+            cg_emit_expr(inout cg, env, ar, e.a, ptr_tmp, inout diag)
+        }
+        let st_tmp = cg_alloc(inout cg, 8)
+        cg_emit_expr(inout cg, env, ar, e.b, 0, inout diag)
+        cb_store(inout cg.cb, REG_RBP(), -st_tmp, REG_RAX(), 8)
+        cg_emit_expr(inout cg, env, ar, e.c, 0, inout diag)
+        cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -st_tmp, 8, false)
+        cb_sub_rr(inout cg.cb, REG_RAX(), REG_RCX())
+        cb_store(inout cg.cb, REG_RBP(), -(dest_off - 8), REG_RAX(), 8)
+        cb_imul_rri(inout cg.cb, REG_RCX(), REG_RCX(), esz)
+        cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -ptr_tmp, 8, false)
+        cb_add_rr(inout cg.cb, REG_RAX(), REG_RCX())
+        cb_store(inout cg.cb, REG_RBP(), -dest_off, REG_RAX(), 8)
+        cg.stack_cur = saved
+        return
+    }
+    if e.kind == NK_STRUCT_LIT() {
+        let sid = env.types[usize(tid)].elem_or_sym
+        let se = env.structs[usize(sid)]
+        let ssz = cg_ty_size(env, tid)
+        cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -dest_off)
+        cg_zero_mem(inout cg.cb, REG_RAX(), ssz)
+        var fi: i32 = 0
+        while fi < e.b {
+            let fid = ar.extra.ptr[usize(e.a + fi)]
+            let fn_node = ar.ptr[usize(fid)]
+            let fidx = cg_find_struct_field_idx(env, se, ast_name(ar, fid))
+            let fe = env.fields[usize(se.fields_start + fidx)]
+            if cg_is_agg(env, fe.ty_id) {
+                let saved = cg.stack_cur
+                let fsz = cg_ty_size(env, fe.ty_id)
+                let tmp = cg_alloc(inout cg, fsz)
+                cg_emit_expr(inout cg, env, ar, fn_node.a, tmp, inout diag)
+                cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -dest_off + fe.offset)
+                cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -tmp)
+                cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), fsz)
+                cg.stack_cur = saved
+            } else {
+                cg_emit_expr(inout cg, env, ar, fn_node.a, 0, inout diag)
+                cb_store(inout cg.cb, REG_RBP(), -dest_off + fe.offset, REG_RAX(), cg_ty_size(env, fe.ty_id))
+            }
+            fi += 1
+        }
+        return
+    }
+    if e.kind == NK_BLOCK() {
+        cg_emit_block(inout cg, env, ar, eid, dest_off, inout diag)
+        return
+    }
+    if e.kind == NK_IF() {
+        let lbl_else = cb_new_label(inout cg.cb)
+        let lbl_end = cb_new_label(inout cg.cb)
+        cg_emit_branch_false(inout cg, env, ar, e.a, lbl_else, inout diag)
+        cg_emit_block(inout cg, env, ar, e.b, dest_off, inout diag)
+        cb_jmp(inout cg.cb, lbl_end)
+        cb_bind_label(inout cg.cb, lbl_else)
+        if e.c > 0 {
+            cg_emit_expr(inout cg, env, ar, e.c, dest_off, inout diag)
+        }
+        cb_bind_label(inout cg.cb, lbl_end)
+        return
+    }
+    if e.kind == NK_MATCH() {
+        cg_emit_match(inout cg, env, ar, eid, dest_off, inout diag)
+        return
+    }
+    if e.kind == NK_TRY() {
+        let saved = cg.stack_cur
+        let inner_ty = ar.ptr[usize(e.a)].ty_id
+        let inner_sz = cg_ty_size(env, inner_ty)
+        let tmp = cg_alloc(inout cg, inner_sz)
+        cg_emit_expr(inout cg, env, ar, e.a, tmp, inout diag)
+
+        let lbl_ok = cb_new_label(inout cg.cb)
+        cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -tmp, 8, false)
+        cb_test_rr(inout cg.cb, REG_RAX(), REG_RAX())
+        cb_jcc(inout cg.cb, CC_E(), lbl_ok)
+
+        // Propagate Err(e) / None early via sret buffer and jump to function epilogue
+        let sret_o = cg.sret_off
+        let ret_sz = cg_ty_size(env, cg.cur_ret_ty)
+        cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -sret_o, 8, false)
+        cg_zero_mem(inout cg.cb, REG_RAX(), ret_sz)
+        cb_mov_ri64(inout cg.cb, REG_R10(), 1)
+        cb_store(inout cg.cb, REG_RAX(), 0, REG_R10(), 8)
+        let ie = env.enums[usize(env.types[usize(inner_ty)].elem_or_sym)]
+        let v1 = env.variants[usize(ie.vars_start + 1)]
+        if v1.types_count == 1 {
+            let pay_ty = env.var_tys.ptr[usize(v1.types_start)]
+            let pay_sz = cg_ty_size(env, pay_ty)
+            cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -sret_o)
+            cb_load(inout cg.cb, REG_RAX(), REG_RAX(), 0, 8, false)
+            cb_lea_mem(inout cg.cb, REG_RAX(), REG_RAX(), 8)
+            cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -tmp + 8)
+            cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), pay_sz)
+        }
+        cb_jmp(inout cg.cb, cg.epilogue)
+
+        // Ok(val) / Some(val): extract payload from offset +8
+        cb_bind_label(inout cg.cb, lbl_ok)
+        if cg_is_agg(env, tid) {
+            cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -dest_off)
+            cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -tmp + 8)
+            cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), cg_ty_size(env, tid))
+        } else {
+            cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -tmp + 8, cg_ty_size(env, tid), cg_ty_signed(env, tid))
+        }
+        cg.stack_cur = saved
+        return
+    }
+}
+
+fn cg_emit_variant_ctor(
+    cg: inout Codegen,
+    env: let TypeEnv,
+    ar: let AstArena,
+    cid: i32,
+    ee: let EnumEntry,
+    ve: let VariantEntry,
+    dest_off: i32,
+    diag: inout DiagBuf,
+) {
+    let c = ar.ptr[usize(cid)]
+    cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -dest_off)
+    cg_zero_mem(inout cg.cb, REG_RAX(), cg_ty_size(env, ee.ty_id))
+    cb_mov_ri64(inout cg.cb, REG_R10(), u64(ve.tag))
+    cb_store(inout cg.cb, REG_RAX(), 0, REG_R10(), 8)
+    var i: i32 = 0
+    while i < c.c {
+        let aid = ar.extra.ptr[usize(c.b + i)]
+        let ax = ar.ptr[usize(aid)].b
+        let ftid = env.var_tys.ptr[usize(ve.types_start + i)]
+        let foff = cg_variant_field_offset(env, ve, i)
+        if cg_is_agg(env, ftid) {
+            let saved = cg.stack_cur
+            let fsz = cg_ty_size(env, ftid)
+            let tmp = cg_alloc(inout cg, fsz)
+            cg_emit_expr(inout cg, env, ar, ax, tmp, inout diag)
+            cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -dest_off + foff)
+            cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -tmp)
+            cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), fsz)
+            cg.stack_cur = saved
+        } else {
+            cg_emit_expr(inout cg, env, ar, ax, 0, inout diag)
+            cb_store(inout cg.cb, REG_RBP(), -dest_off + foff, REG_RAX(), cg_ty_size(env, ftid))
+        }
+        i += 1
+    }
+}
+
+fn cg_cmp_cc(op: i32, signed: bool) -> u8 {
+    if op == TK_EQEQ() { return CC_E() }
+    if op == TK_NOTEQ() { return CC_NE() }
+    if op == TK_LT() { if signed { return CC_L() } return CC_B() }
+    if op == TK_LTEQ() { if signed { return CC_LE() } return CC_BE() }
+    if op == TK_GT() { if signed { return CC_G() } return CC_A() }
+    if signed { return CC_GE() }
+    return CC_AE()
+}
+
+// Direct `nodes[cur].field` SIB load: eliminates temp spill & repeated address math
+fn cg_try_emit_fast_index_field(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, fid: i32, diag: inout DiagBuf) -> bool {
+    let f = ar.ptr[usize(fid)]
+    let tid = f.ty_id
+    if cg_is_agg(env, tid) { return false }
+    let idx_e = ar.ptr[usize(f.a)]
+    if idx_e.kind != NK_INDEX() { return false }
+    let ot = idx_e.ty_id
+    if env.types[usize(ot)].kind != TY_STRUCT() { return false }
+    let base_e = ar.ptr[usize(idx_e.a)]
+    if base_e.kind != NK_IDENT() { return false }
+    let ireg = cg_var_reg_of_expr(cg, ar, idx_e.b)
+    if ireg < 0 { return false }
+    let esz = cg_ty_size(env, ot)
+    let sh = cg_pow2_shift(u64(esz))
+    if sh < 0 { return false }
+
+    let sid = env.types[usize(ot)].elem_or_sym
+    let se = env.structs[usize(sid)]
+    let fi = cg_find_struct_field_idx(env, se, ast_name(ar, fid))
+    if fi < 0 { return false }
+    let foff = env.fields[usize(se.fields_start + fi)].offset
+
+    let vi = cg_find_var(cg, ast_name(ar, idx_e.a))
+    if vi < 0 { return false }
+    let v = cg.vars[usize(vi)]
+    var base_reg: i32 = -1
+    if env.types[usize(base_e.ty_id)].kind == TY_PTR() {
+        if v.reg >= 0 { base_reg = v.reg }
+        else { cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -v.offset, 8, false); base_reg = REG_RCX() }
+    } else if v.ptr_reg >= 0 {
+        base_reg = v.ptr_reg
+    } else {
+        return false
+    }
+    cb_mov_rr(inout cg.cb, REG_R10(), ireg)
+    if sh > 0 { cb_shl_ri(inout cg.cb, REG_R10(), sh) }
+    cb_load_sib(inout cg.cb, REG_RAX(), base_reg, REG_R10(), foff, cg_ty_size(env, tid), cg_ty_signed(env, tid))
+    return true
+}
+
+// Detect `idx + 1 < limit` so enclosing `and` knows a 2-byte word load at `[base + idx]` is in-bounds.
+fn cg_is_plus1_lt(ar: let AstArena, cond_id: i32) -> bool {
+    let e = ar.ptr[usize(cond_id)]
+    if e.kind != NK_BINARY() or e.b != TK_LT() { return false }
+    let lhs = ar.ptr[usize(e.a)]
+    if lhs.kind != NK_BINARY() or lhs.b != TK_PLUS() { return false }
+    let rn = ar.ptr[usize(lhs.c)]
+    return rn.kind == NK_INT() and rn.int_val == 1
+}
+
+// Match `raw[i] == c1 and raw[i + 1] == c2` and emit a single 16-bit unaligned word compare:
+//   movzx eax, word [r_base + r_idx]
+//   cmp   eax, (c1 | (c2 << 8))
+//   jcc   lbl
+fn cg_try_emit_pair_byte_jcc(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, and_id: i32, eq_cc: u8, lbl: i32) -> bool {
+    let e = ar.ptr[usize(and_id)]
+    if e.kind != NK_BINARY() or e.b != TK_AND() { return false }
+    let l = ar.ptr[usize(e.a)]
+    let r = ar.ptr[usize(e.c)]
+    if l.kind != NK_BINARY() or l.b != TK_EQEQ() { return false }
+    if r.kind != NK_BINARY() or r.b != TK_EQEQ() { return false }
+    let lidx = ar.ptr[usize(l.a)]
+    let ridx = ar.ptr[usize(r.a)]
+    let lc = ar.ptr[usize(l.c)]
+    let rc = ar.ptr[usize(r.c)]
+    if lidx.kind != NK_INDEX() or ridx.kind != NK_INDEX() { return false }
+    if lc.kind != NK_BYTE() and lc.kind != NK_INT() { return false }
+    if rc.kind != NK_BYTE() and rc.kind != NK_INT() { return false }
+    if lc.int_val > 255 or rc.int_val > 255 { return false }
+
+    let lbase = ar.ptr[usize(lidx.a)]
+    let rbase = ar.ptr[usize(ridx.a)]
+    if lbase.kind != NK_IDENT() or rbase.kind != NK_IDENT() { return false }
+    let bname = ast_name(ar, lidx.a)
+    if not bytes_eq(bname, ast_name(ar, ridx.a)) { return false }
+
+    let elem_tid = env.types[usize(lbase.ty_id)].elem_or_sym
+    if cg_ty_size(env, elem_tid) != 1 { return false }
+
+    // Check ridx.b is `lidx.b + 1`
+    let li = ar.ptr[usize(lidx.b)]
+    let ri = ar.ptr[usize(ridx.b)]
+    if li.kind != NK_IDENT() or ri.kind != NK_BINARY() or ri.b != TK_PLUS() { return false }
+    let r_one = ar.ptr[usize(ri.c)]
+    if r_one.kind != NK_INT() or r_one.int_val != 1 { return false }
+    let iname = ast_name(ar, lidx.b)
+    if ar.ptr[usize(ri.a)].kind != NK_IDENT() or not bytes_eq(iname, ast_name(ar, ri.a)) { return false }
+
+    let ireg = cg_var_reg_of_expr(cg, ar, lidx.b)
+    if ireg < 0 { return false }
+    let vi = cg_find_var(cg, bname)
+    if vi < 0 { return false }
+    let v = cg.vars[usize(vi)]
+    var base_reg: i32 = -1
+    if env.types[usize(lbase.ty_id)].kind == TY_PTR() {
+        if v.reg >= 0 { base_reg = v.reg }
+        else { cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -v.offset, 8, false); base_reg = REG_RCX() }
+    } else if v.ptr_reg >= 0 {
+        base_reg = v.ptr_reg
+    } else {
+        cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -v.offset, 8, false)
+        base_reg = REG_RCX()
+    }
+    let imm16 = i32(lc.int_val | (rc.int_val << 8))
+    cb_load_sib(inout cg.cb, REG_RAX(), base_reg, ireg, 0, 2, false)
+    cb_cmp_ri(inout cg.cb, REG_RAX(), imm16)
+    cb_jcc(inout cg.cb, eq_cc, lbl)
+    return true
+}
+
+// Fused conditional branch: jumps to `lbl_false` iff `cond_id` evaluates to false.
+// Handles `and`, `not (a and b)` (De Morgan!), `not (cmp)`, 16-bit pair-byte compare, and `cmp`.
+fn cg_emit_branch_false(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, cond_id: i32, lbl_false: i32, diag: inout DiagBuf) {
+    cg_emit_branch_false_ex(inout cg, env, ar, cond_id, lbl_false, false, inout diag)
+}
+
+fn cg_emit_branch_false_ex(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, cond_id: i32, lbl_false: i32, pair_safe: bool, diag: inout DiagBuf) {
+    let e = ar.ptr[usize(cond_id)]
+    if e.kind == NK_UNARY() and e.a == TK_NOT() {
+        cg_emit_branch_true_ex(inout cg, env, ar, e.b, lbl_false, pair_safe, inout diag)
+        return
+    }
+    if e.kind == NK_BINARY() {
+        let op = e.b
+        if op == TK_AND() {
+            if pair_safe and cg_try_emit_pair_byte_jcc(inout cg, env, ar, cond_id, CC_NE(), lbl_false) {
+                return
+            }
+            let rhs_safe = pair_safe or cg_is_plus1_lt(ar, e.a)
+            cg_emit_branch_false_ex(inout cg, env, ar, e.a, lbl_false, pair_safe, inout diag)
+            cg_emit_branch_false_ex(inout cg, env, ar, e.c, lbl_false, rhs_safe, inout diag)
+            return
+        }
+        if op == TK_EQEQ() or op == TK_NOTEQ() or op == TK_LT() or op == TK_LTEQ() or op == TK_GT() or op == TK_GTEQ() {
+            let lt_id = ar.ptr[usize(e.a)].ty_id
+            let rt_id = ar.ptr[usize(e.c)].ty_id
+            if lt_id != TID_F32() and rt_id != TID_F32() and lt_id != TID_F64() and rt_id != TID_F64() {
+                let signed = cg_ty_signed(env, lt_id)
+                let inv_cc = x64_cc_invert(cg_cmp_cc(op, signed))
+                cg_emit_cmp_jcc(inout cg, env, ar, e.a, e.c, inv_cc, lbl_false, diag_dummy_unused(), inout diag)
+                return
+            }
+        }
+    }
+    cg_emit_expr(inout cg, env, ar, cond_id, 0, inout diag)
+    cb_test_rr(inout cg.cb, REG_RAX(), REG_RAX())
+    cb_jcc(inout cg.cb, CC_E(), lbl_false)
+}
+
+// Fused conditional branch: jumps to `lbl_true` iff `cond_id` evaluates to true.
+fn cg_emit_branch_true_ex(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, cond_id: i32, lbl_true: i32, pair_safe: bool, diag: inout DiagBuf) {
+    let e = ar.ptr[usize(cond_id)]
+    if e.kind == NK_UNARY() and e.a == TK_NOT() {
+        cg_emit_branch_false_ex(inout cg, env, ar, e.b, lbl_true, pair_safe, inout diag)
+        return
+    }
+    if e.kind == NK_BINARY() {
+        let op = e.b
+        if op == TK_OR() {
+            cg_emit_branch_true_ex(inout cg, env, ar, e.a, lbl_true, pair_safe, inout diag)
+            cg_emit_branch_true_ex(inout cg, env, ar, e.c, lbl_true, pair_safe, inout diag)
+            return
+        }
+        if op == TK_AND() {
+            if pair_safe and cg_try_emit_pair_byte_jcc(inout cg, env, ar, cond_id, CC_E(), lbl_true) {
+                return
+            }
+            let rhs_safe = pair_safe or cg_is_plus1_lt(ar, e.a)
+            let lbl_skip = cb_new_label(inout cg.cb)
+            cg_emit_branch_false_ex(inout cg, env, ar, e.a, lbl_skip, pair_safe, inout diag)
+            cg_emit_branch_true_ex(inout cg, env, ar, e.c, lbl_true, rhs_safe, inout diag)
+            cb_bind_label(inout cg.cb, lbl_skip)
+            return
+        }
+        if op == TK_EQEQ() or op == TK_NOTEQ() or op == TK_LT() or op == TK_LTEQ() or op == TK_GT() or op == TK_GTEQ() {
+            let lt_id = ar.ptr[usize(e.a)].ty_id
+            let rt_id = ar.ptr[usize(e.c)].ty_id
+            if lt_id != TID_F32() and rt_id != TID_F32() and lt_id != TID_F64() and rt_id != TID_F64() {
+                let signed = cg_ty_signed(env, lt_id)
+                let cc = cg_cmp_cc(op, signed)
+                cg_emit_cmp_jcc(inout cg, env, ar, e.a, e.c, cc, lbl_true, 0, inout diag)
+                return
+            }
+        }
+    }
+    cg_emit_expr(inout cg, env, ar, cond_id, 0, inout diag)
+    cb_test_rr(inout cg.cb, REG_RAX(), REG_RAX())
+    cb_jcc(inout cg.cb, CC_NE(), lbl_true)
+}
+
+fn diag_dummy_unused() -> i32 { return 0 }
+
+fn cg_emit_cmp_jcc(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, lhs_id: i32, rhs_id: i32, cc: u8, lbl: i32, _unused: i32, diag: inout DiagBuf) {
+    let rhs_n = ar.ptr[usize(rhs_id)]
+    if (rhs_n.kind == NK_INT() or rhs_n.kind == NK_BYTE() or rhs_n.kind == NK_BOOL()) and cg_fits_i32(rhs_n.int_val) {
+        let lreg = cg_var_reg_of_expr(cg, ar, lhs_id)
+        if lreg >= 0 {
+            cb_cmp_ri(inout cg.cb, lreg, i32(rhs_n.int_val))
+        } else {
+            cg_emit_expr(inout cg, env, ar, lhs_id, 0, inout diag)
+            cb_cmp_ri(inout cg.cb, REG_RAX(), i32(rhs_n.int_val))
+        }
+        cb_jcc(inout cg.cb, cc, lbl)
+        return
+    }
+    let rreg = cg_var_reg_of_expr(cg, ar, rhs_id)
+    if rreg >= 0 {
+        let lreg = cg_var_reg_of_expr(cg, ar, lhs_id)
+        if lreg >= 0 {
+            cb_cmp_rr(inout cg.cb, lreg, rreg)
+        } else {
+            cg_emit_expr(inout cg, env, ar, lhs_id, 0, inout diag)
+            cb_cmp_rr(inout cg.cb, REG_RAX(), rreg)
+        }
+        cb_jcc(inout cg.cb, cc, lbl)
+        return
+    }
+    let saved = cg.stack_cur
+    cg_emit_expr(inout cg, env, ar, lhs_id, 0, inout diag)
+    let ltmp = cg_alloc(inout cg, 8)
+    cb_store(inout cg.cb, REG_RBP(), -ltmp, REG_RAX(), 8)
+    cg_emit_expr(inout cg, env, ar, rhs_id, 0, inout diag)
+    cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+    cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -ltmp, 8, false)
+    cg.stack_cur = saved
+    cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX())
+    cb_jcc(inout cg.cb, cc, lbl)
+}
+
+fn cg_emit_call(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, cid: i32, dest_off: i32, diag: inout DiagBuf) {
+    let c = ar.ptr[usize(cid)]
+    let callee = ar.ptr[usize(c.a)]
+
+    if callee.kind == NK_IDENT() {
+        let name = ast_name(ar, c.a)
+        // Primitive cast syntax: u32(x), i64(x), f32(x), etc.
+        let pid = ty_lookup_prim(name)
+        if pid >= 0 {
+            let aid = ar.extra.ptr[usize(c.b)]
+            let src_e = ar.ptr[usize(aid)].b
+            let src_tid = ar.ptr[usize(src_e)].ty_id
+            cg_emit_expr(inout cg, env, ar, src_e, 0, inout diag)
+            if pid == TID_F32() and env.types[usize(src_tid)].kind == TY_INT() {
+                cb_i64_to_f32_rax(inout cg.cb)
+            } else if pid == TID_F64() and env.types[usize(src_tid)].kind == TY_INT() {
+                cb_i64_to_f64_rax(inout cg.cb)
+            } else if pid == TID_F64() and src_tid == TID_F32() {
+                cb_f32_to_f64_rax(inout cg.cb)
+            } else if pid == TID_F32() and src_tid == TID_F64() {
+                cb_f64_to_f32_rax(inout cg.cb)
+            } else if src_tid == TID_F32() and env.types[usize(pid)].kind == TY_INT() {
+                cb_f32_to_i64_rax(inout cg.cb)
+                cb_cast_rax(inout cg.cb, cg_ty_size(env, pid), cg_ty_signed(env, pid))
+            } else if src_tid == TID_F64() and env.types[usize(pid)].kind == TY_INT() {
+                cb_f64_to_i64_rax(inout cg.cb)
+                cb_cast_rax(inout cg.cb, cg_ty_size(env, pid), cg_ty_signed(env, pid))
+            } else if env.types[usize(pid)].kind == TY_INT() {
+                cb_cast_rax(inout cg.cb, cg_ty_size(env, pid), cg_ty_signed(env, pid))
+            } else if env.types[usize(pid)].kind == TY_BOOL() {
+                cb_test_rr(inout cg.cb, REG_RAX(), REG_RAX())
+                cb_setcc_rax(inout cg.cb, CC_NE())
+            }
+            return
+        }
+        // Builtin: make_slice(ptr, len)
+        if bytes_eq(name, "make_slice") {
+            let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+            let a1 = ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b
+            cg_emit_expr(inout cg, env, ar, a0, 0, inout diag)
+            cb_store(inout cg.cb, REG_RBP(), -dest_off, REG_RAX(), 8)
+            cg_emit_expr(inout cg, env, ar, a1, 0, inout diag)
+            cb_store(inout cg.cb, REG_RBP(), -(dest_off - 8), REG_RAX(), 8)
+            return
+        }
+        // Native AVX2 256-bit SIMD builtins (direct VEX3 machine code on volatile ymm0..ymm3!)
+        if bytes_eq(name, "avx2_zeroupper") {
+            cb_vzeroupper(inout cg.cb)
+            return
+        }
+        if bytes_eq(name, "avx2_zero") {
+            let s0 = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b)].int_val)
+            cb_vpxor(inout cg.cb, s0, s0, s0)
+            return
+        }
+        if bytes_eq(name, "avx2_load_i32x8") {
+            let ptr_e = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+            let slot = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b)].int_val)
+            let preg = cg_var_reg_of_expr(cg, ar, ptr_e)
+            if preg >= 0 {
+                cb_vmovdqu_load(inout cg.cb, slot, preg)
+            } else {
+                cg_emit_expr(inout cg, env, ar, ptr_e, 0, inout diag)
+                cb_vmovdqu_load(inout cg.cb, slot, REG_RAX())
+            }
+            return
+        }
+        if bytes_eq(name, "avx2_store_i32x8") {
+            let ptr_e = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+            let slot = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b)].int_val)
+            let preg = cg_var_reg_of_expr(cg, ar, ptr_e)
+            if preg >= 0 {
+                cb_vmovdqu_store(inout cg.cb, preg, slot)
+            } else {
+                cg_emit_expr(inout cg, env, ar, ptr_e, 0, inout diag)
+                cb_vmovdqu_store(inout cg.cb, REG_RAX(), slot)
+            }
+            return
+        }
+        if bytes_eq(name, "avx2_splat_i32x8") {
+            let val_e = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+            let slot = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b)].int_val)
+            cg_emit_expr(inout cg, env, ar, val_e, 0, inout diag)
+            cb_vmovd_xr(inout cg.cb, slot, REG_RAX())
+            cb_vpbroadcastd(inout cg.cb, slot, slot)
+            return
+        }
+        if bytes_eq(name, "avx2_add_i32x8") or bytes_eq(name, "avx2_sub_i32x8") or bytes_eq(name, "avx2_mul_i32x8") or bytes_eq(name, "avx2_and_i32x8") or bytes_eq(name, "avx2_or_i32x8") or bytes_eq(name, "avx2_xor_i32x8") {
+            let dst = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b)].int_val)
+            let a = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b)].int_val)
+            let b = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b + 2)])].b)].int_val)
+            if bytes_eq(name, "avx2_add_i32x8") { cb_vpaddd(inout cg.cb, dst, a, b) }
+            else if bytes_eq(name, "avx2_sub_i32x8") { cb_vpsubd(inout cg.cb, dst, a, b) }
+            else if bytes_eq(name, "avx2_mul_i32x8") { cb_vpmulld(inout cg.cb, dst, a, b) }
+            else if bytes_eq(name, "avx2_and_i32x8") { cb_vpand(inout cg.cb, dst, a, b) }
+            else if bytes_eq(name, "avx2_or_i32x8") { cb_vpor(inout cg.cb, dst, a, b) }
+            else { cb_vpxor(inout cg.cb, dst, a, b) }
+            return
+        }
+        if bytes_eq(name, "avx2_hsum_i32x8") {
+            let slot = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b)].int_val)
+            cb_avx2_hsum_i32x8(inout cg.cb, slot)
+            return
+        }
+        if bytes_eq(name, "avx2_load_f32x8") {
+            let ptr_e = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+            let slot = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b)].int_val)
+            let preg = cg_var_reg_of_expr(cg, ar, ptr_e)
+            if preg >= 0 { cb_vmovups_load(inout cg.cb, slot, preg) }
+            else { cg_emit_expr(inout cg, env, ar, ptr_e, 0, inout diag); cb_vmovups_load(inout cg.cb, slot, REG_RAX()) }
+            return
+        }
+        if bytes_eq(name, "avx2_store_f32x8") {
+            let ptr_e = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+            let slot = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b)].int_val)
+            let preg = cg_var_reg_of_expr(cg, ar, ptr_e)
+            if preg >= 0 { cb_vmovups_store(inout cg.cb, preg, slot) }
+            else { cg_emit_expr(inout cg, env, ar, ptr_e, 0, inout diag); cb_vmovups_store(inout cg.cb, REG_RAX(), slot) }
+            return
+        }
+        if bytes_eq(name, "avx2_splat_f32x8_bits") {
+            let val_e = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+            let slot = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b)].int_val)
+            cg_emit_expr(inout cg, env, ar, val_e, 0, inout diag)
+            cb_vmovd_xr(inout cg.cb, slot, REG_RAX())
+            cb_vbroadcastss(inout cg.cb, slot, slot)
+            return
+        }
+        if bytes_eq(name, "avx2_add_f32x8") or bytes_eq(name, "avx2_mul_f32x8") or bytes_eq(name, "avx2_fma_f32x8") {
+            let dst = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b)].int_val)
+            let a = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b)].int_val)
+            let b = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b + 2)])].b)].int_val)
+            if bytes_eq(name, "avx2_add_f32x8") { cb_vaddps(inout cg.cb, dst, a, b) }
+            else if bytes_eq(name, "avx2_mul_f32x8") { cb_vmulps(inout cg.cb, dst, a, b) }
+            else { cb_vfmadd231ps(inout cg.cb, dst, a, b) }
+            return
+        }
+        if bytes_eq(name, "avx2_hsum_f32x8_i64") {
+            let slot = i32(ar.ptr[usize(ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b)].int_val)
+            cb_avx2_hsum_f32x8_i64(inout cg.cb, slot)
+            return
+        }
+        // Function call
+        let fn_idx = ty_find_fn(env, name)
+        if fn_idx >= 0 {
+            let fe = env.funcs[usize(fn_idx)]
+            let has_sret = cg_is_agg(env, fe.ret_ty_id)
+            let callee_has_ev = (fe.pad & 128) != 0 and not bytes_eq(fe.name, "main")
+            var total_slots = c.c
+            if has_sret { total_slots += 1 }
+            if callee_has_ev { total_slots += 1 }
+            if total_slots > cg.max_out_args { cg.max_out_args = total_slots }
+
+            let saved = cg.stack_cur
+            var tmps = intpool_new(8)
+            var i: i32 = 0
+            while i < c.c {
+                let pe = env.params[usize(fe.params_start + i)]
+                let aid = ar.extra.ptr[usize(c.b + i)]
+                let ax = ar.ptr[usize(aid)].b
+                let slot = cg_alloc(inout cg, 8)
+                intpool_push(inout tmps, slot)
+                if pe.mode == MODE_INOUT() {
+                    cg_emit_addr(inout cg, env, ar, ax, inout diag)
+                    cb_store(inout cg.cb, REG_RBP(), -slot, REG_RAX(), 8)
+                } else if cg_is_agg(env, pe.ty_id) {
+                    let atmp = cg_alloc(inout cg, cg_ty_size(env, pe.ty_id))
+                    cg_emit_expr(inout cg, env, ar, ax, atmp, inout diag)
+                    cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -atmp)
+                    cb_store(inout cg.cb, REG_RBP(), -slot, REG_RAX(), 8)
+                } else {
+                    cg_emit_expr(inout cg, env, ar, ax, 0, inout diag)
+                    cb_store(inout cg.cb, REG_RBP(), -slot, REG_RAX(), 8)
+                }
+                i += 1
+            }
+
+            var s_idx: i32 = 0
+            if has_sret {
+                cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -dest_off)
+                s_idx = 1
+            }
+            i = 0
+            while i < c.c {
+                let s = s_idx + i
+                let slot = tmps.ptr[usize(i)]
+                if s < 4 {
+                    cb_load(inout cg.cb, cg_arg_reg(s), REG_RBP(), -slot, 8, false)
+                } else {
+                    cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -slot, 8, false)
+                    cb_store_rsp(inout cg.cb, 0x20 + (s - 4) * 8, REG_RAX())
+                }
+                i += 1
+            }
+            if callee_has_ev {
+                let ev_slot = s_idx + c.c
+                let evo = cg.ev_ctx_off
+                if ev_slot < 4 {
+                    cb_load(inout cg.cb, cg_arg_reg(ev_slot), REG_RBP(), -evo, 8, false)
+                } else {
+                    cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -evo, 8, false)
+                    cb_store_rsp(inout cg.cb, 0x20 + (ev_slot - 4) * 8, REG_RAX())
+                }
+            }
+            mem_free(tmps.ptr as *mut u8)
+
+            if fe.is_extern != 0 {
+                // Microsoft x64 C ABI: mirror f32/f64 register args 0..3 into XMM0..XMM3
+                var xi: i32 = 0
+                while xi < c.c and s_idx + xi < 4 {
+                    let xpe = env.params[usize(fe.params_start + xi)]
+                    if xpe.ty_id == TID_F32() {
+                        cb_vmovd_xr(inout cg.cb, s_idx + xi, cg_arg_reg(s_idx + xi))
+                    } else if xpe.ty_id == TID_F64() {
+                        cb_vmovq_xr(inout cg.cb, s_idx + xi, cg_arg_reg(s_idx + xi))
+                    }
+                    xi += 1
+                }
+                cb_call_iat(inout cg.cb, pe_imp_add(inout cg.imp, ty_fn_dll(env, fn_idx), fe.name))
+                if fe.ret_ty_id == TID_F32() {
+                    cb_vmovd_rx(inout cg.cb, REG_RAX(), 0)
+                } else if fe.ret_ty_id == TID_F64() {
+                    cb_vmovq_rx(inout cg.cb, REG_RAX(), 0)
+                }
+            } else {
+                cb_call_label(inout cg.cb, cg_find_fn_label(cg, fe.name))
+            }
+            cg.stack_cur = saved
+            return
+        }
+        // Unqualified enum variant constructor (use call's resolved enum type first)
+        let vidx = ty_find_variant_for(env, name, c.ty_id)
+        if vidx >= 0 {
+            let ve = env.variants[usize(vidx)]
+            let ee = env.enums[usize(ve.enum_id)]
+            cg_emit_variant_ctor(inout cg, env, ar, cid, ee, ve, dest_off, inout diag)
+            return
+        }
+    }
+
+    // Algebraic effect operation dispatch via evidence vtable: Effect.op(args)
+    if c.pad > 0 {
+        let encoded = c.pad - 1
+        let eff_id = encoded & 255
+        let op_idx = (encoded / 256) & 255
+        let ee = env.effects[usize(eff_id)]
+        let op = env.eff_ops[usize(ee.ops_start + op_idx)]
+        let has_sret = cg_is_agg(env, op.ret_ty_id)
+        var total_slots = c.c
+        if has_sret { total_slots += 1 }
+        if total_slots > cg.max_out_args { cg.max_out_args = total_slots }
+
+        let saved = cg.stack_cur
+        var tmps = intpool_new(8)
+        var i: i32 = 0
+        while i < c.c {
+            let pe = env.params[usize(op.params_start + i)]
+            let aid = ar.extra.ptr[usize(c.b + i)]
+            let ax = ar.ptr[usize(aid)].b
+            let slot = cg_alloc(inout cg, 8)
+            intpool_push(inout tmps, slot)
+            if pe.mode == MODE_INOUT() {
+                cg_emit_addr(inout cg, env, ar, ax, inout diag)
+                cb_store(inout cg.cb, REG_RBP(), -slot, REG_RAX(), 8)
+            } else if cg_is_agg(env, pe.ty_id) {
+                let atmp = cg_alloc(inout cg, cg_ty_size(env, pe.ty_id))
+                cg_emit_expr(inout cg, env, ar, ax, atmp, inout diag)
+                cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -atmp)
+                cb_store(inout cg.cb, REG_RBP(), -slot, REG_RAX(), 8)
+            } else {
+                cg_emit_expr(inout cg, env, ar, ax, 0, inout diag)
+                cb_store(inout cg.cb, REG_RBP(), -slot, REG_RAX(), 8)
+            }
+            i += 1
+        }
+        let evo = cg.ev_ctx_off
+        let fn_ptr_slot = cg_alloc(inout cg, 8)
+        cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -evo, 8, false)
+        cb_load(inout cg.cb, REG_RAX(), REG_RAX(), eff_id * 8, 8, false)
+        cb_load(inout cg.cb, REG_RAX(), REG_RAX(), op_idx * 8, 8, false)
+        cb_store(inout cg.cb, REG_RBP(), -fn_ptr_slot, REG_RAX(), 8)
+
+        var s_idx: i32 = 0
+        if has_sret {
+            cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -dest_off)
+            s_idx = 1
+        }
+        i = 0
+        while i < c.c {
+            let s = s_idx + i
+            let slot = tmps.ptr[usize(i)]
+            if s < 4 {
+                cb_load(inout cg.cb, cg_arg_reg(s), REG_RBP(), -slot, 8, false)
+            } else {
+                cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -slot, 8, false)
+                cb_store_rsp(inout cg.cb, 0x20 + (s - 4) * 8, REG_RAX())
+            }
+            i += 1
+        }
+        mem_free(tmps.ptr as *mut u8)
+        cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -fn_ptr_slot, 8, false)
+        cb_call_reg(inout cg.cb, REG_RAX())
+        cg.stack_cur = saved
+        return
+    }
+
+    // Qualified enum variant constructor: Enum.Variant(args)
+    if callee.kind == NK_FIELD_EXPR() {
+        let eidx = ty_find_enum(env, ast_name(ar, callee.a))
+        if eidx >= 0 {
+            let ee = env.enums[usize(eidx)]
+            let vix = cg_find_enum_variant_idx(env, ee, ast_name(ar, c.a))
+            if vix >= 0 {
+                let ve = env.variants[usize(ee.vars_start + vix)]
+                cg_emit_variant_ctor(inout cg, env, ar, cid, ee, ve, dest_off, inout diag)
+                return
+            }
+        }
+    }
+    diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "codegen: unsupported call")
+}
+
+fn cg_emit_match(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, mid: i32, dest_off: i32, diag: inout DiagBuf) {
+    let m = ar.ptr[usize(mid)]
+    let st = ar.ptr[usize(m.a)].ty_id
+    let lbl_end = cb_new_label(inout cg.cb)
+    let saved = cg.stack_cur
+    var scrut_tmp: i32 = 0
+    if cg_is_agg(env, st) {
+        scrut_tmp = cg_alloc(inout cg, cg_ty_size(env, st))
+        cg_emit_expr(inout cg, env, ar, m.a, scrut_tmp, inout diag)
+    } else {
+        scrut_tmp = cg_alloc(inout cg, 8)
+        cg_emit_expr(inout cg, env, ar, m.a, 0, inout diag)
+        cb_store(inout cg.cb, REG_RBP(), -scrut_tmp, REG_RAX(), 8)
+    }
+
+    var ai: i32 = 0
+    while ai < m.c {
+        let aid = ar.extra.ptr[usize(m.b + ai)]
+        let arm = ar.ptr[usize(aid)]
+        let lbl_next = cb_new_label(inout cg.cb)
+        let saved_vars = cg.vars_len
+        let saved_arm_stack = cg.stack_cur
+        cg.scope_depth += 1
+
+        if arm.a == PAT_INT() or arm.a == PAT_BOOL() {
+            cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -scrut_tmp, 8, false)
+            cb_mov_ri64(inout cg.cb, REG_RCX(), arm.int_val)
+            cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX())
+            cb_jcc(inout cg.cb, CC_NE(), lbl_next)
+        } else if arm.a == PAT_VARIANT() {
+            let eidx = env.types[usize(st)].elem_or_sym
+            let ee = env.enums[usize(eidx)]
+            let vix = cg_find_enum_variant_idx(env, ee, ast_name(ar, aid))
+            let ve = env.variants[usize(ee.vars_start + vix)]
+            cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -scrut_tmp, 8, false)
+            cb_mov_ri64(inout cg.cb, REG_RCX(), u64(ve.tag))
+            cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX())
+            cb_jcc(inout cg.cb, CC_NE(), lbl_next)
+
+            var bi: i32 = 0
+            while bi < arm.c {
+                let bid = ar.extra.ptr[usize(arm.b + bi)]
+                let btid = env.var_tys.ptr[usize(ve.types_start + bi)]
+                let bsz = cg_ty_size(env, btid)
+                let boff = cg_alloc(inout cg, bsz)
+                let foff = cg_variant_field_offset(env, ve, bi)
+                if cg_is_agg(env, btid) {
+                    cb_lea_mem(inout cg.cb, REG_RAX(), REG_RBP(), -boff)
+                    cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -scrut_tmp + foff)
+                    cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), bsz)
+                } else {
+                    cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -scrut_tmp + foff, bsz, cg_ty_signed(env, btid))
+                    cb_store(inout cg.cb, REG_RBP(), -boff, REG_RAX(), bsz)
+                }
+                cg_push_var(inout cg, ast_name(ar, bid), boff, btid, 0, -1)
+                bi += 1
+            }
+        }
+        cg_emit_expr(inout cg, env, ar, arm.d, dest_off, inout diag)
+        cg.scope_depth -= 1
+        cg.vars_len = saved_vars
+        cg.stack_cur = saved_arm_stack
+        cb_jmp(inout cg.cb, lbl_end)
+        cb_bind_label(inout cg.cb, lbl_next)
+        ai += 1
+    }
+    cb_bind_label(inout cg.cb, lbl_end)
+    cg.stack_cur = saved
+}
