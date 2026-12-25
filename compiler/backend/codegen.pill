@@ -1241,6 +1241,10 @@ fn cg_emit_expr(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, eid: i32,
         return
     }
     if e.kind == NK_FLOAT() {
+        if tid == TID_F64() and e.name_len > 0 {
+            cb_mov_ri64(inout cg.cb, REG_RAX(), lex_parse_f64_bits(ast_name(ar, eid)))
+            return
+        }
         cb_mov_ri64(inout cg.cb, REG_RAX(), e.int_val)
         if tid == TID_F64() {
             cb_f32_to_f64_rax(inout cg.cb)
@@ -1524,9 +1528,24 @@ fn cg_emit_expr(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, eid: i32,
         return
     }
     if e.kind == NK_CAST() {
+        let src_tid = ar.ptr[usize(e.a)].ty_id
         cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
         let tkind = env.types[usize(tid)].kind
-        if tkind == TY_INT() {
+        if tid == TID_F32() and env.types[usize(src_tid)].kind == TY_INT() {
+            cb_i64_to_f32_rax(inout cg.cb)
+        } else if tid == TID_F64() and env.types[usize(src_tid)].kind == TY_INT() {
+            cb_i64_to_f64_rax(inout cg.cb)
+        } else if tid == TID_F64() and src_tid == TID_F32() {
+            cb_f32_to_f64_rax(inout cg.cb)
+        } else if tid == TID_F32() and src_tid == TID_F64() {
+            cb_f64_to_f32_rax(inout cg.cb)
+        } else if src_tid == TID_F32() and tkind == TY_INT() {
+            cb_f32_to_i64_rax(inout cg.cb)
+            cb_cast_rax(inout cg.cb, cg_ty_size(env, tid), cg_ty_signed(env, tid))
+        } else if src_tid == TID_F64() and tkind == TY_INT() {
+            cb_f64_to_i64_rax(inout cg.cb)
+            cb_cast_rax(inout cg.cb, cg_ty_size(env, tid), cg_ty_signed(env, tid))
+        } else if tkind == TY_INT() {
             cb_cast_rax(inout cg.cb, cg_ty_size(env, tid), cg_ty_signed(env, tid))
         } else if tkind == TY_BOOL() {
             cb_test_rr(inout cg.cb, REG_RAX(), REG_RAX())
@@ -2055,6 +2074,28 @@ fn cg_emit_call(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, cid: i32,
             cb_store(inout cg.cb, REG_RBP(), -dest_off, REG_RAX(), 8)
             cg_emit_expr(inout cg, env, ar, a1, 0, inout diag)
             cb_store(inout cg.cb, REG_RBP(), -(dest_off - 8), REG_RAX(), 8)
+            return
+        }
+        if bytes_eq(name, "popcnt_u64") or bytes_eq(name, "lzcnt_u64") or bytes_eq(name, "tzcnt_u64") {
+            let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+            cg_emit_expr(inout cg, env, ar, a0, 0, inout diag)
+            if bytes_eq(name, "popcnt_u64") { cb_popcnt_rr(inout cg.cb, REG_RAX(), REG_RAX()) }
+            else if bytes_eq(name, "lzcnt_u64") { cb_lzcnt_rr(inout cg.cb, REG_RAX(), REG_RAX()) }
+            else { cb_tzcnt_rr(inout cg.cb, REG_RAX(), REG_RAX()) }
+            return
+        }
+        if bytes_eq(name, "sqrt_f64") or bytes_eq(name, "sqrt_f32") {
+            let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+            cg_emit_expr(inout cg, env, ar, a0, 0, inout diag)
+            if bytes_eq(name, "sqrt_f32") {
+                cb_vmovd_xr(inout cg.cb, 0, REG_RAX())
+                cb_vsqrtss_rr(inout cg.cb, 0, 0)
+                cb_vmovd_rx(inout cg.cb, REG_RAX(), 0)
+            } else {
+                cb_vmovq_xr(inout cg.cb, 0, REG_RAX())
+                cb_vsqrtsd_rr(inout cg.cb, 0, 0)
+                cb_vmovq_rx(inout cg.cb, REG_RAX(), 0)
+            }
             return
         }
         // Native AVX2 256-bit SIMD builtins (direct VEX3 machine code on volatile ymm0..ymm3!)

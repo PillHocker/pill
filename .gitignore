@@ -24,6 +24,8 @@ pillc
 *.prof
 coverage.out
 *.log
+__pycache__/
+*.pyc
 
 # Environment & secrets
 .env

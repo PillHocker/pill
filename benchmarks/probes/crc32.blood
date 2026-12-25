@@ -1,0 +1,22 @@
+// benchmarks/probes/crc32.blood
+namespace app
+@inline(never)
+pub fn crc32_buf(tab: [u32], buf: [u8], seed: u32) -> u32 {
+    let c: u32 = seed ^ 0xFFFFFFFFu32
+    for x in buf { c = (c >> 8) ^ tab[((c ^ x.to_u32()) & 255u32).to_u64()] }
+    c ^ 0xFFFFFFFFu32
+}
+pub fn main() -> u8 {
+    let tab = Vec.with_capacity<u32>(256)
+    for i in 0..256u32 {
+        let c: u32 = i
+        for b in 0..8i32 { c = if (c & 1u32) != 0u32 { (c >> 1) ^ 0xEDB88320u32 } else { c >> 1 } }
+        tab.push(c)
+    }
+    let n: u64 = 1048576
+    let buf = Vec.with_capacity<u8>(n)
+    for j in 0..n { buf.push(((j * 131 + 17) & 255).to_u8()) }
+    let crc: u32 = 0
+    for r in 0..24u64 { crc = crc32_buf(tab.view_of()[0..256], buf.view_of()[0..n.black_box()], crc) }
+    (crc % 251u32).to_u8()
+}

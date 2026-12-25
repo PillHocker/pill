@@ -1,0 +1,25 @@
+// benchmarks/probes/sieve.blood
+namespace app
+@inline(never)
+pub fn sieve(mut p: Vec<u8>, n: u64) -> i64 {
+    for i in 0..n { p[i] = 1u8 }
+    let k: u64 = 2
+    while k * k < n {
+        if p[k] != 0u8 {
+            let j = k * k
+            while j < n { p[j] = 0u8; j += k }
+        }
+        k += 1
+    }
+    let c: i64 = 0
+    for i in 2..n { c += p[i].to_i64() }
+    c
+}
+pub fn main() -> u8 {
+    let n: u64 = 4000000
+    let p = Vec.with_capacity<u8>(n)
+    for i in 0..n { p.push(0u8) }
+    let t: i64 = 0
+    for r in 0..6u64 { t += sieve(mut p, n.black_box()) }
+    (t % 251).to_u8()
+}

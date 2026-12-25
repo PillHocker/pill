@@ -10,23 +10,30 @@ pub fn TY_STRUCT() -> i32 { return 5 }
 pub fn TY_ENUM() -> i32   { return 6 }
 pub fn TY_ERROR() -> i32  { return 7 }
 pub fn TY_FLOAT() -> i32  { return 8 }
+pub fn TY_VEC() -> i32    { return 9 }
 
 // Fixed primitive TypeId indices
-pub fn TID_VOID() -> i32  { return 0 }
-pub fn TID_BOOL() -> i32  { return 1 }
-pub fn TID_I8() -> i32    { return 2 }
-pub fn TID_I16() -> i32   { return 3 }
-pub fn TID_I32() -> i32   { return 4 }
-pub fn TID_I64() -> i32   { return 5 }
-pub fn TID_U8() -> i32    { return 6 }
-pub fn TID_U16() -> i32   { return 7 }
-pub fn TID_U32() -> i32   { return 8 }
-pub fn TID_U64() -> i32   { return 9 }
-pub fn TID_USIZE() -> i32 { return 10 }
-pub fn TID_ISIZE() -> i32 { return 11 }
-pub fn TID_ERROR() -> i32 { return 12 }
-pub fn TID_F32() -> i32   { return 13 }
-pub fn TID_F64() -> i32   { return 14 }
+pub fn TID_VOID() -> i32    { return 0 }
+pub fn TID_BOOL() -> i32    { return 1 }
+pub fn TID_I8() -> i32      { return 2 }
+pub fn TID_I16() -> i32     { return 3 }
+pub fn TID_I32() -> i32     { return 4 }
+pub fn TID_I64() -> i32     { return 5 }
+pub fn TID_U8() -> i32      { return 6 }
+pub fn TID_U16() -> i32     { return 7 }
+pub fn TID_U32() -> i32     { return 8 }
+pub fn TID_U64() -> i32     { return 9 }
+pub fn TID_USIZE() -> i32   { return 10 }
+pub fn TID_ISIZE() -> i32   { return 11 }
+pub fn TID_ERROR() -> i32   { return 12 }
+pub fn TID_F32() -> i32     { return 13 }
+pub fn TID_F64() -> i32     { return 14 }
+pub fn TID_V32I8() -> i32   { return 15 }
+pub fn TID_V16I16() -> i32  { return 16 }
+pub fn TID_V8I32() -> i32   { return 17 }
+pub fn TID_V4I64() -> i32   { return 18 }
+pub fn TID_V8F32() -> i32   { return 19 }
+pub fn TID_V4F64() -> i32   { return 20 }
 
 // sizeof(TypeEntry) = 24 bytes (6 * i32)
 pub struct TypeEntry {
@@ -160,6 +167,10 @@ pub struct TypeEnv {
     funcs_len: usize,
     funcs_cap: usize,
     fn_dlls: ArgList,
+    fn_hash: *mut i32,
+    fn_hash_cap: usize,
+    st_hash: *mut i32,
+    st_hash_cap: usize,
 
     locals: *mut LocalEntry,
     locals_len: usize,
@@ -221,6 +232,10 @@ pub fn ty_env_new() -> TypeEnv {
         funcs_len: 0,
         funcs_cap: 128,
         fn_dlls: ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 },
+        fn_hash: mem_alloc(usize(2048 * 4)) as *mut i32,
+        fn_hash_cap: 2048,
+        st_hash: mem_alloc(usize(512 * 4)) as *mut i32,
+        st_hash_cap: 512,
 
         locals: mem_alloc(usize(256 * 32)) as *mut LocalEntry,
         locals_len: 0,
@@ -248,6 +263,10 @@ pub fn ty_env_new() -> TypeEnv {
         loop_depth: 0,
         checked_fns: 0,
     }
+    var hz: usize = 0
+    while hz < env.fn_hash_cap { env.fn_hash[hz] = -1; hz += 1 }
+    hz = 0
+    while hz < env.st_hash_cap { env.st_hash[hz] = -1; hz += 1 }
     // Seed primitive types in exact TID_* order
     ty_add_type(inout env, TypeEntry { kind: TY_VOID(), size: 0, align: 1, signed_or_mut: 0, elem_or_sym: 0, pad: 0 })
     ty_add_type(inout env, TypeEntry { kind: TY_BOOL(), size: 1, align: 1, signed_or_mut: 0, elem_or_sym: 0, pad: 0 })
@@ -264,6 +283,13 @@ pub fn ty_env_new() -> TypeEnv {
     ty_add_type(inout env, TypeEntry { kind: TY_ERROR(), size: 0, align: 1, signed_or_mut: 0, elem_or_sym: 0, pad: 0 })
     ty_add_type(inout env, TypeEntry { kind: TY_FLOAT(), size: 4, align: 4, signed_or_mut: 1, elem_or_sym: 0, pad: 0 })
     ty_add_type(inout env, TypeEntry { kind: TY_FLOAT(), size: 8, align: 8, signed_or_mut: 1, elem_or_sym: 0, pad: 0 })
+    // 256-bit SIMD vector types (15..20)
+    ty_add_type(inout env, TypeEntry { kind: TY_VEC(), size: 32, align: 32, signed_or_mut: 32, elem_or_sym: TID_I8(), pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_VEC(), size: 32, align: 32, signed_or_mut: 16, elem_or_sym: TID_I16(), pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_VEC(), size: 32, align: 32, signed_or_mut: 8, elem_or_sym: TID_I32(), pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_VEC(), size: 32, align: 32, signed_or_mut: 4, elem_or_sym: TID_I64(), pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_VEC(), size: 32, align: 32, signed_or_mut: 8, elem_or_sym: TID_F32(), pad: 0 })
+    ty_add_type(inout env, TypeEntry { kind: TY_VEC(), size: 32, align: 32, signed_or_mut: 4, elem_or_sym: TID_F64(), pad: 0 })
     return env
 }
 
@@ -295,6 +321,80 @@ fn ty_add_field(env: inout TypeEnv, fe: FieldEntry) {
     env.fields_len += 1
 }
 
+fn ty_hash_name(s: [u8]) -> usize {
+    var h: u64 = 2166136261
+    var i: usize = 0
+    while i < s.len {
+        h = (h ^ u64(s[i])) * 16777619
+        i += 1
+    }
+    return usize(h)
+}
+
+fn ty_st_hash_insert(env: inout TypeEnv, id: i32) {
+    if (env.structs_len + 1) * 2 >= env.st_hash_cap {
+        let ncap = env.st_hash_cap * 2
+        let nh = mem_alloc(ncap * 4) as *mut i32
+        var z: usize = 0
+        while z < ncap { nh[z] = -1; z += 1 }
+        let mask = ncap - 1
+        var si: usize = 0
+        while si < env.structs_len {
+            let nm = env.structs[si].name
+            var slot = ty_hash_name(nm) & mask
+            while nh[slot] >= 0 {
+                if bytes_eq(env.structs[usize(nh[slot])].name, nm) { break }
+                slot = (slot + 1) & mask
+            }
+            if nh[slot] < 0 { nh[slot] = i32(si) }
+            si += 1
+        }
+        mem_free(env.st_hash as *mut u8)
+        env.st_hash = nh
+        env.st_hash_cap = ncap
+    }
+    let mask = env.st_hash_cap - 1
+    let nm = env.structs[usize(id)].name
+    var slot = ty_hash_name(nm) & mask
+    while env.st_hash[slot] >= 0 {
+        if bytes_eq(env.structs[usize(env.st_hash[slot])].name, nm) { return }
+        slot = (slot + 1) & mask
+    }
+    env.st_hash[slot] = id
+}
+
+fn ty_fn_hash_insert(env: inout TypeEnv, id: i32) {
+    if (env.funcs_len + 1) * 2 >= env.fn_hash_cap {
+        let ncap = env.fn_hash_cap * 2
+        let nh = mem_alloc(ncap * 4) as *mut i32
+        var z: usize = 0
+        while z < ncap { nh[z] = -1; z += 1 }
+        let mask = ncap - 1
+        var fi: usize = 0
+        while fi < env.funcs_len {
+            let nm = env.funcs[fi].name
+            var slot = ty_hash_name(nm) & mask
+            while nh[slot] >= 0 {
+                if bytes_eq(env.funcs[usize(nh[slot])].name, nm) { break }
+                slot = (slot + 1) & mask
+            }
+            if nh[slot] < 0 { nh[slot] = i32(fi) }
+            fi += 1
+        }
+        mem_free(env.fn_hash as *mut u8)
+        env.fn_hash = nh
+        env.fn_hash_cap = ncap
+    }
+    let mask = env.fn_hash_cap - 1
+    let nm = env.funcs[usize(id)].name
+    var slot = ty_hash_name(nm) & mask
+    while env.fn_hash[slot] >= 0 {
+        if bytes_eq(env.funcs[usize(env.fn_hash[slot])].name, nm) { return }
+        slot = (slot + 1) & mask
+    }
+    env.fn_hash[slot] = id
+}
+
 fn ty_add_struct(env: inout TypeEnv, se: StructEntry) -> i32 {
     if env.structs_len >= env.structs_cap {
         let ncap = env.structs_cap * 2
@@ -307,6 +407,7 @@ fn ty_add_struct(env: inout TypeEnv, se: StructEntry) -> i32 {
     let id = i32(env.structs_len)
     env.structs[env.structs_len] = se
     env.structs_len += 1
+    ty_st_hash_insert(inout env, id)
     return id
 }
 
@@ -366,6 +467,7 @@ fn ty_add_fn(env: inout TypeEnv, fe: FnEntry) -> i32 {
     env.funcs[env.funcs_len] = fe
     env.funcs_len += 1
     arglist_push(inout env.fn_dlls, "")
+    ty_fn_hash_insert(inout env, id)
     return id
 }
 
@@ -434,12 +536,13 @@ pub fn ty_lookup_prim(name: [u8]) -> i32 {
 }
 
 pub fn ty_find_struct(env: let TypeEnv, name: [u8]) -> i32 {
-    var i: usize = 0
-    while i < env.structs_len {
-        if bytes_eq(env.structs[i].name, name) {
-            return i32(i)
-        }
-        i += 1
+    let mask = env.st_hash_cap - 1
+    var slot = ty_hash_name(name) & mask
+    while true {
+        let idx = env.st_hash[slot]
+        if idx < 0 { return -1 }
+        if bytes_eq(env.structs[usize(idx)].name, name) { return idx }
+        slot = (slot + 1) & mask
     }
     return -1
 }
@@ -456,12 +559,13 @@ pub fn ty_find_enum(env: let TypeEnv, name: [u8]) -> i32 {
 }
 
 pub fn ty_find_fn(env: let TypeEnv, name: [u8]) -> i32 {
-    var i: usize = 0
-    while i < env.funcs_len {
-        if bytes_eq(env.funcs[i].name, name) {
-            return i32(i)
-        }
-        i += 1
+    let mask = env.fn_hash_cap - 1
+    var slot = ty_hash_name(name) & mask
+    while true {
+        let idx = env.fn_hash[slot]
+        if idx < 0 { return -1 }
+        if bytes_eq(env.funcs[usize(idx)].name, name) { return idx }
+        slot = (slot + 1) & mask
     }
     return -1
 }
@@ -796,6 +900,44 @@ fn ty_same(env: let TypeEnv, a: i32, b: i32) -> bool {
     return false
 }
 
+fn ty_is_untyped_float_expr(ar: let AstArena, eid: i32) -> bool {
+    if eid <= 0 {
+        return false
+    }
+    let n = ar.ptr[usize(eid)]
+    if n.kind == NK_FLOAT() {
+        return true
+    }
+    if n.kind == NK_UNARY() and n.a == TK_MINUS() {
+        return ty_is_untyped_float_expr(ar, n.b)
+    }
+    if n.kind == NK_BINARY() and (n.b == TK_PLUS() or n.b == TK_MINUS() or n.b == TK_STAR() or n.b == TK_SLASH()) {
+        return ty_is_untyped_float_expr(ar, n.a) and ty_is_untyped_float_expr(ar, n.c)
+    }
+    return false
+}
+
+fn ty_retype_float_expr(ar: inout AstArena, eid: i32, dst: i32) {
+    if eid <= 0 {
+        return
+    }
+    let n = ar.ptr[usize(eid)]
+    if n.kind == NK_FLOAT() {
+        ar.ptr[usize(eid)].ty_id = dst
+        return
+    }
+    if n.kind == NK_UNARY() and n.a == TK_MINUS() {
+        ar.ptr[usize(eid)].ty_id = dst
+        ty_retype_float_expr(inout ar, n.b, dst)
+        return
+    }
+    if n.kind == NK_BINARY() and (n.b == TK_PLUS() or n.b == TK_MINUS() or n.b == TK_STAR() or n.b == TK_SLASH()) {
+        ar.ptr[usize(eid)].ty_id = dst
+        ty_retype_float_expr(inout ar, n.a, dst)
+        ty_retype_float_expr(inout ar, n.c, dst)
+    }
+}
+
 fn ty_assignable(env: let TypeEnv, ar: inout AstArena, dst: i32, src_id: i32, src_ty: i32) -> bool {
     if ty_same(env, dst, src_ty) {
         return true
@@ -806,17 +948,9 @@ fn ty_assignable(env: let TypeEnv, ar: inout AstArena, dst: i32, src_id: i32, sr
         ar.ptr[usize(src_id)].ty_id = dst
         return true
     }
-    if sn.kind == NK_FLOAT() and dt.kind == TY_FLOAT() {
-        ar.ptr[usize(src_id)].ty_id = dst
+    if dt.kind == TY_FLOAT() and ty_is_untyped_float_expr(ar, src_id) {
+        ty_retype_float_expr(inout ar, src_id, dst)
         return true
-    }
-    if sn.kind == NK_UNARY() and sn.a == TK_MINUS() and dt.kind == TY_FLOAT() {
-        let inner = ar.ptr[usize(sn.b)]
-        if inner.kind == NK_FLOAT() {
-            ar.ptr[usize(sn.b)].ty_id = dst
-            ar.ptr[usize(src_id)].ty_id = dst
-            return true
-        }
     }
     if sn.kind == NK_UNARY() and sn.a == TK_MINUS() and dt.kind == TY_INT() {
         let inner = ar.ptr[usize(sn.b)]
@@ -1704,9 +1838,9 @@ fn check_expr(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: i32, d
     } else if e.kind == NK_BYTE() {
         res = TID_U8()
     } else if e.kind == NK_FLOAT() {
-        res = TID_F32()
-        if expected == TID_F64() {
-            res = TID_F64()
+        res = TID_F64()
+        if expected == TID_F32() {
+            res = TID_F32()
         }
     } else if e.kind == NK_BOOL() {
         res = TID_BOOL()
@@ -1747,7 +1881,7 @@ fn check_expr(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: i32, d
         }
     } else if e.kind == NK_BINARY() {
         var lexp: i32 = -1
-        if expected >= 0 and env.types[usize(expected)].kind == TY_INT() {
+        if expected >= 0 and (env.types[usize(expected)].kind == TY_INT() or env.types[usize(expected)].kind == TY_FLOAT()) {
             if e.b != TK_EQEQ() and e.b != TK_NOTEQ() and e.b != TK_LT() and e.b != TK_LTEQ() and e.b != TK_GT() and e.b != TK_GTEQ() and e.b != TK_AND() and e.b != TK_OR() {
                 lexp = expected
             }
@@ -1760,13 +1894,13 @@ fn check_expr(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: i32, d
             rexp = TID_BOOL()
         }
         var rt = check_expr(inout env, inout ar, e.c, rexp, inout diag)
-        if ar.ptr[usize(e.a)].kind == NK_FLOAT() and rt == TID_F64() {
-            ar.ptr[usize(e.a)].ty_id = TID_F64()
-            lt = TID_F64()
+        if ty_is_untyped_float_expr(ar, e.a) and rt >= 0 and env.types[usize(rt)].kind == TY_FLOAT() {
+            ty_retype_float_expr(inout ar, e.a, rt)
+            lt = rt
         }
-        if ar.ptr[usize(e.c)].kind == NK_FLOAT() and lt == TID_F64() {
-            ar.ptr[usize(e.c)].ty_id = TID_F64()
-            rt = TID_F64()
+        if ty_is_untyped_float_expr(ar, e.c) and lt >= 0 and env.types[usize(lt)].kind == TY_FLOAT() {
+            ty_retype_float_expr(inout ar, e.c, lt)
+            rt = lt
         }
         if ar.ptr[usize(e.a)].kind == NK_INT() and rt >= 0 and env.types[usize(rt)].kind == TY_INT() {
             ar.ptr[usize(e.a)].ty_id = rt
@@ -1785,8 +1919,12 @@ fn check_expr(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: i32, d
             }
         }
     } else if e.kind == NK_CAST() {
-        let _ot = check_expr(inout env, inout ar, e.a, -1, inout diag)
         res = ty_resolve_ref(inout env, ar, e.b, inout diag)
+        var cexp: i32 = -1
+        if (res == TID_F32() or res == TID_F64()) and ty_is_untyped_float_expr(ar, e.a) {
+            cexp = res
+        }
+        let _ot = check_expr(inout env, inout ar, e.a, cexp, inout diag)
     } else if e.kind == NK_CALL() {
         res = check_call(inout env, inout ar, eid, expected, inout diag)
     } else if e.kind == NK_TRY() {
@@ -2140,7 +2278,11 @@ fn check_call(env: inout TypeEnv, ar: inout AstArena, cid: i32, expected: i32, d
             while ai < c.c {
                 let aid = ar.extra.ptr[usize(c.b + ai)]
                 let aexpr = ar.ptr[usize(aid)].b
-                let _at = check_expr(inout env, inout ar, aexpr, -1, inout diag)
+                var pexp: i32 = -1
+                if (pid == TID_F32() or pid == TID_F64()) and ty_is_untyped_float_expr(ar, aexpr) {
+                    pexp = pid
+                }
+                let _at = check_expr(inout env, inout ar, aexpr, pexp, inout diag)
                 ai += 1
             }
             return pid
@@ -2181,6 +2323,26 @@ fn check_call(env: inout TypeEnv, ar: inout AstArena, cid: i32, expected: i32, d
                 sai += 1
             }
             return TID_I64()
+        }
+        if bytes_eq(name, "popcnt_u64") or bytes_eq(name, "lzcnt_u64") or bytes_eq(name, "tzcnt_u64") {
+            if c.c != 1 {
+                diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "bit-count builtin expects 1 argument")
+                return TID_ERROR()
+            }
+            let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+            let _at = check_expr(inout env, inout ar, a0, TID_U64(), inout diag)
+            return TID_U64()
+        }
+        if bytes_eq(name, "sqrt_f64") or bytes_eq(name, "sqrt_f32") {
+            if c.c != 1 {
+                diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "sqrt builtin expects 1 argument")
+                return TID_ERROR()
+            }
+            var ft = TID_F64()
+            if bytes_eq(name, "sqrt_f32") { ft = TID_F32() }
+            let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+            let _at = check_expr(inout env, inout ar, a0, ft, inout diag)
+            return ft
         }
         // User or extern function
         let fid = ty_find_fn(env, name)

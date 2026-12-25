@@ -1,0 +1,46 @@
+// benchmarks/probes/nbody.blood
+namespace app
+@inline(never)
+pub fn step(mut px: Vec<f64>, mut py: Vec<f64>, mut vx: Vec<f64>, mut vy: Vec<f64>, n: u64, dt: f64) {
+    for i in 0..n {
+        let xi = px[i]
+        let yi = py[i]
+        let fx: f64 = 0.0
+        let fy: f64 = 0.0
+        for j in 0..n {
+            if j != i {
+                let dx = px[j] - xi
+                let dy = py[j] - yi
+                let d2 = dx * dx + dy * dy + 0.01
+                let inv = 1.0 / (d2 * d2)
+                fx = fx + dx * inv
+                fy = fy + dy * inv
+            }
+        }
+        vx[i] = vx[i] + fx * dt
+        vy[i] = vy[i] + fy * dt
+    }
+    for i in 0..n {
+        px[i] = px[i] + vx[i] * dt
+        py[i] = py[i] + vy[i] * dt
+    }
+}
+pub fn main() -> u8 {
+    let n: u64 = 32
+    let px = Vec.with_capacity<f64>(n)
+    let py = Vec.with_capacity<f64>(n)
+    let vx = Vec.with_capacity<f64>(n)
+    let vy = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        px.push(i.to_f64() * 0.5 - 4.0)
+        py.push(((i * 5) & 15).to_f64() * 0.25 - 2.0)
+        vx.push(0.0)
+        vy.push(0.0)
+    }
+    for s in 0..2500u64 {
+        step(mut px, mut py, mut vx, mut vy, n.black_box(), 0.001)
+    }
+    let e: f64 = 0.0
+    for i in 0..n { e = e + px[i] * px[i] + py[i] * py[i] }
+    ((e * 100.0).to_i64() % 251).to_u8()
+}

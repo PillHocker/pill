@@ -1,0 +1,43 @@
+// benchmarks/probes/hashmap.pill: open-addressing hash table insert/update/lookup
+extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u64
+
+fn main() -> i32 {
+    let cap: usize = 65536
+    let mask: u64 = 65535
+    let keys = mmap(0, u64(cap * 8), 3, 34, -1, 0)
+    let vals = mmap(0, u64(cap * 8), 3, 34, -1, 0)
+    var i: usize = 0
+    while i < cap { keys[i] = 0; vals[i] = 0; i += 1 }
+
+    var x: u64 = 0x9e3779b97f4a7c15
+    var k: i64 = 0
+    while k < 300000 {
+        x = (x * 6364136223846793005) + 1442695040888963407
+        let key = ((x >> 16) & 32767) + 1
+        let h = ((key * 11400714819323198485) >> 48) & mask
+        var idx = usize(h)
+        while keys[idx] != 0 and keys[idx] != key {
+            idx = (idx + 1) & usize(mask)
+        }
+        keys[idx] = key
+        vals[idx] = vals[idx] + (key & 255) + 1
+        k += 1
+    }
+
+    var acc: u64 = 0
+    k = 0
+    while k < 300000 {
+        x = (x * 6364136223846793005) + 1442695040888963407
+        let key = ((x >> 16) & 32767) + 1
+        let h = ((key * 11400714819323198485) >> 48) & mask
+        var idx = usize(h)
+        while keys[idx] != 0 and keys[idx] != key {
+            idx = (idx + 1) & usize(mask)
+        }
+        if keys[idx] == key {
+            acc = acc + vals[idx]
+        }
+        k += 1
+    }
+    return i32(acc % 251)
+}

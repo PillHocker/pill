@@ -1,17 +1,20 @@
-# Pill vs Blood vs GCC vs Clang vs Go on Linux (WSL).
+# Pill vs Blood vs GCC vs Clang vs Go (and Rust if installed) on Linux (WSL).
 # Builds pillc, cross-compiles the Pill sources, then builds and times everything in WSL.
 #   benchmarks\linux\run.ps1               print results
 #   benchmarks\linux\run.ps1 -UpdateHtml   also rewrite benchmarks\blood_vs_pill.html and benchmarks\results\linux.json
-# WSL needs gcc, clang, go, python3 and blood (on PATH or in ~/.blood/bin).
+#   benchmarks\linux\run.ps1 -IncludeHidden also measure wears\hidden_bench (prints aggregate total only)
+# WSL needs gcc, clang, go, python3 and blood (on PATH or in ~/.blood/bin); rustc is used if present.
 param(
     [string]$PillcExe = "",
     [string]$Distro = "",
     [int]$Runs = 20,
-    [switch]$UpdateHtml
+    [switch]$UpdateHtml,
+    [switch]$IncludeHidden
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $tmp = Join-Path $env:TEMP "pill_linux_bench"
+if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
 New-Item -ItemType Directory -Force $tmp | Out-Null
 
 if ($PillcExe -eq "") {
@@ -35,6 +38,16 @@ foreach ($src in Get-ChildItem (Join-Path $probes "*.pill")) {
     if ($LASTEXITCODE -ne 0) { throw "pillc failed on $($src.Name)" }
 }
 
+$hidden = Join-Path $root "wears\hidden_bench"
+$useHidden = $IncludeHidden -and (Test-Path $hidden)
+if ($useHidden) {
+    New-Item -ItemType Directory -Force (Join-Path $tmp "hidden") | Out-Null
+    foreach ($src in Get-ChildItem (Join-Path $hidden "*.pill")) {
+        & $PillcExe build --target linux $src.FullName -o (Join-Path $tmp "hidden\$($src.BaseName).pill.elf")
+        if ($LASTEXITCODE -ne 0) { throw "pillc failed on hidden $($src.Name)" }
+    }
+}
+
 $wsl = @()
 if ($Distro -ne "") { $wsl += @("-d", $Distro) }
 function ConvertTo-WslPath([string]$path) {
@@ -43,6 +56,9 @@ function ConvertTo-WslPath([string]$path) {
     return "$out".Trim()
 }
 $benchArgs = @("--pill-dir", (ConvertTo-WslPath $tmp), "--runs", $Runs, "--probe-src", (ConvertTo-WslPath $probes))
+if ($useHidden) {
+    $benchArgs += @("--hidden-src", (ConvertTo-WslPath $hidden))
+}
 if ($UpdateHtml) {
     $results = Join-Path $root "benchmarks\results"
     New-Item -ItemType Directory -Force $results | Out-Null

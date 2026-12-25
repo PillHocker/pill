@@ -2,6 +2,7 @@
 import argparse
 import html
 import json
+import math
 import os
 import random
 import re
@@ -33,9 +34,11 @@ LANGS = {
     "gcc": "GCC",
     "clang": "Clang",
     "go": "Go",
+    "rust": "Rust",
 }
 BENCHES = ["empty", *SUITE, *ALTERED]
 C_FLAGS = ["-O3", "-march=native", "-ffp-contract=off"]
+RUST_FLAGS = ["-C", "opt-level=3", "-C", "target-cpu=native"]
 
 
 def run(cmd, cwd=None):
@@ -52,44 +55,82 @@ def find_blood():
     return path
 
 
-def build_one(b, src, pill_dir, out, blood):
+def find_rustc():
+    path = shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc")
+    if os.access(path, os.X_OK):
+        return path
+    return None
+
+
+def build_blood(blood, code, out_exe, pkg_dir):
+    (pkg_dir / "src").mkdir(parents=True)
+    (pkg_dir / "package.blood").write_text('Package { name: "app", entry: "app.main" }\n')
+    (pkg_dir / "src/app.blood").write_text(code)
+    run([blood, "build", "--release", "--opt", "3", "-o", out_exe], cwd=pkg_dir)
+    shutil.rmtree(pkg_dir)  # each package leaves a ~75 MB store, and /tmp is often RAM
+
+
+def build_one(b, src, pill_dir, out, blood, rustc):
     shutil.copy(pill_dir / f"{b}.pill.elf", out / f"{b}.pill")
     (out / f"{b}.pill").chmod(0o755)
     for cc in ("gcc", "clang"):
         run([cc, *C_FLAGS, src / f"{b}.c", "-o", out / f"{b}.{cc}"])
-    run(["go", "build", "-o", out / f"{b}.go", src / f"{b}.go"])
-    if not blood:
-        return
-    code = (src / f"{b}.blood").read_text()
-    # Blood traps on integer overflow by default; "bloodwrap" turns that off everywhere.
-    wrapped = code.replace(" @overflow(wrap)", "")
-    wrapped = re.sub(r"^pub fn", "@overflow(wrap)\npub fn", wrapped, flags=re.M)
-    for lang, text in (("blood", code), ("bloodwrap", wrapped)):
-        pkg = out / f"pkg_{b}_{lang}"
-        (pkg / "src").mkdir(parents=True)
-        (pkg / "package.blood").write_text('Package { name: "app", entry: "app.main" }\n')
-        (pkg / "src/app.blood").write_text(text)
-        run([blood, "build", "--release", "--opt", "3", "-o", out / f"{b}.{lang}"], cwd=pkg)
-        shutil.rmtree(pkg)  # each package leaves a ~75 MB store, and /tmp is often RAM
+    if (src / f"{b}.go").exists():
+        run(["go", "build", "-o", out / f"{b}.go", src / f"{b}.go"])
+    if rustc and (src / f"{b}.rs").exists():
+        run([rustc, *RUST_FLAGS, src / f"{b}.rs", "-o", out / f"{b}.rust"])
+    if blood and (src / f"{b}.blood").exists():
+        code = (src / f"{b}.blood").read_text()
+        # Blood traps on integer overflow by default; "bloodwrap" turns that off everywhere.
+        wrapped = code.replace(" @overflow(wrap)", "")
+        wrapped = re.sub(r"^@overflow\(wrap\)\s*\n", "", wrapped, flags=re.M)
+        wrapped = re.sub(r"^pub fn", "@overflow(wrap)\npub fn", wrapped, flags=re.M)
+        for lang, text in (("blood", code), ("bloodwrap", wrapped)):
+            build_blood(blood, text, out / f"{b}.{lang}", out / f"pkg_{b}_{lang}")
 
 
-def build(src, pill_dir, out, blood):
+def build_set(names, src, pill_dir, out, blood, rustc):
     with ThreadPoolExecutor(max_workers=3) as pool:
-        list(pool.map(lambda b: build_one(b, src, pill_dir, out, blood), BENCHES))
+        list(pool.map(lambda b: build_one(b, src, pill_dir, out, blood, rustc), names))
 
 
-def build_probes(src, pill_dir, out):
-    names = sorted(p.stem for p in src.glob("*.c"))
+def available_langs_for(names, out):
+    jobs = []
     for b in names:
-        shutil.copy(pill_dir / f"{b}.pill.elf", out / f"{b}.pill")
-        (out / f"{b}.pill").chmod(0o755)
-        for cc in ("gcc", "clang"):
-            run([cc, *C_FLAGS, src / f"{b}.c", "-o", out / f"{b}.{cc}"])
-    return names
+        for l in LANGS:
+            if (out / f"{b}.{l}").exists():
+                jobs.append((b, l))
+    return jobs
+
+
+def median_ci95(samples):
+    """Return (median, lo95, hi95) using distribution-free order-statistic 95% CI."""
+    xs = sorted(samples)
+    n = len(xs)
+    med = statistics.median(xs)
+    if n < 3:
+        return med, xs[0], xs[-1]
+    half = 1.96 * math.sqrt(n) / 2.0
+    lo_i = max(0, int(math.floor(n / 2.0 - half)))
+    hi_i = min(n - 1, int(math.ceil(n / 2.0 + half)) - 1)
+    if hi_i < lo_i:
+        hi_i = lo_i
+    return med, xs[lo_i], xs[hi_i]
+
+
+def geomean_ratio(ms, names, other_lang):
+    """Geometric mean of (Pill / other_lang) over names where both exist."""
+    ratios = []
+    for b in names:
+        if (b, "pill") in ms and (b, other_lang) in ms and ms[b, other_lang] > 0:
+            ratios.append(ms[b, "pill"] / ms[b, other_lang])
+    if not ratios:
+        return None
+    return math.exp(sum(math.log(r) for r in ratios) / len(ratios))
 
 
 def measure(out, runs, jobs, wrong=None):
-    """Median ms per job. Different exit codes are fatal, unless `wrong` collects Pill's mismatches."""
+    """Return (medians, ci95) per job. Different exit codes are fatal, unless `wrong` collects Pill's mismatches."""
     times = {j: [] for j in jobs}
     exits = {}
     pill_exits = {}
@@ -110,7 +151,12 @@ def measure(out, runs, jobs, wrong=None):
                 times[b, l].append(t)
     if wrong is not None:
         wrong += sorted(b for b, code in pill_exits.items() if code != exits[b])
-    return {j: statistics.median(v) for j, v in times.items()}
+    meds, cis = {}, {}
+    for j, v in times.items():
+        m, lo, hi = median_ci95(v)
+        meds[j] = m
+        cis[j] = (lo, hi)
+    return meds, cis
 
 
 def nested(ms):
@@ -120,13 +166,20 @@ def nested(ms):
     return out
 
 
-def table(names, ms):
-    head = "".join(f"<th>{html.escape(n)}</th>" for n in LANGS.values())
+def nested_ci(cis):
+    out = {}
+    for (b, l), (lo, hi) in cis.items():
+        out.setdefault(b, {})[l] = [round(lo, 3), round(hi, 3)]
+    return out
+
+
+def table(names, ms, active_langs):
+    head = "".join(f"<th>{html.escape(active_langs[l])}</th>" for l in active_langs)
     rows = []
     for b, desc in names.items():
-        best = min(ms[b, l] for l in LANGS)
+        best = min(ms[b, l] for l in active_langs)
         cells = "".join(
-            f'<td class="mono{" best" if ms[b, l] == best else ""}">{ms[b, l]:.2f}</td>' for l in LANGS
+            f'<td class="mono{" best" if ms[b, l] == best else ""}">{ms[b, l]:.2f}</td>' for l in active_langs
         )
         rows.append(f"<tr><td>{html.escape(desc)}</td>{cells}</tr>")
     return (
@@ -135,8 +188,8 @@ def table(names, ms):
     )
 
 
-def render(ms, sizes, versions, runs):
-    fastest = sum(min(LANGS, key=lambda l: ms[b, l]) == "pill" for b in SUITE)
+def render(ms, sizes, versions, runs, active_langs):
+    fastest = sum(min(active_langs, key=lambda l: ms[b, l]) == "pill" for b in SUITE)
     beats = sum(ms[b, "pill"] < ms[b, "blood"] for b in SUITE)
     parts = [
         f'<p class="summary">Pill has the lowest median on {fastest} of {len(SUITE)} benchmarks, '
@@ -146,16 +199,16 @@ def render(ms, sizes, versions, runs):
         '<div class="grid">',
     ]
     for b, desc in SUITE.items():
-        worst = max(ms[b, l] for l in LANGS)
+        worst = max(ms[b, l] for l in active_langs)
         parts.append(
             f'<div class="panel"><div class="panel-head"><span class="panel-title">{b}</span>'
             f'<span class="panel-sub">{html.escape(desc)}</span></div>'
         )
-        for i, l in enumerate(sorted(LANGS, key=lambda l: ms[b, l])):
+        for i, l in enumerate(sorted(active_langs, key=lambda l: ms[b, l])):
             v = ms[b, l]
             parts.append(
                 f'<div class="bar-row"><span class="bar-label{" pill" if l == "pill" else ""}">'
-                f'{html.escape(LANGS[l])}</span><div class="bar-track"><div class="bar-fill fill-{l}" '
+                f'{html.escape(active_langs[l])}</span><div class="bar-track"><div class="bar-fill fill-{l}" '
                 f'style="width:{v / worst * 100:.1f}%"></div></div>'
                 f'<span class="bar-val{" best" if i == 0 else ""}">{v:.2f} ms</span></div>'
             )
@@ -166,14 +219,39 @@ def render(ms, sizes, versions, runs):
         '<p class="meta">pillc has dedicated optimizations for the loop in count_bytes (counting bytes that '
         "pass one comparison with a constant) and for the exact recursion in fib. The first also covers the "
         "&lt; 11 variant; the other two variants fall outside both.</p>",
-        table(ALTERED, ms),
+        table(ALTERED, ms, active_langs),
         "<h2>Startup and binary size</h2>",
-        table({"empty": "Empty program"}, ms),
+        table({"empty": "Empty program"}, ms, active_langs),
         '<p class="meta">fib binary: '
-        + " · ".join(f"{html.escape(LANGS[l])} {sizes[l]:,} B" for l in LANGS)
+        + " · ".join(f"{html.escape(active_langs[l])} {sizes[l]:,} B" for l in active_langs)
         + "</p>",
     ]
     return "\n".join(parts)
+
+
+def print_table(title, names, ms, cis, langs):
+    print(f"\n=== {title} (median ms [95% CI]) ===")
+    print(f"{'program':18}" + "".join(f"{LANGS[l]:>22}" for l in langs))
+    for b in names:
+        cells = []
+        for l in langs:
+            if (b, l) in ms:
+                lo, hi = cis[b, l]
+                cells.append(f"{ms[b, l]:7.2f} [{lo:5.2f},{hi:5.2f}]")
+            else:
+                cells.append(f"{'—':>22}")
+        print(f"{b:18}" + "".join(f"{c:>22}" for c in cells))
+
+
+def print_geomeans(label, names, ms, langs):
+    others = [l for l in langs if l != "pill"]
+    parts = []
+    for l in others:
+        gm = geomean_ratio(ms, names, l)
+        if gm is not None:
+            parts.append(f"{LANGS[l]}={gm:.3f}x")
+    if parts:
+        print(f"geomean Pill/other ({label}, {len(names)} progs): " + "  ".join(parts))
 
 
 def main():
@@ -183,24 +261,51 @@ def main():
     ap.add_argument("--html", type=Path)
     ap.add_argument("--json", type=Path)
     ap.add_argument("--probe-src", type=Path)
+    ap.add_argument("--hidden-src", type=Path)
     ap.add_argument("--no-blood", action="store_true")
+    ap.add_argument("--no-rust", action="store_true")
     args = ap.parse_args()
     if args.no_blood and args.html:
         raise SystemExit("--html needs Blood")
     blood = None if args.no_blood else find_blood()
+    rustc = None if args.no_rust else find_rustc()
     if not blood:
         del LANGS["blood"], LANGS["bloodwrap"]
+    if not rustc:
+        del LANGS["rust"]
+        if not args.no_rust:
+            print("note: rustc not found in WSL PATH or ~/.cargo/bin; skipping Rust")
+
+    active_langs = list(LANGS.keys())
     with tempfile.TemporaryDirectory(prefix="pill_bench_") as d:
         out = Path(d)
-        build(Path(__file__).resolve().parent, args.pill_dir, out, blood)
-        ms = measure(out, args.runs, [(b, l) for b in BENCHES for l in LANGS])
-        probes, wrong = {}, []
+        build_set(BENCHES, Path(__file__).resolve().parent, args.pill_dir, out, blood, rustc)
+        ms, cis = measure(out, args.runs, available_langs_for(BENCHES, out))
+        probes, probe_cis, probe_names, wrong = {}, {}, [], []
         if args.probe_src:
             pout = out / "probes"
             pout.mkdir()
-            names = build_probes(args.probe_src, args.pill_dir / "probes", pout)
-            probes = measure(pout, args.runs, [(b, l) for b in names for l in ("pill", "gcc", "clang")], wrong)
-        sizes = {l: (out / f"fib.{l}").stat().st_size for l in LANGS}
+            probe_names = sorted(p.stem for p in args.probe_src.glob("*.c"))
+            build_set(probe_names, args.probe_src, args.pill_dir / "probes", pout, blood, rustc)
+            probes, probe_cis = measure(pout, args.runs, available_langs_for(probe_names, pout), wrong)
+        hidden_geomeans = {}
+        hidden_count = 0
+        hidden_wrong = []
+        if args.hidden_src and args.hidden_src.exists():
+            hout = out / "hidden"
+            hout.mkdir()
+            hnames = sorted(p.stem for p in args.hidden_src.glob("*.c"))
+            hidden_count = len(hnames)
+            if hnames:
+                build_set(hnames, args.hidden_src, args.pill_dir / "hidden", hout, blood, rustc)
+                hms, _ = measure(hout, args.runs, available_langs_for(hnames, hout), hidden_wrong)
+                for l in active_langs:
+                    if l != "pill":
+                        gm = geomean_ratio(hms, hnames, l)
+                        if gm is not None:
+                            hidden_geomeans[l] = round(gm, 4)
+        sizes = {l: (out / f"fib.{l}").stat().st_size for l in active_langs}
+
     cpu = re.search(r"model name\s*: (.*)", Path("/proc/cpuinfo").read_text())
     versions = " · ".join([
         cpu.group(1) if cpu else "unknown CPU",
@@ -208,21 +313,48 @@ def main():
         "gcc " + run(["gcc", "-dumpfullversion"]),
         "clang " + run(["clang", "-dumpversion"]),
         run(["go", "version"]).split()[2],
+        *([" ".join(run([rustc, "--version"]).split()[:2])] if rustc else []),
     ])
     print(versions)
-    print(f"{'median ms':18}" + "".join(f"{n:>14}" for n in LANGS.values()))
-    for b in BENCHES:
-        print(f"{b:18}" + "".join(f"{ms[b, l]:14.2f}" for l in LANGS))
-    for b, row in nested(probes).items():
-        note = "  WRONG ANSWER from Pill" if b in wrong else ""
-        print(f"{b:18}" + "".join(f"{l}{v:10.2f}  " for l, v in row.items()) + note)
+    print_table("Main suite", BENCHES, ms, cis, active_langs)
+    main9 = [*SUITE, *ALTERED]
+    print_geomeans("main 9", main9, ms, active_langs)
+
+    if probe_names:
+        print_table("Probes", probe_names, probes, probe_cis, active_langs)
+        if wrong:
+            print("WRONG ANSWERS from Pill in probes:", wrong)
+        print_geomeans("probes 8", probe_names, probes, active_langs)
+        combined = {**ms, **probes}
+        print_geomeans("all 17", main9 + probe_names, combined, active_langs)
+
+    if hidden_count:
+        if hidden_wrong:
+            print("WRONG ANSWERS from Pill in hidden:", hidden_wrong)
+        else:
+            print(f"\nHidden suite ({hidden_count} programs): all answers match across all compilers")
+        parts = [f"{LANGS[l]}={v:.3f}x" for l, v in hidden_geomeans.items()]
+        print(f"geomean Pill/other (hidden {hidden_count} total): " + "  ".join(parts))
+
     if args.json:
-        data = {"versions": versions, "runs": args.runs, "ms": nested(ms), "probes": nested(probes), "wrong": wrong}
+        data = {
+            "versions": versions,
+            "runs": args.runs,
+            "ms": nested(ms),
+            "ci95": nested_ci(cis),
+            "probes": nested(probes),
+            "probes_ci95": nested_ci(probe_cis),
+            "wrong": wrong,
+            "hidden_count": hidden_count,
+            "hidden_geomean": hidden_geomeans,
+            "hidden_wrong": hidden_wrong,
+        }
         args.json.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8", newline="\n")
         print("wrote", args.json)
     if args.html:
+        html_langs = {k: v for k, v in LANGS.items() if k != "rust"}
         page = args.html.read_text(encoding="utf-8")
-        block = "<!-- results:start -->\n" + render(ms, sizes, versions, args.runs) + "\n<!-- results:end -->"
+        block = "<!-- results:start -->\n" + render(ms, sizes, versions, args.runs, html_langs) + "\n<!-- results:end -->"
         page, n = re.subn(r"<!-- results:start -->.*<!-- results:end -->", lambda _: block, page, flags=re.S)
         if n != 1:
             raise SystemExit("results markers not found in " + str(args.html))

@@ -1,0 +1,21 @@
+// benchmarks/probes/mix.blood
+namespace app
+pub fn rotl(x: u64, k: u64) -> u64 { (x << k) | (x >> (64 - k)) }
+@overflow(wrap)
+pub fn main() -> u8 {
+    let a: u64 = 1
+    let b: u64 = 2
+    let c: u64 = 3
+    let d: u64 = 4
+    for i in 0..20000000i64 {
+        a = a + b
+        d = rotl(d ^ a, 32)
+        c = c + d
+        b = rotl(b ^ c, 24)
+        a = a + b
+        d = rotl(d ^ a, 16)
+        c = c + d
+        b = rotl(b ^ c, 63)
+    }
+    ((a ^ b ^ c ^ d) & 127).to_u8()
+}

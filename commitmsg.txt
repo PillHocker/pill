@@ -1,0 +1,8 @@
+Release v0.3.0: scalar optimizer, float registers, inlining/SROA, and AVX2 loop vectorizer
+
+- Fix exact IEEE-754 float literal parsing and NaN equality/inequality checks
+- Add scalar optimizer: division strength reduction, rotate recognition, dominator loop analysis (--loops), GVN, LICM, scaled addressing, and branchless cmov
+- Add direct XMM float register allocation, Win64 callee-saved XMM preservation, float constant pooling, and scalar FMA3
+- Add cost-based inlining with IPCP, SROA, small-aggregate register ABI, and O(N) compiler speedups
+- Add general 256-bit AVX2/FMA3 loop vectorizer (--explain-vec, @fast_math, runtime alias checks, masked byte predicates) and startup AVX2/FMA3 CPUID check
+- Add differential fuzzer (tools/fuzz/), --no-pass=<name> flags, docs/optimizations.md, and 16-probe 30-run Linux benchmark results

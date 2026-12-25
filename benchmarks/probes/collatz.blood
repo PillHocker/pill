@@ -1,0 +1,15 @@
+// benchmarks/probes/collatz.blood
+namespace app
+pub fn main() -> u8 {
+    let best: i64 = 0
+    for n in 1..300000i64 {
+        let x: i64 = n
+        let s: i64 = 0
+        while x != 1 {
+            if (x & 1) == 0 { x = x / 2 } else { x = x * 3 + 1 }
+            s += 1
+        }
+        if s > best { best = s }
+    }
+    (best % 251).to_u8()
+}

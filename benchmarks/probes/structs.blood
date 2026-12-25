@@ -1,0 +1,15 @@
+// benchmarks/probes/structs.blood
+namespace app
+@derive(Copy)
+pub struct V3 { x: u64, y: u64, z: u64 }
+@overflow(wrap)
+pub fn add(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@overflow(wrap)
+pub fn cross(a: V3, b: V3) -> V3 { V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+@overflow(wrap)
+pub fn main() -> u8 {
+    let p = V3 { x: 1, y: 2, z: 3 }
+    let q = V3 { x: 3, y: 2, z: 2 }
+    for i in 0..10000000i64 { p = add(cross(p, q), q) }
+    ((p.x ^ (p.y * 3) ^ (p.z * 5)) & 127).to_u8()
+}

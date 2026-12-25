@@ -94,7 +94,15 @@ pub fn mem_free(ptr: *mut u8) {
 }
 
 pub fn mem_copy(dst: *mut u8, src: *u8, n: usize) {
-    var i: usize = 0
+    let n8 = n / 8
+    let d64 = dst as *mut u64
+    let s64 = src as *u64
+    var q: usize = 0
+    while q < n8 {
+        d64[q] = s64[q]
+        q += 1
+    }
+    var i = n8 * 8
     while i < n {
         dst[i] = src[i]
         i += 1

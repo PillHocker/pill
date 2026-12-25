@@ -56,7 +56,7 @@ To build a Linux program from Windows:
 ./pillc.exe build --target linux examples/hello_linux.pill -o hello
 ```
 
-> Pill is at version 0.2 and changes often. One known problem: float literals currently have only 32-bit precision, even in `f64` code.
+> Pill is at version 0.3 and changes actively.
 
 ---
 
@@ -145,13 +145,11 @@ fn main() -> i32 / no_alloc {
 
 ### Linux, against Blood, GCC, Clang and Go
 
-![Run times of six benchmarks. Pill is fastest on count_bytes (4.5 ms), simd_dot (2.3 ms) and http_parse (27.6 ms), second on fib and arena_graph, and fourth on mat_loop.](benchmarks/images/linux-suite.png)
+![Run times of six main benchmarks on Linux (30-run medians). Pill is fastest on count_bytes (9.3 ms), mat_loop (2.3 ms), simd_dot (2.9 ms), and http_parse (33.1 ms), second on arena_graph (73.3 ms) and fib (72.1 ms), and faster than Blood's default build on all 6.](benchmarks/images/linux-suite.png)
 
-### Where Pill is behind
+### Altered programs and untuned probes
 
-Pill has been tuned on some of those programs, so here are altered versions of them, and programs it was never tuned on. Closing this gap is the goal of the next release.
-
-![Pill beats every other compiler on one of three altered programs, and is slower than C on all eight untuned programs, from 1.1 times on nqueens to 10.2 times on structs.](benchmarks/images/linux-gaps.png)
+![On three altered programs and sixteen untuned probes (30-run medians), Pill beats GCC and Clang on count_bytes_lt11, count_bytes_two, hashmap, saxpy, collatz, and mix, matches C on crc32, mandel, and nbody, and trails C on matmul, strsearch, tokenize, base64, structs, sieve, bintree, qsort, and nqueens.](benchmarks/images/linux-gaps.png)
 
 ### Windows, against Go and Rust
 
@@ -163,7 +161,7 @@ Numbers: [Linux](benchmarks/results/linux.json), [Windows](benchmarks/results/wi
 
 ## Compiler Architecture
 
-`compiler/` is a self-hosted, 18-file Pill compiler verified bit-for-bit across a 3-stage bootstrap (`SHA256(Stage2) == SHA256(Stage3)`):
+`compiler/` is a self-hosted, 20-file Pill compiler verified bit-for-bit across a 3-stage bootstrap (`SHA256(Stage2) == SHA256(Stage3)`):
 
 ```
 compiler/
@@ -179,7 +177,10 @@ compiler/
 │   └── mvs.pill              Local Mutable Value Semantics exclusivity & move checker (103 tests)
 ├── vm/bytecode.pill          Embedded stack bytecode VM & comptime AST folder
 ├── effects/lower.pill        Evidence-passing & / no_alloc MIR lowering helpers
-├── mir/ir.pill               SSA MIR builder, const fold & algebraic ids, mem2mem forwarding, copy prop, tail recursion, CFG opt, DCE, verifier
+├── mir/
+│   ├── ir.pill               SSA MIR builder, const fold, mem2mem forwarding, copy prop, SROA, cost-based inlining, GVN, LICM, tail recursion, CFG opt, DCE, verifier
+│   ├── loops.pill            Dominator tree, natural loop detection, canonical IV & trip-count analysis (`--loops`)
+│   └── vectorize.pill        General 256-bit AVX2/FMA3 loop vectorizer with runtime alias checks & masked byte predicates (`--explain-vec`)
 ├── tooling/lsp.pill          Built-in zero-dependency LSP server over stdio (initialize, didOpen/Change/Save, publishDiagnostics)
 └── backend/
     ├── x64.pill              Direct x86-64 / SSE / AVX2 / FMA3 machine-code encoder
@@ -187,8 +188,10 @@ compiler/
     ├── pe.pill               Direct PE32+ executable emitter (dynamic multi-DLL imports, no external linker)
     ├── elf.pill              Static zero-libc Linux ELF64 ET_EXEC emitter & x86-64 syscall trampolines
     ├── codegen.pill          Optional legacy AST -> x86-64 backend (`pillc build --ast`)
-    └── mir_x64.pill          Default SSA MIR -> x86-64/AVX2 backend (RPO linear scan, mem2reg, peepholes, Win64 & SysV ABI)
+    └── mir_x64.pill          Default SSA MIR -> x86-64/AVX2/FMA3 backend (RPO linear scan, XMM/YMM regalloc, peepholes, Win64 & SysV ABI, startup AVX2 CPUID check)
 ```
+
+See [docs/optimizations.md](docs/optimizations.md) for a complete list of optimization passes and `--no-pass=<name>` flags.
 
 ### CLI Usage
 

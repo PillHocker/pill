@@ -22,6 +22,8 @@ pub fn REG_R15() -> i32 { return 15 }
 // Condition codes
 pub fn CC_E() -> u8  { return 0x4 }
 pub fn CC_NE() -> u8 { return 0x5 }
+pub fn CC_P() -> u8  { return 0xA } // parity even (NaN / unordered)
+pub fn CC_NP() -> u8 { return 0xB } // parity odd (ordered)
 pub fn CC_B() -> u8  { return 0x2 } // unsigned <
 pub fn CC_AE() -> u8 { return 0x3 } // unsigned >=
 pub fn CC_BE() -> u8 { return 0x6 } // unsigned <=
@@ -369,6 +371,53 @@ pub fn cb_store_sib_imm8(cb: inout CodeBuf, base: i32, index: i32, disp: i32, im
     cb_emit(inout cb, imm)
 }
 
+// Compare byte [base + index + disp] with immediate u8/i8 (sets ZF/CF/SF/OF without clobbering a GPR)
+pub fn cb_cmp_sib_imm8(cb: inout CodeBuf, base: i32, index: i32, disp: i32, imm: u8) {
+    let rx = (index >> 3) & 1
+    let rb = (base >> 3) & 1
+    var m: i32 = 0
+    if disp == 0 and (base & 7) != 5 {
+        m = 0
+    } else if disp >= -128 and disp <= 127 {
+        m = 1
+    } else {
+        m = 2
+    }
+    if base >= 8 or index >= 8 {
+        cb_emit(inout cb, x64_rex(0, 0, rx, rb))
+    }
+    cb_emit2(inout cb, 0x80, x64_modrm(m, 7, 4))
+    cb_emit(inout cb, x64_sib(0, index, base))
+    if m == 1 {
+        cb_emit(inout cb, u8(i64(disp) & 0xFF))
+    } else if m == 2 {
+        cb_emit32(inout cb, u32(i64(disp) & 0xFFFFFFFF))
+    }
+    cb_emit(inout cb, imm)
+}
+
+// Compare qword [base + index * (1 << scale) + disp] with 64-bit reg (1 micro-fused instruction)
+pub fn cb_cmp_sib_reg(cb: inout CodeBuf, base: i32, index: i32, scale: i32, disp: i32, reg: i32) {
+    let rx = (index >> 3) & 1
+    let rb = (base >> 3) & 1
+    let rr = (reg >> 3) & 1
+    var m: i32 = 0
+    if disp == 0 and (base & 7) != 5 {
+        m = 0
+    } else if disp >= -128 and disp <= 127 {
+        m = 1
+    } else {
+        m = 2
+    }
+    cb_emit2(inout cb, x64_rex(1, rr, rx, rb), 0x39)
+    cb_emit2(inout cb, x64_modrm(m, reg, 4), x64_sib(scale, index, base))
+    if m == 1 {
+        cb_emit(inout cb, u8(i64(disp) & 0xFF))
+    } else if m == 2 {
+        cb_emit32(inout cb, u32(i64(disp) & 0xFFFFFFFF))
+    }
+}
+
 // Load sized value from [base + index + disp] (scale=0, i.e. byte index/offset) into 64-bit dst
 pub fn cb_load_sib(cb: inout CodeBuf, dst: i32, base: i32, index: i32, disp: i32, size: i32, signed: bool) {
     cb_load_sib_s(inout cb, dst, base, index, 0, disp, size, signed)
@@ -553,6 +602,62 @@ pub fn cb_idiv_r(cb: inout CodeBuf, r: i32) {
 
 pub fn cb_div_r(cb: inout CodeBuf, r: i32) {
     cb_emit3(inout cb, x64_rex(1, 0, 0, (r >> 3) & 1), 0xF7, x64_modrm(3, 6, r))
+}
+
+// Unsigned 64x64->128 multiply: RDX:RAX = RAX * r64
+pub fn cb_mul_r(cb: inout CodeBuf, r: i32) {
+    cb_emit3(inout cb, x64_rex(1, 0, 0, (r >> 3) & 1), 0xF7, x64_modrm(3, 4, r))
+}
+
+// Signed 64x64->128 multiply: RDX:RAX = signed(RAX * r64)
+pub fn cb_imul_1r(cb: inout CodeBuf, r: i32) {
+    cb_emit3(inout cb, x64_rex(1, 0, 0, (r >> 3) & 1), 0xF7, x64_modrm(3, 5, r))
+}
+
+// test r64, imm32 (sign-extended 32-bit immediate)
+pub fn cb_test_ri(cb: inout CodeBuf, r: i32, imm: i32) {
+    cb_emit3(inout cb, x64_rex(1, 0, 0, (r >> 3) & 1), 0xF7, x64_modrm(3, 0, r))
+    cb_emit32(inout cb, u32(imm))
+}
+
+pub fn cb_rol_ri(cb: inout CodeBuf, r: i32, imm: i32) {
+    cb_emit3(inout cb, x64_rex(1, 0, 0, (r >> 3) & 1), 0xC1, x64_modrm(3, 0, r))
+    cb_emit(inout cb, u8(imm & 63))
+}
+
+pub fn cb_ror_ri(cb: inout CodeBuf, r: i32, imm: i32) {
+    cb_emit3(inout cb, x64_rex(1, 0, 0, (r >> 3) & 1), 0xC1, x64_modrm(3, 1, r))
+    cb_emit(inout cb, u8(imm & 63))
+}
+
+pub fn cb_rol32_ri(cb: inout CodeBuf, r: i32, imm: i32) {
+    if r >= 8 { cb_emit(inout cb, x64_rex(0, 0, 0, 1)) }
+    cb_emit2(inout cb, 0xC1, x64_modrm(3, 0, r))
+    cb_emit(inout cb, u8(imm & 31))
+}
+
+pub fn cb_ror32_ri(cb: inout CodeBuf, r: i32, imm: i32) {
+    if r >= 8 { cb_emit(inout cb, x64_rex(0, 0, 0, 1)) }
+    cb_emit2(inout cb, 0xC1, x64_modrm(3, 1, r))
+    cb_emit(inout cb, u8(imm & 31))
+}
+
+pub fn cb_rol_r_cl(cb: inout CodeBuf, r: i32) {
+    cb_emit3(inout cb, x64_rex(1, 0, 0, (r >> 3) & 1), 0xD3, x64_modrm(3, 0, r))
+}
+
+pub fn cb_ror_r_cl(cb: inout CodeBuf, r: i32) {
+    cb_emit3(inout cb, x64_rex(1, 0, 0, (r >> 3) & 1), 0xD3, x64_modrm(3, 1, r))
+}
+
+pub fn cb_rol32_r_cl(cb: inout CodeBuf, r: i32) {
+    if r >= 8 { cb_emit(inout cb, x64_rex(0, 0, 0, 1)) }
+    cb_emit2(inout cb, 0xD3, x64_modrm(3, 0, r))
+}
+
+pub fn cb_ror32_r_cl(cb: inout CodeBuf, r: i32) {
+    if r >= 8 { cb_emit(inout cb, x64_rex(0, 0, 0, 1)) }
+    cb_emit2(inout cb, 0xD3, x64_modrm(3, 1, r))
 }
 
 pub fn cb_shl_r_cl(cb: inout CodeBuf, r: i32) {
@@ -783,7 +888,28 @@ pub fn cb_f32_to_i64_rax(cb: inout CodeBuf) {
     cb_emit2(inout cb, 0x2C, x64_modrm(3, REG_RAX(), 0))
 }
 
-// Scalar f32 comparison via vucomiss xmm0, xmm1 (sets unsigned flags ZF/PF/CF -> AE/A/BE/B/E/NE)
+pub fn cb_fp_setcc_rax(cb: inout CodeBuf, op: i32) {
+    // vucomiss/vucomisd sets ZF=1, PF=1, CF=1 for unordered (NaN):
+    //   == is true iff ZF=1 && PF=0; != is true iff ZF=0 || PF=1;
+    //   > (CC_A: CF=0 && ZF=0) and >= (CC_AE: CF=0) are already false on NaN.
+    if op == TK_EQEQ() {
+        cb_emit3(inout cb, 0x0F, 0x94, 0xC0) // sete al
+        cb_emit3(inout cb, 0x0F, 0x9B, 0xC1) // setnp cl
+        cb_emit2(inout cb, 0x20, 0xC8)       // and al, cl
+        cb_emit3(inout cb, 0x0F, 0xB6, 0xC0) // movzx eax, al
+    } else if op == TK_NOTEQ() {
+        cb_emit3(inout cb, 0x0F, 0x95, 0xC0) // setne al
+        cb_emit3(inout cb, 0x0F, 0x9A, 0xC1) // setp cl
+        cb_emit2(inout cb, 0x08, 0xC8)       // or al, cl
+        cb_emit3(inout cb, 0x0F, 0xB6, 0xC0) // movzx eax, al
+    } else if op == TK_GT() or op == TK_LT() {
+        cb_setcc_rax(inout cb, CC_A())
+    } else {
+        cb_setcc_rax(inout cb, CC_AE())
+    }
+}
+
+// Scalar f32 comparison via vucomiss xmm0, xmm1 (IEEE-754 ordered/unordered semantics)
 pub fn cb_f32_cmp_setcc(cb: inout CodeBuf, op: i32) {
     // For < and <=, swap operands so CF=0/ZF=0 stays clean (ordered check: A > B <=> B < A)
     if op == TK_LT() or op == TK_LTEQ() {
@@ -795,10 +921,7 @@ pub fn cb_f32_cmp_setcc(cb: inout CodeBuf, op: i32) {
     }
     // vucomiss xmm0, xmm1 (map=1 0F, pp=0, W=0, L=0, op=0x2E)
     cb_vex_rrr(inout cb, 1, 0, 0, 0x2E, 0, 0, 1)
-    if op == TK_EQEQ() { cb_setcc_rax(inout cb, CC_E()) }
-    else if op == TK_NOTEQ() { cb_setcc_rax(inout cb, CC_NE()) }
-    else if op == TK_GT() or op == TK_LT() { cb_setcc_rax(inout cb, CC_A()) }
-    else { cb_setcc_rax(inout cb, CC_AE()) }
+    cb_fp_setcc_rax(inout cb, op)
 }
 
 // Scalar f64 ops (IEEE-754 64-bit bits in RAX/RCX, scratch xmm0/xmm1)
@@ -811,6 +934,239 @@ pub fn cb_vmovq_rx(cb: inout CodeBuf, dst_r: i32, src_x: i32) {
     // vmovq r64, xmm[src] (W=1, pp=1 66, map=1 0F, op=0x7E)
     cb_vex3(inout cb, 1, 1, 1, 0, 0, (src_x >> 3) & 1, 0, (dst_r >> 3) & 1)
     cb_emit2(inout cb, 0x7E, x64_modrm(3, src_x, dst_r))
+}
+pub fn cb_vmovsd_rr(cb: inout CodeBuf, dst_x: i32, src_x: i32) {
+    if dst_x == src_x { return }
+    // vmovsd xmm[dst], xmm[dst], xmm[src] (pp=3 F2, map=1 0F, W=0, L=0, op=0x10)
+    cb_vex_rrr(inout cb, 1, 3, 0, 0x10, dst_x, dst_x, src_x)
+}
+pub fn cb_vbin_sd(cb: inout CodeBuf, op: u8, dst_x: i32, a_x: i32, b_x: i32) {
+    // v<op>sd xmm[dst], xmm[a], xmm[b] (op: 0x58 add, 0x5C sub, 0x59 mul, 0x5E div)
+    cb_vex_rrr(inout cb, 1, 3, 0, op, dst_x, a_x, b_x)
+}
+pub fn cb_vcvtsi2sd_xr(cb: inout CodeBuf, dst_x: i32, src_r: i32) {
+    // Clear dst_x first to break false dependency on upper 64 bits
+    cb_vxorps_xx(inout cb, dst_x, dst_x, dst_x)
+    // vcvtsi2sd xmm[dst], xmm[dst], r64 (W=1, pp=3 F2, map=1 0F, op=0x2A)
+    cb_vex3(inout cb, 1, 3, 1, 0, dst_x, (dst_x >> 3) & 1, 0, (src_r >> 3) & 1)
+    cb_emit2(inout cb, 0x2A, x64_modrm(3, dst_x, src_r))
+}
+pub fn cb_vcvtsi2ss_xr(cb: inout CodeBuf, dst_x: i32, src_r: i32) {
+    // Clear dst_x first to break false dependency on upper 96 bits
+    cb_vxorps_xx(inout cb, dst_x, dst_x, dst_x)
+    // vcvtsi2ss xmm[dst], xmm[dst], r64 (W=1, pp=2 F3, map=1 0F, op=0x2A)
+    cb_vex3(inout cb, 1, 2, 1, 0, dst_x, (dst_x >> 3) & 1, 0, (src_r >> 3) & 1)
+    cb_emit2(inout cb, 0x2A, x64_modrm(3, dst_x, src_r))
+}
+pub fn cb_vcvttsd2si_rx(cb: inout CodeBuf, dst_r: i32, src_x: i32) {
+    // vcvttsd2si r64, xmm[src] (W=1, pp=3 F2, map=1 0F, op=0x2C)
+    cb_vex3(inout cb, 1, 3, 1, 0, 0, (dst_r >> 3) & 1, 0, (src_x >> 3) & 1)
+    cb_emit2(inout cb, 0x2C, x64_modrm(3, dst_r, src_x))
+}
+pub fn cb_vcvttss2si_rx(cb: inout CodeBuf, dst_r: i32, src_x: i32) {
+    // vcvttss2si r64, xmm[src] (W=1, pp=2 F3, map=1 0F, op=0x2C)
+    cb_vex3(inout cb, 1, 2, 1, 0, 0, (dst_r >> 3) & 1, 0, (src_x >> 3) & 1)
+    cb_emit2(inout cb, 0x2C, x64_modrm(3, dst_r, src_x))
+}
+pub fn cb_vcvtss2sd_xx(cb: inout CodeBuf, dst_x: i32, src_x: i32) {
+    // vcvtss2sd xmm[dst], xmm[src], xmm[src] (vvvv=src avoids false dep on old dst)
+    cb_vex_rrr(inout cb, 1, 2, 0, 0x5A, dst_x, src_x, src_x)
+}
+pub fn cb_vcvtsd2ss_xx(cb: inout CodeBuf, dst_x: i32, src_x: i32) {
+    // vcvtsd2ss xmm[dst], xmm[src], xmm[src]
+    cb_vex_rrr(inout cb, 1, 3, 0, 0x5A, dst_x, src_x, src_x)
+}
+pub fn cb_vxorps_xx(cb: inout CodeBuf, dst_x: i32, a_x: i32, b_x: i32) {
+    cb_vex_rrr(inout cb, 1, 0, 0, 0x57, dst_x, a_x, b_x)
+}
+pub fn cb_vmovaps_rr(cb: inout CodeBuf, dst_x: i32, src_x: i32) {
+    if dst_x == src_x { return }
+    // vmovaps xmm[dst], xmm[src] (128-bit reg-reg move, zero-cycle rename, no false dep)
+    cb_vex_rrr(inout cb, 1, 0, 0, 0x28, dst_x, 0, src_x)
+}
+pub fn cb_vbin_ss(cb: inout CodeBuf, op: u8, dst_x: i32, a_x: i32, b_x: i32) {
+    // v<op>ss xmm[dst], xmm[a], xmm[b] (op: 0x58 add, 0x5C sub, 0x59 mul, 0x5E div)
+    cb_vex_rrr(inout cb, 1, 2, 0, op, dst_x, a_x, b_x)
+}
+pub fn cb_vbin_sd_mem(cb: inout CodeBuf, op: u8, dst_x: i32, a_x: i32, base: i32, disp: i32) {
+    cb_vex3(inout cb, 1, 3, 0, 0, a_x, (dst_x >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, op)
+    cb_emit_mem_disp(inout cb, dst_x, base, disp)
+}
+pub fn cb_vbin_ss_mem(cb: inout CodeBuf, op: u8, dst_x: i32, a_x: i32, base: i32, disp: i32) {
+    cb_vex3(inout cb, 1, 2, 0, 0, a_x, (dst_x >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, op)
+    cb_emit_mem_disp(inout cb, dst_x, base, disp)
+}
+pub fn cb_vbin_sd_rdata(cb: inout CodeBuf, op: u8, dst_x: i32, a_x: i32, rdata_off: i32) {
+    cb_vex3(inout cb, 1, 3, 0, 0, a_x, (dst_x >> 3) & 1, 0, 0)
+    cb_emit2(inout cb, op, x64_modrm(0, dst_x, 5))
+    let patch = i32(cb.bytes.len)
+    cb_emit32(inout cb, 0)
+    let next = i32(cb.bytes.len)
+    cb_add_reloc(inout cb, patch, next, RELOC_RDATA(), 0, rdata_off)
+}
+pub fn cb_vbin_ss_rdata(cb: inout CodeBuf, op: u8, dst_x: i32, a_x: i32, rdata_off: i32) {
+    cb_vex3(inout cb, 1, 2, 0, 0, a_x, (dst_x >> 3) & 1, 0, 0)
+    cb_emit2(inout cb, op, x64_modrm(0, dst_x, 5))
+    let patch = i32(cb.bytes.len)
+    cb_emit32(inout cb, 0)
+    let next = i32(cb.bytes.len)
+    cb_add_reloc(inout cb, patch, next, RELOC_RDATA(), 0, rdata_off)
+}
+pub fn cb_vxorpd_rdata(cb: inout CodeBuf, dst_x: i32, src_x: i32, rdata_off: i32) {
+    cb_vex3(inout cb, 1, 1, 0, 0, src_x, (dst_x >> 3) & 1, 0, 0)
+    cb_emit2(inout cb, 0x57, x64_modrm(0, dst_x, 5))
+    let patch = i32(cb.bytes.len)
+    cb_emit32(inout cb, 0)
+    let next = i32(cb.bytes.len)
+    cb_add_reloc(inout cb, patch, next, RELOC_RDATA(), 0, rdata_off)
+}
+pub fn cb_vxorps_rdata(cb: inout CodeBuf, dst_x: i32, src_x: i32, rdata_off: i32) {
+    cb_vex3(inout cb, 1, 0, 0, 0, src_x, (dst_x >> 3) & 1, 0, 0)
+    cb_emit2(inout cb, 0x57, x64_modrm(0, dst_x, 5))
+    let patch = i32(cb.bytes.len)
+    cb_emit32(inout cb, 0)
+    let next = i32(cb.bytes.len)
+    cb_add_reloc(inout cb, patch, next, RELOC_RDATA(), 0, rdata_off)
+}
+pub fn cb_vsqrtsd_rr(cb: inout CodeBuf, dst_x: i32, src_x: i32) {
+    cb_vex_rrr(inout cb, 1, 3, 0, 0x51, dst_x, src_x, src_x)
+}
+pub fn cb_vsqrtss_rr(cb: inout CodeBuf, dst_x: i32, src_x: i32) {
+    cb_vex_rrr(inout cb, 1, 2, 0, 0x51, dst_x, src_x, src_x)
+}
+pub fn cb_vsqrtsd_mem(cb: inout CodeBuf, dst_x: i32, base: i32, disp: i32) {
+    cb_vxorps_xx(inout cb, dst_x, dst_x, dst_x)
+    cb_vex3(inout cb, 1, 3, 0, 0, dst_x, (dst_x >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x51)
+    cb_emit_mem_disp(inout cb, dst_x, base, disp)
+}
+pub fn cb_vsqrtss_mem(cb: inout CodeBuf, dst_x: i32, base: i32, disp: i32) {
+    cb_vxorps_xx(inout cb, dst_x, dst_x, dst_x)
+    cb_vex3(inout cb, 1, 2, 0, 0, dst_x, (dst_x >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x51)
+    cb_emit_mem_disp(inout cb, dst_x, base, disp)
+}
+pub fn cb_vucomiss_xx(cb: inout CodeBuf, a_x: i32, b_x: i32) {
+    // vucomiss xmm[a], xmm[b] (map=1 0F, pp=0, W=0, L=0, op=0x2E)
+    cb_vex3(inout cb, 1, 0, 0, 0, 0, (a_x >> 3) & 1, 0, (b_x >> 3) & 1)
+    cb_emit2(inout cb, 0x2E, x64_modrm(3, a_x, b_x))
+}
+pub fn cb_vucomisd_xm(cb: inout CodeBuf, a_x: i32, base: i32, disp: i32) {
+    cb_vex3(inout cb, 1, 1, 0, 0, 0, (a_x >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x2E)
+    cb_emit_mem_disp(inout cb, a_x, base, disp)
+}
+pub fn cb_vucomiss_xm(cb: inout CodeBuf, a_x: i32, base: i32, disp: i32) {
+    cb_vex3(inout cb, 1, 0, 0, 0, 0, (a_x >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x2E)
+    cb_emit_mem_disp(inout cb, a_x, base, disp)
+}
+pub fn cb_vucomisd_xrdata(cb: inout CodeBuf, a_x: i32, rdata_off: i32) {
+    cb_vex3(inout cb, 1, 1, 0, 0, 0, (a_x >> 3) & 1, 0, 0)
+    cb_emit2(inout cb, 0x2E, x64_modrm(0, a_x, 5))
+    let patch = i32(cb.bytes.len)
+    cb_emit32(inout cb, 0)
+    let next = i32(cb.bytes.len)
+    cb_add_reloc(inout cb, patch, next, RELOC_RDATA(), 0, rdata_off)
+}
+pub fn cb_vucomiss_xrdata(cb: inout CodeBuf, a_x: i32, rdata_off: i32) {
+    cb_vex3(inout cb, 1, 0, 0, 0, 0, (a_x >> 3) & 1, 0, 0)
+    cb_emit2(inout cb, 0x2E, x64_modrm(0, a_x, 5))
+    let patch = i32(cb.bytes.len)
+    cb_emit32(inout cb, 0)
+    let next = i32(cb.bytes.len)
+    cb_add_reloc(inout cb, patch, next, RELOC_RDATA(), 0, rdata_off)
+}
+pub fn cb_vmovdqu_xmm_load(cb: inout CodeBuf, dst_x: i32, base: i32, disp: i32) {
+    // vmovdqu xmm[dst], [base + disp] (128-bit load for callee-saved XMM restore)
+    cb_vex3(inout cb, 1, 2, 0, 0, 0, (dst_x >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x6F)
+    cb_emit_mem_disp(inout cb, dst_x, base, disp)
+}
+pub fn cb_vmovdqu_xmm_store(cb: inout CodeBuf, base: i32, disp: i32, src_x: i32) {
+    // vmovdqu [base + disp], xmm[src] (128-bit store for callee-saved XMM save)
+    cb_vex3(inout cb, 1, 2, 0, 0, 0, (src_x >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x7F)
+    cb_emit_mem_disp(inout cb, src_x, base, disp)
+}
+pub fn cb_vmovsd_load(cb: inout CodeBuf, dst_x: i32, base: i32, disp: i32) {
+    cb_vex3(inout cb, 1, 3, 0, 0, 0, (dst_x >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x10)
+    cb_emit_mem_disp(inout cb, dst_x, base, disp)
+}
+pub fn cb_vmovsd_store(cb: inout CodeBuf, base: i32, disp: i32, src_x: i32) {
+    cb_vex3(inout cb, 1, 3, 0, 0, 0, (src_x >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x11)
+    cb_emit_mem_disp(inout cb, src_x, base, disp)
+}
+pub fn cb_vmovss_load(cb: inout CodeBuf, dst_x: i32, base: i32, disp: i32) {
+    cb_vex3(inout cb, 1, 2, 0, 0, 0, (dst_x >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x10)
+    cb_emit_mem_disp(inout cb, dst_x, base, disp)
+}
+pub fn cb_vmovss_store(cb: inout CodeBuf, base: i32, disp: i32, src_x: i32) {
+    cb_vex3(inout cb, 1, 2, 0, 0, 0, (src_x >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x11)
+    cb_emit_mem_disp(inout cb, src_x, base, disp)
+}
+pub fn cb_vmovsd_load_rdata(cb: inout CodeBuf, dst_x: i32, rdata_off: i32) {
+    cb_vex3(inout cb, 1, 3, 0, 0, 0, (dst_x >> 3) & 1, 0, 0)
+    cb_emit2(inout cb, 0x10, x64_modrm(0, dst_x, 5))
+    let patch = i32(cb.bytes.len)
+    cb_emit32(inout cb, 0)
+    let next = i32(cb.bytes.len)
+    cb_add_reloc(inout cb, patch, next, RELOC_RDATA(), 0, rdata_off)
+}
+pub fn cb_vmovss_load_rdata(cb: inout CodeBuf, dst_x: i32, rdata_off: i32) {
+    cb_vex3(inout cb, 1, 2, 0, 0, 0, (dst_x >> 3) & 1, 0, 0)
+    cb_emit2(inout cb, 0x10, x64_modrm(0, dst_x, 5))
+    let patch = i32(cb.bytes.len)
+    cb_emit32(inout cb, 0)
+    let next = i32(cb.bytes.len)
+    cb_add_reloc(inout cb, patch, next, RELOC_RDATA(), 0, rdata_off)
+}
+fn cb_emit_sib_mem(cb: inout CodeBuf, reg: i32, base: i32, index: i32, scale: i32, disp: i32) {
+    var m: i32 = 0
+    if disp == 0 and (base & 7) != 5 {
+        m = 0
+    } else if disp >= -128 and disp <= 127 {
+        m = 1
+    } else {
+        m = 2
+    }
+    cb_emit2(inout cb, x64_modrm(m, reg, 4), x64_sib(scale, index, base))
+    if m == 1 {
+        cb_emit(inout cb, u8(i64(disp) & 0xFF))
+    } else if m == 2 {
+        cb_emit32(inout cb, u32(i64(disp) & 0xFFFFFFFF))
+    }
+}
+pub fn cb_vmovsd_load_sib(cb: inout CodeBuf, dst_x: i32, base: i32, index: i32, scale: i32, disp: i32) {
+    cb_vex3(inout cb, 1, 3, 0, 0, 0, (dst_x >> 3) & 1, (index >> 3) & 1, (base >> 3) & 1)
+    cb_emit(inout cb, 0x10)
+    cb_emit_sib_mem(inout cb, dst_x, base, index, scale, disp)
+}
+pub fn cb_vmovsd_store_sib(cb: inout CodeBuf, base: i32, index: i32, scale: i32, disp: i32, src_x: i32) {
+    cb_vex3(inout cb, 1, 3, 0, 0, 0, (src_x >> 3) & 1, (index >> 3) & 1, (base >> 3) & 1)
+    cb_emit(inout cb, 0x11)
+    cb_emit_sib_mem(inout cb, src_x, base, index, scale, disp)
+}
+pub fn cb_vmovss_load_sib(cb: inout CodeBuf, dst_x: i32, base: i32, index: i32, scale: i32, disp: i32) {
+    cb_vex3(inout cb, 1, 2, 0, 0, 0, (dst_x >> 3) & 1, (index >> 3) & 1, (base >> 3) & 1)
+    cb_emit(inout cb, 0x10)
+    cb_emit_sib_mem(inout cb, dst_x, base, index, scale, disp)
+}
+pub fn cb_vmovss_store_sib(cb: inout CodeBuf, base: i32, index: i32, scale: i32, disp: i32, src_x: i32) {
+    cb_vex3(inout cb, 1, 2, 0, 0, 0, (src_x >> 3) & 1, (index >> 3) & 1, (base >> 3) & 1)
+    cb_emit(inout cb, 0x11)
+    cb_emit_sib_mem(inout cb, src_x, base, index, scale, disp)
+}
+pub fn cb_vucomisd_xx(cb: inout CodeBuf, a_x: i32, b_x: i32) {
+    // vucomisd xmm[a], xmm[b] (map=1 0F, pp=1 66, W=0, L=0, op=0x2E)
+    cb_vex3(inout cb, 1, 1, 0, 0, 0, (a_x >> 3) & 1, 0, (b_x >> 3) & 1)
+    cb_emit2(inout cb, 0x2E, x64_modrm(3, a_x, b_x))
 }
 pub fn cb_f64_bin(cb: inout CodeBuf, op: u8) {
     // vmovq xmm0, rax; vmovq xmm1, rcx; v<op>sd xmm0, xmm0, xmm1; vmovq rax, xmm0
@@ -853,10 +1209,7 @@ pub fn cb_f64_cmp_setcc(cb: inout CodeBuf, op: i32) {
     }
     // vucomisd xmm0, xmm1 (map=1 0F, pp=1 66, W=0, L=0, op=0x2E)
     cb_vex_rrr(inout cb, 1, 1, 0, 0x2E, 0, 0, 1)
-    if op == TK_EQEQ() { cb_setcc_rax(inout cb, CC_E()) }
-    else if op == TK_NOTEQ() { cb_setcc_rax(inout cb, CC_NE()) }
-    else if op == TK_GT() or op == TK_LT() { cb_setcc_rax(inout cb, CC_A()) }
-    else { cb_setcc_rax(inout cb, CC_AE()) }
+    cb_fp_setcc_rax(inout cb, op)
 }
 
 // Conditional move: cmov<cc> dst, src (64-bit)
@@ -869,6 +1222,20 @@ pub fn cb_cmovcc_rr(cb: inout CodeBuf, cc: u8, dst: i32, src: i32) {
 pub fn cb_popcnt_rr(cb: inout CodeBuf, dst: i32, src: i32) {
     cb_emit(inout cb, 0xF3)
     cb_emit3(inout cb, x64_rex(1, (dst >> 3) & 1, 0, (src >> 3) & 1), 0x0F, 0xB8)
+    cb_emit(inout cb, x64_modrm(3, dst, src))
+}
+
+// lzcnt r64, r64 (F3 REX.W 0F BD /r)
+pub fn cb_lzcnt_rr(cb: inout CodeBuf, dst: i32, src: i32) {
+    cb_emit(inout cb, 0xF3)
+    cb_emit3(inout cb, x64_rex(1, (dst >> 3) & 1, 0, (src >> 3) & 1), 0x0F, 0xBD)
+    cb_emit(inout cb, x64_modrm(3, dst, src))
+}
+
+// tzcnt r64, r64 (F3 REX.W 0F BC /r)
+pub fn cb_tzcnt_rr(cb: inout CodeBuf, dst: i32, src: i32) {
+    cb_emit(inout cb, 0xF3)
+    cb_emit3(inout cb, x64_rex(1, (dst >> 3) & 1, 0, (src >> 3) & 1), 0x0F, 0xBC)
     cb_emit(inout cb, x64_modrm(3, dst, src))
 }
 
@@ -964,4 +1331,206 @@ pub fn cb_avx2_hsum_i32x8(cb: inout CodeBuf, slot: i32) {
     // vmovd eax, xmm4; movsxd rax, eax
     cb_vmovd_rx(inout cb, REG_RAX(), 4)
     cb_cast_rax(inout cb, 4, true)
+}
+
+// ---------- Stage 4: General 256-bit AVX2 / FMA3 Vector Encoders ----------
+
+pub fn cb_vmovaps_ymm_rr(cb: inout CodeBuf, dst: i32, src: i32) {
+    if dst == src { return }
+    cb_vex_rrr(inout cb, 1, 0, 1, 0x28, dst, 0, src)
+}
+
+pub fn cb_vmovupd_load_disp(cb: inout CodeBuf, dst: i32, base: i32, disp: i32) {
+    cb_vex3(inout cb, 1, 1, 0, 1, 0, (dst >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x10)
+    cb_emit_mem_disp(inout cb, dst, base, disp)
+}
+pub fn cb_vmovupd_store_disp(cb: inout CodeBuf, base: i32, disp: i32, src: i32) {
+    cb_vex3(inout cb, 1, 1, 0, 1, 0, (src >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x11)
+    cb_emit_mem_disp(inout cb, src, base, disp)
+}
+pub fn cb_vmovups_load_disp(cb: inout CodeBuf, dst: i32, base: i32, disp: i32) {
+    cb_vex3(inout cb, 1, 0, 0, 1, 0, (dst >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x10)
+    cb_emit_mem_disp(inout cb, dst, base, disp)
+}
+pub fn cb_vmovups_store_disp(cb: inout CodeBuf, base: i32, disp: i32, src: i32) {
+    cb_vex3(inout cb, 1, 0, 0, 1, 0, (src >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0x11)
+    cb_emit_mem_disp(inout cb, src, base, disp)
+}
+pub fn cb_vmovdqu_load_rdata(cb: inout CodeBuf, dst: i32, rdata_off: i32) {
+    cb_vex3(inout cb, 1, 2, 0, 1, 0, (dst >> 3) & 1, 0, 0)
+    cb_emit2(inout cb, 0x6F, x64_modrm(0, dst, 5))
+    let patch = i32(cb.bytes.len)
+    cb_emit32(inout cb, 0)
+    let next = i32(cb.bytes.len)
+    cb_add_reloc(inout cb, patch, next, RELOC_RDATA(), 0, rdata_off)
+}
+
+// Broadcasts from XMM low lane to all 256-bit YMM lanes
+pub fn cb_vpbroadcastw(cb: inout CodeBuf, dst: i32, src_x: i32) { cb_vex_rrr(inout cb, 2, 1, 1, 0x79, dst, 0, src_x) }
+pub fn cb_vpbroadcastq(cb: inout CodeBuf, dst: i32, src_x: i32) { cb_vex_rrr(inout cb, 2, 1, 1, 0x59, dst, 0, src_x) }
+pub fn cb_vbroadcastsd(cb: inout CodeBuf, dst: i32, src_x: i32) { cb_vex_rrr(inout cb, 2, 1, 1, 0x19, dst, 0, src_x) }
+
+// 256-bit packed f64 (4xf64) & f32 (8xf32) ALU + FMA3
+pub fn cb_vaddpd(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0x58, dst, a, b) }
+pub fn cb_vsubpd(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0x5C, dst, a, b) }
+pub fn cb_vmulpd(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0x59, dst, a, b) }
+pub fn cb_vdivpd(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0x5E, dst, a, b) }
+pub fn cb_vminpd(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0x5D, dst, a, b) }
+pub fn cb_vmaxpd(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0x5F, dst, a, b) }
+pub fn cb_vfmadd231pd(cb: inout CodeBuf, dst: i32, a: i32, b: i32) {
+    // VEX.256.66.0F38.W1 B8 /r: dst = a * b + dst
+    cb_vex3(inout cb, 2, 1, 1, 1, a, (dst >> 3) & 1, 0, (b >> 3) & 1)
+    cb_emit2(inout cb, 0xB8, x64_modrm(3, dst, b))
+}
+pub fn cb_vfmadd213pd(cb: inout CodeBuf, dst: i32, a: i32, b: i32) {
+    // VEX.256.66.0F38.W1 A8 /r: dst = dst * a + b
+    cb_vex3(inout cb, 2, 1, 1, 1, a, (dst >> 3) & 1, 0, (b >> 3) & 1)
+    cb_emit2(inout cb, 0xA8, x64_modrm(3, dst, b))
+}
+pub fn cb_vsubps(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 0, 1, 0x5C, dst, a, b) }
+pub fn cb_vdivps(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 0, 1, 0x5E, dst, a, b) }
+pub fn cb_vminps(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 0, 1, 0x5D, dst, a, b) }
+pub fn cb_vmaxps(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 0, 1, 0x5F, dst, a, b) }
+pub fn cb_vfmadd213ps(cb: inout CodeBuf, dst: i32, a: i32, b: i32) {
+    cb_vex_rrr(inout cb, 2, 1, 1, 0xA8, dst, a, b)
+}
+
+// 256-bit packed integer ALU (16xi16, 8xi32, 4xi64)
+pub fn cb_vpaddw(cb: inout CodeBuf, dst: i32, a: i32, b: i32)   { cb_vex_rrr(inout cb, 1, 1, 1, 0xFD, dst, a, b) }
+pub fn cb_vpsubw(cb: inout CodeBuf, dst: i32, a: i32, b: i32)   { cb_vex_rrr(inout cb, 1, 1, 1, 0xF9, dst, a, b) }
+pub fn cb_vpsubq(cb: inout CodeBuf, dst: i32, a: i32, b: i32)   { cb_vex_rrr(inout cb, 1, 1, 1, 0xFB, dst, a, b) }
+pub fn cb_vpmullw(cb: inout CodeBuf, dst: i32, a: i32, b: i32)  { cb_vex_rrr(inout cb, 1, 1, 1, 0xD5, dst, a, b) }
+pub fn cb_vpmuludq(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0xF4, dst, a, b) }
+pub fn cb_vpmuludq_m(cb: inout CodeBuf, dst: i32, a: i32, base: i32, disp: i32) {
+    cb_vex3(inout cb, 1, 1, 0, 1, a, (dst >> 3) & 1, 0, (base >> 3) & 1)
+    cb_emit(inout cb, 0xF4)
+    cb_emit_mem_disp(inout cb, dst, base, disp)
+}
+
+// 256-bit packed integer shifts by immediate (vvvv=dst, reg=ext, rm=src)
+fn cb_vshift_imm(cb: inout CodeBuf, op: u8, ext: i32, dst: i32, src: i32, imm: u8) {
+    cb_vex3(inout cb, 1, 1, 0, 1, dst, 0, 0, (src >> 3) & 1)
+    cb_emit3(inout cb, op, x64_modrm(3, ext, src), imm)
+}
+pub fn cb_vpsllw_i(cb: inout CodeBuf, dst: i32, src: i32, imm: u8) { cb_vshift_imm(inout cb, 0x71, 6, dst, src, imm) }
+pub fn cb_vpsrlw_i(cb: inout CodeBuf, dst: i32, src: i32, imm: u8) { cb_vshift_imm(inout cb, 0x71, 2, dst, src, imm) }
+pub fn cb_vpsraw_i(cb: inout CodeBuf, dst: i32, src: i32, imm: u8) { cb_vshift_imm(inout cb, 0x71, 4, dst, src, imm) }
+pub fn cb_vpslld_i(cb: inout CodeBuf, dst: i32, src: i32, imm: u8) { cb_vshift_imm(inout cb, 0x72, 6, dst, src, imm) }
+pub fn cb_vpsrld_i(cb: inout CodeBuf, dst: i32, src: i32, imm: u8) { cb_vshift_imm(inout cb, 0x72, 2, dst, src, imm) }
+pub fn cb_vpsrad_i(cb: inout CodeBuf, dst: i32, src: i32, imm: u8) { cb_vshift_imm(inout cb, 0x72, 4, dst, src, imm) }
+pub fn cb_vpsllq_i(cb: inout CodeBuf, dst: i32, src: i32, imm: u8) { cb_vshift_imm(inout cb, 0x73, 6, dst, src, imm) }
+pub fn cb_vpsrlq_i(cb: inout CodeBuf, dst: i32, src: i32, imm: u8) { cb_vshift_imm(inout cb, 0x73, 2, dst, src, imm) }
+
+// 256-bit packed integer shifts by XMM count
+pub fn cb_vpsllw(cb: inout CodeBuf, dst: i32, a: i32, cnt_x: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0xF1, dst, a, cnt_x) }
+pub fn cb_vpsrlw(cb: inout CodeBuf, dst: i32, a: i32, cnt_x: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0xD1, dst, a, cnt_x) }
+pub fn cb_vpsraw(cb: inout CodeBuf, dst: i32, a: i32, cnt_x: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0xE1, dst, a, cnt_x) }
+pub fn cb_vpslld(cb: inout CodeBuf, dst: i32, a: i32, cnt_x: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0xF2, dst, a, cnt_x) }
+pub fn cb_vpsrld(cb: inout CodeBuf, dst: i32, a: i32, cnt_x: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0xD2, dst, a, cnt_x) }
+pub fn cb_vpsrad(cb: inout CodeBuf, dst: i32, a: i32, cnt_x: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0xE2, dst, a, cnt_x) }
+pub fn cb_vpsllq(cb: inout CodeBuf, dst: i32, a: i32, cnt_x: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0xF3, dst, a, cnt_x) }
+pub fn cb_vpsrlq(cb: inout CodeBuf, dst: i32, a: i32, cnt_x: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0xD3, dst, a, cnt_x) }
+
+// 256-bit packed integer & float compares
+pub fn cb_vpcmpeqw(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0x75, dst, a, b) }
+pub fn cb_vpcmpeqd(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0x76, dst, a, b) }
+pub fn cb_vpcmpeqq(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 2, 1, 1, 0x29, dst, a, b) }
+pub fn cb_vpcmpgtb(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0x64, dst, a, b) }
+pub fn cb_vpcmpgtw(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0x65, dst, a, b) }
+pub fn cb_vpcmpgtd(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0x66, dst, a, b) }
+pub fn cb_vpcmpgtq(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 2, 1, 1, 0x37, dst, a, b) }
+pub fn cb_vcmppd(cb: inout CodeBuf, dst: i32, a: i32, b: i32, imm: u8) {
+    cb_vex_rrr(inout cb, 1, 1, 1, 0xC2, dst, a, b)
+    cb_emit(inout cb, imm)
+}
+pub fn cb_vcmpps(cb: inout CodeBuf, dst: i32, a: i32, b: i32, imm: u8) {
+    cb_vex_rrr(inout cb, 1, 0, 1, 0xC2, dst, a, b)
+    cb_emit(inout cb, imm)
+}
+
+// 256-bit packed min/max & blends (select: dst = mask ? b : a)
+pub fn cb_vpminub(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0xDA, dst, a, b) }
+pub fn cb_vpmaxub(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0xDE, dst, a, b) }
+pub fn cb_vpminsb(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 2, 1, 1, 0x38, dst, a, b) }
+pub fn cb_vpmaxsb(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 2, 1, 1, 0x3C, dst, a, b) }
+pub fn cb_vpminsw(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0xEA, dst, a, b) }
+pub fn cb_vpmaxsw(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 1, 1, 1, 0xEE, dst, a, b) }
+pub fn cb_vpminuw(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 2, 1, 1, 0x3A, dst, a, b) }
+pub fn cb_vpmaxuw(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 2, 1, 1, 0x3E, dst, a, b) }
+pub fn cb_vpminsd(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 2, 1, 1, 0x39, dst, a, b) }
+pub fn cb_vpmaxsd(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 2, 1, 1, 0x3D, dst, a, b) }
+pub fn cb_vpminud(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 2, 1, 1, 0x3B, dst, a, b) }
+pub fn cb_vpmaxud(cb: inout CodeBuf, dst: i32, a: i32, b: i32) { cb_vex_rrr(inout cb, 2, 1, 1, 0x3F, dst, a, b) }
+
+pub fn cb_vpblendvb(cb: inout CodeBuf, dst: i32, a: i32, b: i32, mask: i32) {
+    cb_vex_rrr(inout cb, 3, 1, 1, 0x4C, dst, a, b)
+    cb_emit(inout cb, u8((mask & 15) << 4))
+}
+pub fn cb_vblendvpd(cb: inout CodeBuf, dst: i32, a: i32, b: i32, mask: i32) {
+    cb_vex_rrr(inout cb, 3, 1, 1, 0x4B, dst, a, b)
+    cb_emit(inout cb, u8((mask & 15) << 4))
+}
+pub fn cb_vblendvps(cb: inout CodeBuf, dst: i32, a: i32, b: i32, mask: i32) {
+    cb_vex_rrr(inout cb, 3, 1, 1, 0x4A, dst, a, b)
+    cb_emit(inout cb, u8((mask & 15) << 4))
+}
+
+// 256-bit horizontal reductions using ONLY scratch ymm0/ymm1 (safe for YMM regalloc in ymm2..ymm15!)
+pub fn cb_vreduce_i32x8_rax(cb: inout CodeBuf, src: i32, op_byte: u8) {
+    // vextracti128 xmm0, ymm[src], 1
+    cb_vex3(inout cb, 3, 1, 0, 1, 0, (src >> 3) & 1, 0, 0)
+    cb_emit3(inout cb, 0x39, x64_modrm(3, src, 0), 1)
+    // v<op> xmm0, xmm0, xmm[src]
+    cb_vex_rrr(inout cb, 1, 1, 0, op_byte, 0, 0, src)
+    // vpshufd xmm1, xmm0, 0x4E
+    cb_vex3(inout cb, 1, 1, 0, 0, 0, 0, 0, 0)
+    cb_emit3(inout cb, 0x70, x64_modrm(3, 1, 0), 0x4E)
+    cb_vex_rrr(inout cb, 1, 1, 0, op_byte, 0, 0, 1)
+    // vpshufd xmm1, xmm0, 0xB1
+    cb_vex3(inout cb, 1, 1, 0, 0, 0, 0, 0, 0)
+    cb_emit3(inout cb, 0x70, x64_modrm(3, 1, 0), 0xB1)
+    cb_vex_rrr(inout cb, 1, 1, 0, op_byte, 0, 0, 1)
+    cb_vmovd_rx(inout cb, REG_RAX(), 0)
+    cb_cast_rax(inout cb, 4, true)
+}
+
+pub fn cb_vreduce_i64x4_rax(cb: inout CodeBuf, src: i32, op_byte: u8) {
+    // vextracti128 xmm0, ymm[src], 1
+    cb_vex3(inout cb, 3, 1, 0, 1, 0, (src >> 3) & 1, 0, 0)
+    cb_emit3(inout cb, 0x39, x64_modrm(3, src, 0), 1)
+    cb_vex_rrr(inout cb, 1, 1, 0, op_byte, 0, 0, src)
+    // vpshufd xmm1, xmm0, 0xEE
+    cb_vex3(inout cb, 1, 1, 0, 0, 0, 0, 0, 0)
+    cb_emit3(inout cb, 0x70, x64_modrm(3, 1, 0), 0xEE)
+    cb_vex_rrr(inout cb, 1, 1, 0, op_byte, 0, 0, 1)
+    cb_vmovq_rx(inout cb, REG_RAX(), 0)
+}
+
+pub fn cb_vreduce_f64x4_xmm0(cb: inout CodeBuf, src: i32, op_byte: u8) {
+    // vextractf128 xmm0, ymm[src], 1
+    cb_vex3(inout cb, 3, 1, 0, 1, 0, (src >> 3) & 1, 0, 0)
+    cb_emit3(inout cb, 0x19, x64_modrm(3, src, 0), 1)
+    cb_vex_rrr(inout cb, 1, 1, 0, op_byte, 0, 0, src)
+    // vpermilpd xmm1, xmm0, 1 (or vunpckhpd xmm1, xmm0, xmm0: VEX.128.66.0F 15 /r)
+    cb_vex_rrr(inout cb, 1, 1, 0, 0x15, 1, 0, 0)
+    cb_vex_rrr(inout cb, 1, 3, 0, op_byte, 0, 0, 1)
+}
+
+pub fn cb_vreduce_f32x8_xmm0(cb: inout CodeBuf, src: i32, op_byte: u8) {
+    // vextractf128 xmm0, ymm[src], 1
+    cb_vex3(inout cb, 3, 1, 0, 1, 0, (src >> 3) & 1, 0, 0)
+    cb_emit3(inout cb, 0x19, x64_modrm(3, src, 0), 1)
+    cb_vex_rrr(inout cb, 1, 0, 0, op_byte, 0, 0, src)
+    // vshufps xmm1, xmm0, xmm0, 0x4E
+    cb_vex3(inout cb, 1, 0, 0, 0, 0, 0, 0, 0)
+    cb_emit3(inout cb, 0xC6, x64_modrm(3, 1, 0), 0x4E)
+    cb_vex_rrr(inout cb, 1, 0, 0, op_byte, 0, 0, 1)
+    // vshufps xmm1, xmm0, xmm0, 0xB1
+    cb_vex3(inout cb, 1, 0, 0, 0, 0, 0, 0, 0)
+    cb_emit3(inout cb, 0xC6, x64_modrm(3, 1, 0), 0xB1)
+    cb_vex_rrr(inout cb, 1, 2, 0, op_byte, 0, 0, 1)
 }

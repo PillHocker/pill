@@ -1,0 +1,28 @@
+// benchmarks/probes/hashmap.blood
+namespace app
+@overflow(wrap)
+pub fn main() -> u8 {
+    let cap: u64 = 65536
+    let mask: u64 = 65535
+    let keys = Vec.with_capacity<u64>(cap)
+    let vals = Vec.with_capacity<u64>(cap)
+    for i in 0..cap { keys.push(0u64); vals.push(0u64) }
+    let x: u64 = 0x9e3779b97f4a7c15u64
+    for k in 0..300000i64 {
+        x = x * 6364136223846793005u64 + 1442695040888963407u64
+        let key = ((x >> 16) & 32767u64) + 1u64
+        let idx = ((key * 11400714819323198485u64) >> 48) & mask
+        while keys[idx] != 0u64 && keys[idx] != key { idx = (idx + 1u64) & mask }
+        keys[idx] = key
+        vals[idx] += (key & 255u64) + 1u64
+    }
+    let acc: u64 = 0
+    for k in 0..300000i64 {
+        x = x * 6364136223846793005u64 + 1442695040888963407u64
+        let key = ((x >> 16) & 32767u64) + 1u64
+        let idx = ((key * 11400714819323198485u64) >> 48) & mask
+        while keys[idx] != 0u64 && keys[idx] != key { idx = (idx + 1u64) & mask }
+        if keys[idx] == key { acc += vals[idx] }
+    }
+    (acc % 251u64).to_u8()
+}

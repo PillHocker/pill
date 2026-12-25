@@ -1,0 +1,14 @@
+// benchmarks/probes/nqueens.blood
+namespace app
+pub fn solve(all: i64, cols: i64, d1: i64, d2: i64) -> i64 {
+    if cols == all { return 1 }
+    let free: i64 = all & ((cols | d1 | d2) ^ -1)
+    let c: i64 = 0
+    while free != 0 {
+        let bit = free & (0 - free)
+        free = free ^ bit
+        c += solve(all, cols | bit, (d1 | bit) << 1, (d2 | bit) >> 1)
+    }
+    c
+}
+pub fn main() -> u8 { (solve(4095, 0, 0, 0) % 251).to_u8() }

@@ -99,16 +99,35 @@ pub fn parse_file(
             intpool_push(inout imports, id)
             continue
         }
+        var fn_attrs: i32 = 0
+        while p_match(inout p, TK_AT()) {
+            let at = p_expect(inout p, TK_IDENT(), "expected attribute name after '@'", inout diag)
+            let aname = tok_text(ar, at)
+            if bytes_eq(aname, "inline") { fn_attrs = fn_attrs | 256 }
+            else if bytes_eq(aname, "noinline") { fn_attrs = fn_attrs | 512 }
+            else if bytes_eq(aname, "fast_math") { fn_attrs = fn_attrs | 1024 }
+            else { diag_error(inout diag, p.file_name, at.line, at.col, "unknown function attribute") }
+        }
         var is_pub: i32 = 0
         if p_match(inout p, TK_PUB()) {
             is_pub = 1
         }
+        while p_match(inout p, TK_AT()) {
+            let at = p_expect(inout p, TK_IDENT(), "expected attribute name after '@'", inout diag)
+            let aname = tok_text(ar, at)
+            if bytes_eq(aname, "inline") { fn_attrs = fn_attrs | 256 }
+            else if bytes_eq(aname, "noinline") { fn_attrs = fn_attrs | 512 }
+            else if bytes_eq(aname, "fast_math") { fn_attrs = fn_attrs | 1024 }
+            else { diag_error(inout diag, p.file_name, at.line, at.col, "unknown function attribute") }
+        }
         let k = p_peek(p).kind
         if k == TK_EXTERN() {
             let id = parse_fn(inout p, inout ar, is_pub, 1, inout diag)
+            ar.ptr[usize(id)].pad = ar.ptr[usize(id)].pad | fn_attrs
             intpool_push(inout decls, id)
         } else if k == TK_FN() {
             let id = parse_fn(inout p, inout ar, is_pub, 0, inout diag)
+            ar.ptr[usize(id)].pad = ar.ptr[usize(id)].pad | fn_attrs
             intpool_push(inout decls, id)
         } else if k == TK_STRUCT() {
             let id = parse_struct(inout p, inout ar, is_pub, inout diag)
@@ -907,6 +926,8 @@ fn parse_primary(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i3
         p_advance(inout p)
         let id = ast_alloc(inout ar, NK_FLOAT(), p.file_id, t.line, t.col)
         ar.ptr[usize(id)].int_val = t.int_val
+        ar.ptr[usize(id)].name_start = t.start
+        ar.ptr[usize(id)].name_len = t.len
         return id
     }
     if t.kind == TK_BYTE() {

@@ -1,0 +1,45 @@
+// benchmarks/probes/crc32.pill: IEEE CRC32 table-driven checksum
+extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8
+
+fn crc32_buf(tab: *u32, buf: *u8, n: usize, seed: u32) -> u32 {
+    var c = seed ^ 0xFFFFFFFF
+    var i: usize = 0
+    while i < n {
+        let idx = usize((c ^ u32(buf[i])) & 255)
+        c = (c >> 8) ^ tab[idx]
+        i += 1
+    }
+    return c ^ 0xFFFFFFFF
+}
+
+fn main() -> i32 {
+    let tab = mmap(0, 1024, 3, 34, -1, 0) as *mut u32
+    var i: u32 = 0
+    while i < 256 {
+        var c = i
+        var b: i32 = 0
+        while b < 8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0xEDB88320
+            } else {
+                c = c >> 1
+            }
+            b += 1
+        }
+        tab[usize(i)] = c
+        i += 1
+    }
+
+    let n: usize = 1048576
+    let buf = mmap(0, u64(n), 3, 34, -1, 0)
+    var j: usize = 0
+    while j < n { buf[j] = u8((j * 131 + 17) & 255); j += 1 }
+
+    var crc: u32 = 0
+    var r: i64 = 0
+    while r < 24 {
+        crc = crc32_buf(tab as *u32, buf, n, crc)
+        r += 1
+    }
+    return i32(crc % 251)
+}

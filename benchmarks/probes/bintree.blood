@@ -1,0 +1,35 @@
+// benchmarks/probes/bintree.blood
+namespace app
+@derive(Copy)
+pub struct TreeNode { key: i64, left: i32, right: i32 }
+pub fn tree_sum(nodes: [TreeNode], idx: i32, depth: i64) -> i64 {
+    if idx < 0 { return 0 }
+    let nd = nodes[idx.to_u64()]
+    nd.key * depth + tree_sum(nodes, nd.left, depth + 1) + tree_sum(nodes, nd.right, depth + 1)
+}
+@overflow(wrap)
+pub fn main() -> u8 {
+    let n: u64 = 120000
+    let nodes = Vec.with_capacity<TreeNode>(n)
+    for i in 0..n { nodes.push(TreeNode { key: 0, left: -1, right: -1 }) }
+    let x: u64 = 12345678901234567
+    nodes[0] = TreeNode { key: 500000, left: -1, right: -1 }
+    for count in 1..n {
+        x = x * 6364136223846793005u64 + 1442695040888963407u64
+        let key = ((x >> 20) & 1048575u64).to_i64()
+        nodes[count] = TreeNode { key: key, left: -1, right: -1 }
+        let cur: u64 = 0
+        while true {
+            if key < nodes[cur].key {
+                if nodes[cur].left < 0 { nodes[cur].left = count.to_i32(); break }
+                cur = nodes[cur].left.to_u64()
+            } else {
+                if nodes[cur].right < 0 { nodes[cur].right = count.to_i32(); break }
+                cur = nodes[cur].right.to_u64()
+            }
+        }
+    }
+    let acc: u64 = 0
+    for r in 0..4u64 { acc += tree_sum(nodes.view_of()[0..n.black_box()], 0, 1).to_u64() }
+    (acc % 251u64).to_u8()
+}

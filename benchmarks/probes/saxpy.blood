@@ -1,0 +1,14 @@
+// benchmarks/probes/saxpy.blood
+namespace app
+@inline(never)
+pub fn saxpy(x: [f64], mut y: Vec<f64>, n: u64, k: f64) {
+    for i in 0..n { y[i] = y[i] + x[i] * k }
+}
+pub fn main() -> u8 {
+    let n: u64 = 16384
+    let x = Vec.with_capacity<f64>(n)
+    let y = Vec.with_capacity<f64>(n)
+    for i in 0..n { x.push((i & 7).to_f64()); y.push(1.0) }
+    for r in 0..3000u64 { saxpy(x.view_of()[0..n], mut y, n.black_box(), 0.5) }
+    (y[5].to_i64() % 251).to_u8()
+}

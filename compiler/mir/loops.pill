@@ -1,0 +1,1622 @@
+// compiler/mir/loops.pill — Dominator tree, natural loop detection, induction variables, and trip counts.
+// Shared analysis used by MIR passes (GVN, LICM, IVSR, vectorization) and the x86-64 backend.
+
+// sizeof(MirLoop) = 16 * 4 + 4 * 8 = 96 bytes
+pub struct MirLoop {
+    header: i32,
+    latch: i32,
+    latch_count: i32,
+    preheader: i32,
+    exiting_blk: i32,
+    exit_blk: i32,
+    exit_count: i32,
+    depth: i32,
+    parent: i32,
+    body_start: i32,
+    body_count: i32,
+    is_innermost: i32,
+    iv_alloca: i32,
+    iv_cmp_op: i32,
+    iv_signed: i32,
+    iv_limit_val: i32,
+    iv_has_start: i32,
+    iv_has_limit_const: i32,
+    has_trip_count: i32,
+    pad: i32,
+    iv_start: i64,
+    iv_step: i64,
+    iv_limit_const: i64,
+    trip_count: i64,
+}
+
+pub struct MirLoopInfo {
+    nb: i32,
+    rpo: IntPool,
+    rpo_pos: *mut i32,
+    succ_a: *mut i32,
+    succ_b: *mut i32,
+    preds_start: *mut i32,
+    preds_count: *mut i32,
+    preds: IntPool,
+    idom: *mut i32,
+    dom_child_head: *mut i32,
+    dom_child_next: *mut i32,
+    loops: *mut MirLoop,
+    loops_len: i32,
+    loops_cap: i32,
+    loop_blocks: IntPool,
+    blk_depth: *mut i32,
+    blk_loop: *mut i32,
+}
+
+pub fn mir_free_loops(li: inout MirLoopInfo) {
+    mem_free(li.rpo.ptr as *mut u8)
+    mem_free(li.rpo_pos as *mut u8)
+    mem_free(li.succ_a as *mut u8)
+    mem_free(li.succ_b as *mut u8)
+    mem_free(li.preds_start as *mut u8)
+    mem_free(li.preds_count as *mut u8)
+    mem_free(li.preds.ptr as *mut u8)
+    mem_free(li.idom as *mut u8)
+    mem_free(li.dom_child_head as *mut u8)
+    mem_free(li.dom_child_next as *mut u8)
+    mem_free(li.loops as *mut u8)
+    mem_free(li.loop_blocks.ptr as *mut u8)
+    mem_free(li.blk_depth as *mut u8)
+    mem_free(li.blk_loop as *mut u8)
+}
+
+pub fn mir_dominates(li: let MirLoopInfo, a: i32, b: i32) -> bool {
+    if a < 0 or b < 0 or a >= li.nb or b >= li.nb { return false }
+    if li.rpo_pos[usize(a)] < 0 or li.rpo_pos[usize(b)] < 0 { return false }
+    var cur = b
+    var guard: i32 = 0
+    while cur >= 0 and guard <= li.nb {
+        if cur == a { return true }
+        if cur == 0 { return false }
+        let next = li.idom[usize(cur)]
+        if next == cur { return false }
+        cur = next
+        guard += 1
+    }
+    return false
+}
+
+pub fn mir_loop_contains(li: let MirLoopInfo, loop_idx: i32, bi: i32) -> bool {
+    if loop_idx < 0 or loop_idx >= li.loops_len { return false }
+    let lp = li.loops[usize(loop_idx)]
+    var i: i32 = 0
+    while i < lp.body_count {
+        if li.loop_blocks.ptr[usize(lp.body_start + i)] == bi {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn mir_dom_intersect(idom: *mut i32, rpo_pos: *mut i32, b1_in: i32, b2_in: i32) -> i32 {
+    var f1 = b1_in
+    var f2 = b2_in
+    while f1 != f2 {
+        while rpo_pos[usize(f1)] > rpo_pos[usize(f2)] {
+            f1 = idom[usize(f1)]
+        }
+        while rpo_pos[usize(f2)] > rpo_pos[usize(f1)] {
+            f2 = idom[usize(f2)]
+        }
+    }
+    return f1
+}
+
+fn mir_invert_cmp_op(op: i32) -> i32 {
+    if op == MOP_EQ() { return MOP_NE() }
+    if op == MOP_NE() { return MOP_EQ() }
+    if op == MOP_LT() { return MOP_GE() }
+    if op == MOP_LE() { return MOP_GT() }
+    if op == MOP_GT() { return MOP_LE() }
+    if op == MOP_GE() { return MOP_LT() }
+    return op
+}
+
+fn mir_flip_cmp_op(op: i32) -> i32 {
+    if op == MOP_LT() { return MOP_GT() }
+    if op == MOP_LE() { return MOP_GE() }
+    if op == MOP_GT() { return MOP_LT() }
+    if op == MOP_GE() { return MOP_LE() }
+    return op
+}
+
+fn mir_push_loop(li: inout MirLoopInfo, lp: MirLoop) -> i32 {
+    if li.loops_len >= li.loops_cap {
+        var ncap = li.loops_cap * 2
+        if ncap < 8 { ncap = 8 }
+        let np = mem_alloc(usize(ncap) * 112) as *mut MirLoop
+        mem_copy(np as *mut u8, li.loops as *u8, usize(li.loops_len) * 112)
+        mem_free(li.loops as *mut u8)
+        li.loops = np
+        li.loops_cap = ncap
+    }
+    let idx = li.loops_len
+    li.loops[usize(idx)] = lp
+    li.loops_len += 1
+    return idx
+}
+
+// Analyze CFG, dominator tree, natural loops, induction variables, and trip counts for `fn_id`.
+pub fn mir_analyze_loops(m: let MirModule, fn_id: i32) -> MirLoopInfo {
+    let fe = m.funcs[usize(fn_id)]
+    let nb = fe.blocks_count
+    let nb_u = usize(nb + 1)
+
+    var li = MirLoopInfo {
+        nb: nb,
+        rpo: intpool_new(nb_u),
+        rpo_pos: mem_alloc(nb_u * 4) as *mut i32,
+        succ_a: mem_alloc(nb_u * 4) as *mut i32,
+        succ_b: mem_alloc(nb_u * 4) as *mut i32,
+        preds_start: mem_alloc(nb_u * 4) as *mut i32,
+        preds_count: mem_alloc(nb_u * 4) as *mut i32,
+        preds: intpool_new(nb_u * 2),
+        idom: mem_alloc(nb_u * 4) as *mut i32,
+        dom_child_head: mem_alloc(nb_u * 4) as *mut i32,
+        dom_child_next: mem_alloc(nb_u * 4) as *mut i32,
+        loops: mem_alloc(usize(8) * 112) as *mut MirLoop,
+        loops_len: 0,
+        loops_cap: 8,
+        loop_blocks: intpool_new(nb_u * 2),
+        blk_depth: mem_alloc(nb_u * 4) as *mut i32,
+        blk_loop: mem_alloc(nb_u * 4) as *mut i32,
+    }
+    var i: i32 = 0
+    while i < nb {
+        li.rpo_pos[usize(i)] = -1
+        li.succ_a[usize(i)] = -1
+        li.succ_b[usize(i)] = -1
+        li.preds_start[usize(i)] = 0
+        li.preds_count[usize(i)] = 0
+        li.idom[usize(i)] = -1
+        li.dom_child_head[usize(i)] = -1
+        li.dom_child_next[usize(i)] = -1
+        li.blk_depth[usize(i)] = 0
+        li.blk_loop[usize(i)] = -1
+        i += 1
+    }
+    if nb <= 0 {
+        return li
+    }
+
+    // 1. Extract successors from block terminators
+    i = 0
+    while i < nb {
+        let blk = m.blocks[usize(fe.blocks_start + i)]
+        var cur = blk.insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead != 0 { continue }
+            if ins.op == MOP_BR() {
+                let t = ins.a - fe.blocks_start
+                if t >= 0 and t < nb { li.succ_a[usize(i)] = t }
+                break
+            } else if ins.op == MOP_BR_COND() {
+                let t1 = ins.b - fe.blocks_start
+                let t2 = ins.c - fe.blocks_start
+                if t1 >= 0 and t1 < nb { li.succ_a[usize(i)] = t1 }
+                if t2 >= 0 and t2 < nb and t2 != t1 { li.succ_b[usize(i)] = t2 }
+                break
+            } else if ins.op == MOP_RET() {
+                break
+            }
+        }
+        i += 1
+    }
+
+    // 2. Iterative DFS for postorder -> reverse postorder (RPO)
+    let state = mem_alloc(nb_u)
+    var stk_blk = intpool_new(nb_u)
+    var post = intpool_new(nb_u)
+    intpool_push(inout stk_blk, 0)
+    state[0] = 1
+    while stk_blk.len > 0 {
+        let top = stk_blk.ptr[stk_blk.len - 1]
+        let st = state[usize(top)]
+        if st == 1 {
+            state[usize(top)] = 2
+            let s1 = li.succ_a[usize(top)]
+            if s1 >= 0 and state[usize(s1)] == 0 {
+                state[usize(s1)] = 1
+                intpool_push(inout stk_blk, s1)
+            }
+        } else if st == 2 {
+            state[usize(top)] = 3
+            let s2 = li.succ_b[usize(top)]
+            if s2 >= 0 and state[usize(s2)] == 0 {
+                state[usize(s2)] = 1
+                intpool_push(inout stk_blk, s2)
+            }
+        } else {
+            stk_blk.len -= 1
+            intpool_push(inout post, top)
+        }
+    }
+    var pi = i32(post.len) - 1
+    while pi >= 0 {
+        let b = post.ptr[usize(pi)]
+        li.rpo_pos[usize(b)] = i32(li.rpo.len)
+        intpool_push(inout li.rpo, b)
+        pi -= 1
+    }
+    mem_free(state)
+    mem_free(stk_blk.ptr as *mut u8)
+    mem_free(post.ptr as *mut u8)
+
+    // 3. Build CSR predecessor lists (reachable blocks only)
+    var oi: usize = 0
+    while oi < li.rpo.len {
+        let b = li.rpo.ptr[oi]
+        let s1 = li.succ_a[usize(b)]
+        let s2 = li.succ_b[usize(b)]
+        if s1 >= 0 { li.preds_count[usize(s1)] += 1 }
+        if s2 >= 0 { li.preds_count[usize(s2)] += 1 }
+        oi += 1
+    }
+    var total_preds: i32 = 0
+    i = 0
+    while i < nb {
+        li.preds_start[usize(i)] = total_preds
+        total_preds += li.preds_count[usize(i)]
+        li.preds_count[usize(i)] = 0
+        i += 1
+    }
+    var z: i32 = 0
+    while z < total_preds {
+        intpool_push(inout li.preds, -1)
+        z += 1
+    }
+    oi = 0
+    while oi < li.rpo.len {
+        let b = li.rpo.ptr[oi]
+        let s1 = li.succ_a[usize(b)]
+        let s2 = li.succ_b[usize(b)]
+        if s1 >= 0 {
+            let slot = li.preds_start[usize(s1)] + li.preds_count[usize(s1)]
+            li.preds.ptr[usize(slot)] = b
+            li.preds_count[usize(s1)] += 1
+        }
+        if s2 >= 0 {
+            let slot = li.preds_start[usize(s2)] + li.preds_count[usize(s2)]
+            li.preds.ptr[usize(slot)] = b
+            li.preds_count[usize(s2)] += 1
+        }
+        oi += 1
+    }
+
+    // 4. Dominator tree (Cooper-Harvey-Kennedy iterative algorithm)
+    // Fast path: if no block has >1 predecessor and no back-edge exists, idom[b] is its sole predecessor.
+    li.idom[0] = 0
+    var has_multi_pred = false
+    oi = 1
+    while oi < li.rpo.len {
+        let b = li.rpo.ptr[oi]
+        if li.preds_count[usize(b)] > 1 {
+            has_multi_pred = true
+            break
+        }
+        oi += 1
+    }
+    if not has_multi_pred {
+        oi = 1
+        while oi < li.rpo.len {
+            let b = li.rpo.ptr[oi]
+            if li.preds_count[usize(b)] == 1 {
+                li.idom[usize(b)] = li.preds.ptr[usize(li.preds_start[usize(b)])]
+            }
+            oi += 1
+        }
+    } else {
+        var changed = true
+        while changed {
+            changed = false
+            oi = 1
+            while oi < li.rpo.len {
+                let b = li.rpo.ptr[oi]
+                let ps = li.preds_start[usize(b)]
+                let pc = li.preds_count[usize(b)]
+                var new_idom: i32 = -1
+                var k: i32 = 0
+                while k < pc {
+                    let p = li.preds.ptr[usize(ps + k)]
+                    if li.idom[usize(p)] >= 0 {
+                        if new_idom < 0 {
+                            new_idom = p
+                        } else {
+                            new_idom = mir_dom_intersect(li.idom, li.rpo_pos, p, new_idom)
+                        }
+                    }
+                    k += 1
+                }
+                if new_idom >= 0 and li.idom[usize(b)] != new_idom {
+                    li.idom[usize(b)] = new_idom
+                    changed = true
+                }
+                oi += 1
+            }
+        }
+    }
+
+    // Build dominator tree child lists (in reverse RPO so iterating head->next visits in RPO order)
+    var ri = i32(li.rpo.len) - 1
+    while ri >= 1 {
+        let b = li.rpo.ptr[usize(ri)]
+        let p = li.idom[usize(b)]
+        if p >= 0 and p != b {
+            li.dom_child_next[usize(b)] = li.dom_child_head[usize(p)]
+            li.dom_child_head[usize(p)] = b
+        }
+        ri -= 1
+    }
+
+    // 5. Discover natural loops from back-edges (u -> h where h dominates u)
+    let hdr_loop = mem_alloc(nb_u * 4) as *mut i32
+    i = 0
+    while i < nb { hdr_loop[usize(i)] = -1; i += 1 }
+
+    // First collect all back-edges grouped by header
+    var be_u = intpool_new(16)
+    var be_h = intpool_new(16)
+    oi = 0
+    while oi < li.rpo.len {
+        let u = li.rpo.ptr[oi]
+        let s1 = li.succ_a[usize(u)]
+        let s2 = li.succ_b[usize(u)]
+        if s1 >= 0 and mir_dominates(li, s1, u) {
+            intpool_push(inout be_u, u)
+            intpool_push(inout be_h, s1)
+        }
+        if s2 >= 0 and mir_dominates(li, s2, u) {
+            intpool_push(inout be_u, u)
+            intpool_push(inout be_h, s2)
+        }
+        oi += 1
+    }
+
+    let in_loop = mem_alloc(nb_u)
+    var work = intpool_new(nb_u)
+    var bi_e: usize = 0
+    while bi_e < be_h.len {
+        let h = be_h.ptr[bi_e]
+        if hdr_loop[usize(h)] >= 0 {
+            bi_e += 1
+            continue
+        }
+        // Zero membership bitmap
+        i = 0
+        while i < nb { in_loop[usize(i)] = 0; i += 1 }
+        work.len = 0
+        in_loop[usize(h)] = 1
+        var primary_latch = be_u.ptr[bi_e]
+        var latch_cnt: i32 = 0
+        var ej = bi_e
+        while ej < be_h.len {
+            if be_h.ptr[ej] == h {
+                let u = be_u.ptr[ej]
+                latch_cnt += 1
+                if in_loop[usize(u)] == 0 {
+                    in_loop[usize(u)] = 1
+                    intpool_push(inout work, u)
+                }
+            }
+            ej += 1
+        }
+        while work.len > 0 {
+            work.len -= 1
+            let cur_b = work.ptr[work.len]
+            let ps = li.preds_start[usize(cur_b)]
+            let pc = li.preds_count[usize(cur_b)]
+            var k: i32 = 0
+            while k < pc {
+                let p = li.preds.ptr[usize(ps + k)]
+                if in_loop[usize(p)] == 0 {
+                    in_loop[usize(p)] = 1
+                    intpool_push(inout work, p)
+                }
+                k += 1
+            }
+        }
+
+        let bstart = i32(li.loop_blocks.len)
+        // Store loop body blocks in RPO order (header first)
+        oi = 0
+        while oi < li.rpo.len {
+            let b = li.rpo.ptr[oi]
+            if in_loop[usize(b)] != 0 {
+                intpool_push(inout li.loop_blocks, b)
+            }
+            oi += 1
+        }
+        let bcount = i32(li.loop_blocks.len) - bstart
+
+        // Find preheader: single outside predecessor of `h` whose only successor is `h`
+        var pre_cand: i32 = -1
+        var out_preds: i32 = 0
+        let hps = li.preds_start[usize(h)]
+        let hpc = li.preds_count[usize(h)]
+        var pk: i32 = 0
+        while pk < hpc {
+            let p = li.preds.ptr[usize(hps + pk)]
+            if in_loop[usize(p)] == 0 {
+                out_preds += 1
+                pre_cand = p
+            }
+            pk += 1
+        }
+        var preheader: i32 = -1
+        if out_preds == 1 and pre_cand >= 0 and li.succ_a[usize(pre_cand)] == h and li.succ_b[usize(pre_cand)] < 0 {
+            preheader = pre_cand
+        }
+
+        // Find exit edges (member -> non-member)
+        var exit_cnt: i32 = 0
+        var exit_blk: i32 = -1
+        var exiting_blk: i32 = -1
+        var mi: i32 = 0
+        while mi < bcount {
+            let mb = li.loop_blocks.ptr[usize(bstart + mi)]
+            let sa = li.succ_a[usize(mb)]
+            let sb = li.succ_b[usize(mb)]
+            if sa >= 0 and in_loop[usize(sa)] == 0 {
+                exit_cnt += 1
+                exiting_blk = mb
+                exit_blk = sa
+            }
+            if sb >= 0 and in_loop[usize(sb)] == 0 {
+                exit_cnt += 1
+                exiting_blk = mb
+                exit_blk = sb
+            }
+            mi += 1
+        }
+        if exit_cnt != 1 {
+            exit_blk = -1
+            exiting_blk = -1
+        }
+
+        let lidx = mir_push_loop(inout li, MirLoop {
+            header: h,
+            latch: primary_latch,
+            latch_count: latch_cnt,
+            preheader: preheader,
+            exiting_blk: exiting_blk,
+            exit_blk: exit_blk,
+            exit_count: exit_cnt,
+            depth: 1,
+            parent: -1,
+            body_start: bstart,
+            body_count: bcount,
+            is_innermost: 1,
+            iv_alloca: -1,
+            iv_cmp_op: 0,
+            iv_signed: 1,
+            iv_limit_val: -1,
+            iv_has_start: 0,
+            iv_has_limit_const: 0,
+            has_trip_count: 0,
+            pad: 0,
+            iv_start: 0,
+            iv_step: 0,
+            iv_limit_const: 0,
+            trip_count: 0,
+        })
+        hdr_loop[usize(h)] = lidx
+        bi_e += 1
+    }
+    mem_free(in_loop)
+    mem_free(work.ptr as *mut u8)
+    mem_free(be_u.ptr as *mut u8)
+    mem_free(be_h.ptr as *mut u8)
+    mem_free(hdr_loop as *mut u8)
+
+    // 6. Compute parent loop, nesting depth, is_innermost, blk_depth, blk_loop
+    var a: i32 = 0
+    while a < li.loops_len {
+        let ha = li.loops[usize(a)].header
+        let ca = li.loops[usize(a)].body_count
+        var best_p: i32 = -1
+        var best_sz: i32 = 2147483647
+        var b_i: i32 = 0
+        while b_i < li.loops_len {
+            if b_i != a and li.loops[usize(b_i)].body_count > ca {
+                if mir_loop_contains(li, b_i, ha) and li.loops[usize(b_i)].body_count < best_sz {
+                    best_sz = li.loops[usize(b_i)].body_count
+                    best_p = b_i
+                }
+            }
+            b_i += 1
+        }
+        li.loops[usize(a)].parent = best_p
+        if best_p >= 0 {
+            li.loops[usize(best_p)].is_innermost = 0
+        }
+        a += 1
+    }
+    a = 0
+    while a < li.loops_len {
+        var d: i32 = 1
+        var p = li.loops[usize(a)].parent
+        var guard: i32 = 0
+        while p >= 0 and guard < li.loops_len {
+            d += 1
+            p = li.loops[usize(p)].parent
+            guard += 1
+        }
+        li.loops[usize(a)].depth = d
+        a += 1
+    }
+    a = 0
+    while a < li.loops_len {
+        let lp = li.loops[usize(a)]
+        var mi: i32 = 0
+        while mi < lp.body_count {
+            let mb = li.loop_blocks.ptr[usize(lp.body_start + mi)]
+            li.blk_depth[usize(mb)] += 1
+            let prev_l = li.blk_loop[usize(mb)]
+            if prev_l < 0 or li.loops[usize(prev_l)].body_count > lp.body_count {
+                li.blk_loop[usize(mb)] = a
+            }
+            mi += 1
+        }
+        a += 1
+    }
+
+    // 7. Induction variable & trip-count analysis for each natural loop
+    let nv = fe.next_val
+    if nv > 0 and li.loops_len > 0 {
+        let def_i = mem_alloc(usize(nv) * 4) as *mut i32
+        var z2: i32 = 0
+        while z2 < nv { def_i[usize(z2)] = -1; z2 += 1 }
+        var bidx: i32 = 0
+        while bidx < nb {
+            var cur = m.blocks[usize(fe.blocks_start + bidx)].insts_start
+            while cur >= 0 {
+                let ins = m.insts[usize(cur)]
+                if ins.dead == 0 and ins.dst >= 0 and ins.dst < nv {
+                    def_i[usize(ins.dst)] = cur
+                }
+                cur = ins.pad
+            }
+            bidx += 1
+        }
+        var lidx: i32 = 0
+        while lidx < li.loops_len {
+            mir_analyze_loop_iv(m, fe, inout li, lidx, def_i, nv)
+            lidx += 1
+        }
+        mem_free(def_i as *mut u8)
+    }
+
+    return li
+}
+
+fn mir_is_signed_tid(tid: i32) -> bool {
+    return tid == TID_I8() or tid == TID_I16() or tid == TID_I32() or tid == TID_I64() or tid == TID_ISIZE()
+}
+
+fn mir_analyze_loop_iv(m: let MirModule, fe: let MirFunc, li: inout MirLoopInfo, lidx: i32, def_i: *mut i32, nv: i32) {
+    let lp = li.loops[usize(lidx)]
+    let hblk = m.blocks[usize(fe.blocks_start + lp.header)]
+    // Find header's terminating MOP_BR_COND
+    var term_idx: i32 = -1
+    var cur = hblk.insts_start
+    while cur >= 0 {
+        let ins = m.insts[usize(cur)]
+        if ins.dead == 0 and ins.op == MOP_BR_COND() {
+            term_idx = cur
+            break
+        }
+        cur = ins.pad
+    }
+    if term_idx < 0 { return }
+    let term = m.insts[usize(term_idx)]
+    let t_rel = term.b - fe.blocks_start
+    let e_rel = term.c - fe.blocks_start
+    let t_in = mir_loop_contains(li, lidx, t_rel)
+    let e_in = mir_loop_contains(li, lidx, e_rel)
+    if t_in == e_in { return } // header branch doesn't exit the loop
+
+    if term.a < 0 or term.a >= nv { return }
+    let cmp_idx = def_i[usize(term.a)]
+    if cmp_idx < 0 { return }
+    let cmp = m.insts[usize(cmp_idx)]
+    if cmp.op < MOP_EQ() or cmp.op > MOP_GE() { return }
+    if cmp.c == TID_F32() or cmp.c == TID_F64() or cmp.ty_id == TID_F32() or cmp.ty_id == TID_F64() { return }
+
+    var cmp_op = cmp.op
+    if not t_in {
+        // Loop continues when cmp is FALSE
+        cmp_op = mir_invert_cmp_op(cmp_op)
+    }
+    var cmp_ty = cmp.ty_id
+    if cmp.c > 0 { cmp_ty = cmp.c }
+    let is_sig = mir_is_signed_tid(cmp_ty)
+
+    // Identify which side of `cmp` is a load from a loop-modified alloca
+    var iv_a: i32 = -1
+    var lim_v: i32 = -1
+    if cmp.a >= 0 and cmp.a < nv and def_i[usize(cmp.a)] >= 0 {
+        let dl = m.insts[usize(def_i[usize(cmp.a)])]
+        if dl.op == MOP_LOAD() and dl.a >= 0 and dl.a < nv and def_i[usize(dl.a)] >= 0 and m.insts[usize(def_i[usize(dl.a)])].op == MOP_ALLOCA() {
+            iv_a = dl.a
+            lim_v = cmp.b
+        }
+    }
+    if iv_a < 0 and cmp.b >= 0 and cmp.b < nv and def_i[usize(cmp.b)] >= 0 {
+        let dr = m.insts[usize(def_i[usize(cmp.b)])]
+        if dr.op == MOP_LOAD() and dr.a >= 0 and dr.a < nv and def_i[usize(dr.a)] >= 0 and m.insts[usize(def_i[usize(dr.a)])].op == MOP_ALLOCA() {
+            iv_a = dr.a
+            lim_v = cmp.a
+            cmp_op = mir_flip_cmp_op(cmp_op)
+        }
+    }
+    if iv_a < 0 { return }
+
+    // Count stores to `iv_a` inside the loop; require exactly one constant-step update `iv = iv +/- step`
+    var store_cnt: i32 = 0
+    var step_val: i64 = 0
+    var step_ok = false
+    var mi: i32 = 0
+    while mi < lp.body_count {
+        let mb = li.loop_blocks.ptr[usize(lp.body_start + mi)]
+        var sc = m.blocks[usize(fe.blocks_start + mb)].insts_start
+        while sc >= 0 {
+            let si = m.insts[usize(sc)]
+            sc = si.pad
+            if si.dead != 0 { continue }
+            if si.op == MOP_STORE() and si.a == iv_a {
+                store_cnt += 1
+                if si.b >= 0 and si.b < nv and def_i[usize(si.b)] >= 0 {
+                    let upd = m.insts[usize(def_i[usize(si.b)])]
+                    if upd.op == MOP_ADD() or upd.op == MOP_SUB() {
+                        var load_side: i32 = -1
+                        var const_side: i32 = -1
+                        if upd.a >= 0 and upd.a < nv and def_i[usize(upd.a)] >= 0 and m.insts[usize(def_i[usize(upd.a)])].op == MOP_LOAD() and m.insts[usize(def_i[usize(upd.a)])].a == iv_a {
+                            load_side = upd.a
+                            const_side = upd.b
+                        } else if upd.op == MOP_ADD() and upd.b >= 0 and upd.b < nv and def_i[usize(upd.b)] >= 0 and m.insts[usize(def_i[usize(upd.b)])].op == MOP_LOAD() and m.insts[usize(def_i[usize(upd.b)])].a == iv_a {
+                            load_side = upd.b
+                            const_side = upd.a
+                        }
+                        if load_side >= 0 and const_side >= 0 and const_side < nv and def_i[usize(const_side)] >= 0 {
+                            let ci = m.insts[usize(def_i[usize(const_side)])]
+                            if ci.op == MOP_CONST() {
+                                let sv = i64(ci.int_val)
+                                if upd.op == MOP_ADD() { step_val = sv } else { step_val = 0 - sv }
+                                if step_val != 0 { step_ok = true }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mi += 1
+    }
+    if store_cnt != 1 or not step_ok { return }
+
+    li.loops[usize(lidx)].iv_alloca = iv_a
+    li.loops[usize(lidx)].iv_cmp_op = cmp_op
+    if is_sig { li.loops[usize(lidx)].iv_signed = 1 } else { li.loops[usize(lidx)].iv_signed = 0 }
+    li.loops[usize(lidx)].iv_step = step_val
+    li.loops[usize(lidx)].iv_limit_val = lim_v
+
+    // Check constant limit
+    var has_lim = false
+    var lim_c: i64 = 0
+    if lim_v >= 0 and lim_v < nv and def_i[usize(lim_v)] >= 0 {
+        let li_ins = m.insts[usize(def_i[usize(lim_v)])]
+        if li_ins.op == MOP_CONST() {
+            has_lim = true
+            lim_c = i64(li_ins.int_val)
+        }
+    }
+    if has_lim {
+        li.loops[usize(lidx)].iv_has_limit_const = 1
+        li.loops[usize(lidx)].iv_limit_const = lim_c
+    }
+
+    // Check constant initial value from preheader (or unique outside predecessor)
+    var init_blk = lp.preheader
+    if init_blk < 0 {
+        let hps = li.preds_start[usize(lp.header)]
+        let hpc = li.preds_count[usize(lp.header)]
+        var out_p: i32 = -1
+        var out_n: i32 = 0
+        var pk: i32 = 0
+        while pk < hpc {
+            let p = li.preds.ptr[usize(hps + pk)]
+            if not mir_loop_contains(li, lidx, p) {
+                out_p = p
+                out_n += 1
+            }
+            pk += 1
+        }
+        if out_n == 1 { init_blk = out_p }
+    }
+    var has_start = false
+    var start_c: i64 = 0
+    if init_blk >= 0 {
+        var sc = m.blocks[usize(fe.blocks_start + init_blk)].insts_start
+        while sc >= 0 {
+            let si = m.insts[usize(sc)]
+            sc = si.pad
+            if si.dead != 0 { continue }
+            if si.op == MOP_STORE() and si.a == iv_a {
+                has_start = false
+                if si.b >= 0 and si.b < nv and def_i[usize(si.b)] >= 0 {
+                    let ci = m.insts[usize(def_i[usize(si.b)])]
+                    if ci.op == MOP_CONST() {
+                        has_start = true
+                        start_c = i64(ci.int_val)
+                    }
+                }
+            }
+        }
+    }
+    if has_start {
+        li.loops[usize(lidx)].iv_has_start = 1
+        li.loops[usize(lidx)].iv_start = start_c
+    }
+
+    // Compute exact constant trip count when start, step, and limit are all known constants
+    if has_start and has_lim and step_val != 0 {
+        var tc: i64 = -1
+        if step_val > 0 {
+            if cmp_op == MOP_LT() {
+                if (is_sig and start_c >= lim_c) or (not is_sig and u64(start_c) >= u64(lim_c)) {
+                    tc = 0
+                } else {
+                    let diff = u64(lim_c) - u64(start_c)
+                    let st = u64(step_val)
+                    tc = i64((diff - 1) / st + 1)
+                }
+            } else if cmp_op == MOP_LE() {
+                if (is_sig and start_c > lim_c) or (not is_sig and u64(start_c) > u64(lim_c)) {
+                    tc = 0
+                } else {
+                    let diff = u64(lim_c) - u64(start_c)
+                    tc = i64(diff / u64(step_val) + 1)
+                }
+            } else if cmp_op == MOP_NE() {
+                if (is_sig and lim_c >= start_c) or (not is_sig and u64(lim_c) >= u64(start_c)) {
+                    let diff = u64(lim_c) - u64(start_c)
+                    let st = u64(step_val)
+                    if (diff % st) == 0 {
+                        tc = i64(diff / st)
+                    }
+                }
+            }
+        } else {
+            let st = u64(0 - step_val)
+            if cmp_op == MOP_GT() {
+                if (is_sig and start_c <= lim_c) or (not is_sig and u64(start_c) <= u64(lim_c)) {
+                    tc = 0
+                } else {
+                    let diff = u64(start_c) - u64(lim_c)
+                    tc = i64((diff - 1) / st + 1)
+                }
+            } else if cmp_op == MOP_GE() {
+                if (is_sig and start_c < lim_c) or (not is_sig and u64(start_c) < u64(lim_c)) {
+                    tc = 0
+                } else {
+                    let diff = u64(start_c) - u64(lim_c)
+                    tc = i64(diff / st + 1)
+                }
+            } else if cmp_op == MOP_NE() {
+                if (is_sig and start_c >= lim_c) or (not is_sig and u64(start_c) >= u64(lim_c)) {
+                    let diff = u64(start_c) - u64(lim_c)
+                    if (diff % st) == 0 {
+                        tc = i64(diff / st)
+                    }
+                }
+            }
+        }
+        if tc >= 0 {
+            li.loops[usize(lidx)].has_trip_count = 1
+            li.loops[usize(lidx)].trip_count = tc
+        }
+    }
+}
+
+pub fn mir_dump_loops(m: let MirModule) {
+    var fi: usize = 0
+    while fi < m.funcs_len {
+        let fe = m.funcs[fi]
+        var li = mir_analyze_loops(m, i32(fi))
+        out_str("fn @")
+        out_str(fe.name)
+        out_str(" loops=")
+        out_i64(i64(li.loops_len))
+        out_str("\n")
+        var lidx: i32 = 0
+        while lidx < li.loops_len {
+            let lp = li.loops[usize(lidx)]
+            out_str("  loop ")
+            out_i64(i64(lidx))
+            out_str(": header=bb")
+            out_i64(i64(m.blocks[usize(fe.blocks_start + lp.header)].id))
+            out_str(" depth=")
+            out_i64(i64(lp.depth))
+            out_str(" blocks=")
+            out_i64(i64(lp.body_count))
+            if lp.preheader >= 0 {
+                out_str(" preheader=bb")
+                out_i64(i64(m.blocks[usize(fe.blocks_start + lp.preheader)].id))
+            }
+            if lp.exit_blk >= 0 {
+                out_str(" exit=bb")
+                out_i64(i64(m.blocks[usize(fe.blocks_start + lp.exit_blk)].id))
+            }
+            if lp.iv_alloca >= 0 {
+                out_str(" iv=%")
+                out_i64(i64(lp.iv_alloca))
+                out_str(" step=")
+                out_i64(lp.iv_step)
+                if lp.iv_has_start != 0 {
+                    out_str(" start=")
+                    out_i64(lp.iv_start)
+                }
+                if lp.iv_has_limit_const != 0 {
+                    out_str(" limit=")
+                    out_i64(lp.iv_limit_const)
+                }
+                if lp.has_trip_count != 0 {
+                    out_str(" trips=")
+                    out_i64(lp.trip_count)
+                }
+            }
+            out_str("\n")
+            lidx += 1
+        }
+        mir_free_loops(inout li)
+        fi += 1
+    }
+}
+
+// ---------- Stage 1 Day 6: Global Value Numbering (GVN) ----------
+
+fn mir_is_gvn_pure_inst(ins: let MirInst) -> bool {
+    let op = ins.op
+    if op == MOP_MOD() { return false }
+    if op == MOP_DIV() {
+        // IEEE-754 float division never traps on x86-64; integer division can trap on zero
+        return ins.ty_id == TID_F32() or ins.ty_id == TID_F64()
+    }
+    if mir_is_binop(op) or mir_is_unary_pure(op) { return true }
+    if op == MOP_CAST() or op == MOP_GEP() { return true }
+    return false
+}
+
+fn mir_is_comm_int(ins: let MirInst) -> bool {
+    if ins.ty_id == TID_F32() or ins.ty_id == TID_F64() or ins.c == TID_F32() or ins.c == TID_F64() {
+        return false
+    }
+    let op = ins.op
+    return op == MOP_ADD() or op == MOP_MUL() or op == MOP_AND() or op == MOP_OR() or op == MOP_XOR() or op == MOP_EQ() or op == MOP_NE()
+}
+
+fn mir_gvn_rewrite_inst(m: inout MirModule, idx: usize, rep: *mut i32, nv: i32) {
+    let ins = m.insts[idx]
+    let op = ins.op
+    if op == MOP_LOAD() or mir_is_unary_pure(op) or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
+        if ins.a >= 0 and ins.a < nv { m.insts[idx].a = rep[usize(ins.a)] }
+        if op == MOP_RET() and ins.c == 1 and ins.b >= 0 and ins.b < nv { m.insts[idx].b = rep[usize(ins.b)] }
+    } else if op == MOP_STORE() or op == MOP_MEMCOPY() or mir_is_binop(op) {
+        if ins.a >= 0 and ins.a < nv { m.insts[idx].a = rep[usize(ins.a)] }
+        if ins.b >= 0 and ins.b < nv { m.insts[idx].b = rep[usize(ins.b)] }
+    } else if op == MOP_GEP() {
+        if ins.a >= 0 and ins.a < nv { m.insts[idx].a = rep[usize(ins.a)] }
+        if ins.b >= 0 and ins.b < nv { m.insts[idx].b = rep[usize(ins.b)] }
+    } else if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_AVX2() {
+        if op == MOP_CALL_INDIRECT() and ins.c >= 0 and ins.c < nv {
+            m.insts[idx].c = rep[usize(ins.c)]
+        }
+        var ai: i32 = 0
+        while ai < ins.b {
+            let av = m.args.ptr[usize(ins.a + ai)]
+            if av >= 0 and av < nv {
+                m.args.ptr[usize(ins.a + ai)] = rep[usize(av)]
+            }
+            ai += 1
+        }
+    }
+}
+
+// sizeof(GvnEntry) = 40 bytes (7 * i32 + pad + 1 * u64)
+struct GvnEntry {
+    op: i32,
+    ty_id: i32,
+    c: i32,
+    a: i32,
+    b: i32,
+    val: i32,
+    prev_in_bucket: i32,
+    bucket: i32,
+    int_val: u64,
+}
+
+fn gvn_hash(op: i32, a: i32, b: i32, kiv: u64) -> usize {
+    let h = (u64(op) * 2654435761) ^ (u64(a + 7) * 40503) ^ (u64(b + 13) * 12289) ^ (kiv * 11400714819323198485)
+    return usize((h ^ (h >> 16)) & 255)
+}
+
+fn gvn_process_block(
+    m: inout MirModule,
+    fe: let MirFunc,
+    bi: i32,
+    rep: *mut i32,
+    nv: i32,
+    entries: inout *mut GvnEntry,
+    elen: inout usize,
+    ecap: inout usize,
+    buckets: *mut i32,
+    is_const: *mut u8,
+    const_val: *mut u64,
+) {
+    let blk = m.blocks[usize(fe.blocks_start + bi)]
+    var cur = blk.insts_start
+    while cur >= 0 {
+        let idx = usize(cur)
+        let ins0 = m.insts[idx]
+        cur = ins0.pad
+        if ins0.dead != 0 { continue }
+        mir_gvn_rewrite_inst(inout m, idx, rep, nv)
+        let ins = m.insts[idx]
+        if ins.dst < 0 or ins.dst >= nv {
+            continue
+        }
+        if ins.op == MOP_CONST() {
+            is_const[usize(ins.dst)] = 1
+            const_val[usize(ins.dst)] = ins.int_val
+            continue
+        }
+        if not mir_is_gvn_pure_inst(ins) {
+            continue
+        }
+        var ka = ins.a
+        var kb = ins.b
+        var kc: i32 = 0
+        var kiv: u64 = 0
+        var has_const_b = false
+        if mir_is_unary_pure(ins.op) or ins.op == MOP_CAST() {
+            kb = -1
+        } else {
+            if mir_is_comm_int(ins) {
+                let ac = ka >= 0 and ka < nv and is_const[usize(ka)] != 0
+                let bc = kb >= 0 and kb < nv and is_const[usize(kb)] != 0
+                if (ac and not bc) or (not ac and not bc and ka > kb) {
+                    let tmp = ka
+                    ka = kb
+                    kb = tmp
+                }
+            }
+            if kb >= 0 and kb < nv and is_const[usize(kb)] != 0 and ins.op != MOP_GEP() {
+                has_const_b = true
+                kiv = const_val[usize(kb)]
+                kb = -2
+            }
+        }
+        if (ins.op >= MOP_EQ() and ins.op <= MOP_GE()) or ins.op == MOP_CAST() {
+            kc = ins.c
+        }
+        if ins.op == MOP_GEP() and kb < 0 {
+            kiv = ins.int_val
+        }
+        if has_const_b {
+            kc = kc | 0x40000000
+        }
+        let bkt = gvn_hash(ins.op, ka, kb, kiv)
+        var found: i32 = -1
+        var ei = buckets[bkt]
+        while ei >= 0 {
+            let e = entries[usize(ei)]
+            if e.op == ins.op and e.a == ka and e.b == kb and e.ty_id == ins.ty_id and e.c == kc and e.int_val == kiv {
+                found = e.val
+                break
+            }
+            ei = e.prev_in_bucket
+        }
+        if found >= 0 {
+            rep[usize(ins.dst)] = found
+            m.insts[idx].dead = 1
+            m.folded_count += 1
+        } else {
+            if elen >= ecap {
+                let ncap = ecap * 2
+                let np = mem_alloc(ncap * 40) as *mut GvnEntry
+                mem_copy(np as *mut u8, entries as *u8, elen * 40)
+                mem_free(entries as *mut u8)
+                entries = np
+                ecap = ncap
+            }
+            entries[elen] = GvnEntry {
+                op: ins.op, ty_id: ins.ty_id, c: kc, a: ka, b: kb, val: ins.dst,
+                prev_in_bucket: buckets[bkt], bucket: i32(bkt), int_val: kiv,
+            }
+            buckets[bkt] = i32(elen)
+            elen += 1
+        }
+    }
+}
+
+pub fn mir_gvn(m: inout MirModule) {
+    mir_gvn_licm(inout m, true, false)
+}
+
+// ---------- Stage 1 Day 6: Loop-Invariant Code Motion (LICM) ----------
+
+// Splice instruction `inst_idx` out of `src_blk_abs` and insert before the terminator of `dst_blk_abs`.
+fn mir_move_inst_to_preheader(m: inout MirModule, src_blk_abs: usize, dst_blk_abs: usize, inst_idx: i32) -> bool {
+    // 1. Unlink `inst_idx` from `src_blk_abs`
+    var prev: i32 = -1
+    var cur = m.blocks[src_blk_abs].insts_start
+    while cur >= 0 and cur != inst_idx {
+        prev = cur
+        cur = m.insts[usize(cur)].pad
+    }
+    if cur != inst_idx { return false }
+    let next_i = m.insts[usize(inst_idx)].pad
+    if prev < 0 {
+        m.blocks[src_blk_abs].insts_start = next_i
+    } else {
+        m.insts[usize(prev)].pad = next_i
+    }
+    m.blocks[src_blk_abs].insts_count -= 1
+
+    // 2. Find terminator of `dst_blk_abs` and insert `inst_idx` right before it
+    var dprev: i32 = -1
+    var dcur = m.blocks[dst_blk_abs].insts_start
+    while dcur >= 0 {
+        let dins = m.insts[usize(dcur)]
+        if dins.dead == 0 and mir_is_term(dins.op) {
+            break
+        }
+        dprev = dcur
+        dcur = dins.pad
+    }
+    m.insts[usize(inst_idx)].pad = dcur
+    if dprev < 0 {
+        m.blocks[dst_blk_abs].insts_start = inst_idx
+    } else {
+        m.insts[usize(dprev)].pad = inst_idx
+    }
+    m.blocks[dst_blk_abs].insts_count += 1
+    return true
+}
+
+fn mir_licm_operand_inv(v: i32, nv: i32, def_blk: *mut i32, in_loop: *mut u8) -> bool {
+    if v < 0 or v >= nv { return true }
+    let db = def_blk[usize(v)]
+    if db < 0 { return false }
+    return in_loop[usize(db)] == 0
+}
+
+fn mir_licm_for_fn(m: inout MirModule, fi: usize, li: let MirLoopInfo) {
+    let fe = m.funcs[fi]
+    let nv = fe.next_val
+    let nb = fe.blocks_count
+    if nv <= 0 or nb <= 1 or li.loops_len == 0 {
+        return
+    }
+
+    // Compute def_blk[v], def_idx[v], and non-escaping local allocas across the function
+    let def_blk = mem_alloc(usize(nv) * 4) as *mut i32
+    let def_idx = mem_alloc(usize(nv) * 4) as *mut i32
+    let is_local = mem_alloc(usize(nv))
+    let uses_tmp = mem_alloc(usize(nv) * 4) as *mut i32
+    var z: i32 = 0
+    while z < nv {
+        def_blk[usize(z)] = -1
+        def_idx[usize(z)] = -1
+        is_local[usize(z)] = 0
+        z += 1
+    }
+    var bi: i32 = 0
+    while bi < nb {
+        var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            if ins.dead == 0 and ins.dst >= 0 and ins.dst < nv {
+                def_blk[usize(ins.dst)] = bi
+                def_idx[usize(ins.dst)] = cur
+                if ins.op == MOP_ALLOCA() {
+                    is_local[usize(ins.dst)] = 1
+                }
+            }
+            cur = ins.pad
+        }
+        bi += 1
+    }
+        mir_count_uses(m, fe, uses_tmp, is_local)
+        mem_free(uses_tmp as *mut u8)
+
+        // Find maximum loop depth to process loops innermost-first
+        var max_d: i32 = 0
+        var lidx: i32 = 0
+        while lidx < li.loops_len {
+            if li.loops[usize(lidx)].depth > max_d { max_d = li.loops[usize(lidx)].depth }
+            lidx += 1
+        }
+
+        let in_loop = mem_alloc(usize(nb))
+        let written_gen = mem_alloc(usize(nv) * 4) as *mut i32
+        z = 0
+        while z < nv { written_gen[usize(z)] = 0; z += 1 }
+        var wgen: i32 = 0
+
+        var cur_d = max_d
+        while cur_d >= 1 {
+            lidx = 0
+            while lidx < li.loops_len {
+                let lp = li.loops[usize(lidx)]
+                if lp.depth != cur_d or lp.preheader < 0 {
+                    lidx += 1
+                    continue
+                }
+                // Build loop membership and written-alloca / memory-write sets
+                wgen += 1
+                bi = 0
+                while bi < nb { in_loop[usize(bi)] = 0; bi += 1 }
+                var mi: i32 = 0
+                while mi < lp.body_count {
+                    in_loop[usize(li.loop_blocks.ptr[usize(lp.body_start + mi)])] = 1
+                    mi += 1
+                }
+                var has_mem_write = false
+                mi = 0
+                while mi < lp.body_count {
+                    let mb = li.loop_blocks.ptr[usize(lp.body_start + mi)]
+                    var cur = m.blocks[usize(fe.blocks_start + mb)].insts_start
+                    while cur >= 0 {
+                        let ins = m.insts[usize(cur)]
+                        cur = ins.pad
+                        if ins.dead != 0 { continue }
+                        let op = ins.op
+                        if op == MOP_STORE() {
+                            if ins.a >= 0 and ins.a < nv and is_local[usize(ins.a)] != 0 {
+                                written_gen[usize(ins.a)] = wgen
+                            } else {
+                                has_mem_write = true
+                            }
+                        } else if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_MEMCOPY() or op == MOP_MEMZERO() or op == MOP_AVX2() {
+                            has_mem_write = true
+                        }
+                    }
+                    mi += 1
+                }
+
+                // Register-pressure cap: hoist at most 6 non-const computations + 4 float constants per loop
+                var hoisted_regs: i32 = 0
+                var hoisted_fconsts: i32 = 0
+                let max_hoist: i32 = 6
+                var changed = true
+                while changed and hoisted_regs < max_hoist {
+                    changed = false
+                    mi = 0
+                    while mi < lp.body_count and hoisted_regs < max_hoist {
+                        let mb = li.loop_blocks.ptr[usize(lp.body_start + mi)]
+                        let src_abs = usize(fe.blocks_start + mb)
+                        let dst_abs = usize(fe.blocks_start + lp.preheader)
+                        var cur = m.blocks[src_abs].insts_start
+                        while cur >= 0 and hoisted_regs < max_hoist {
+                            let idx = cur
+                            let ins = m.insts[usize(idx)]
+                            let nxt = ins.pad
+                            if ins.dead != 0 or ins.dst < 0 or ins.dst >= nv {
+                                cur = nxt
+                                continue
+                            }
+                            let op = ins.op
+                            // Check if instruction is a hoistable computation (or invariant load / float const)
+                            var can_hoist = false
+                            var is_free_const = false
+                            if op == MOP_CONST() and (ins.ty_id == TID_F32() or ins.ty_id == TID_F64()) and hoisted_fconsts < 4 {
+                                let is_two = (ins.ty_id == TID_F64() and ins.int_val == 0x4000000000000000) or (ins.ty_id == TID_F32() and ins.int_val == 0x40000000)
+                                if ins.int_val != 0 and not is_two {
+                                    can_hoist = true
+                                    is_free_const = true
+                                    hoisted_fconsts += 1
+                                }
+                            } else if mir_is_gvn_pure_inst(ins) {
+                                // Don't hoist header comparisons (keeps cmp+jcc fusion intact)
+                                if not (op >= MOP_EQ() and op <= MOP_GE() and mb == lp.header) {
+                                    var a_ok = mir_licm_operand_inv(ins.a, nv, def_blk, in_loop)
+                                    var b_ok = true
+                                    let has_b = mir_is_binop(op) or (op == MOP_GEP() and ins.b >= 0)
+                                    if has_b {
+                                        b_ok = mir_licm_operand_inv(ins.b, nv, def_blk, in_loop)
+                                    }
+                                    var hoist_a: i32 = -1
+                                    var hoist_b: i32 = -1
+                                    if not a_ok and ins.a >= 0 and ins.a < nv and def_idx[usize(ins.a)] >= 0 {
+                                        let da_i = def_idx[usize(ins.a)]
+                                        let da = m.insts[usize(da_i)]
+                                        if da.op == MOP_CONST() or (da.op == MOP_LOAD() and da.a >= 0 and da.a < nv and is_local[usize(da.a)] != 0 and written_gen[usize(da.a)] != wgen and mir_licm_operand_inv(da.a, nv, def_blk, in_loop)) {
+                                            hoist_a = da_i
+                                            a_ok = true
+                                        }
+                                    }
+                                    if not b_ok and has_b and ins.b >= 0 and ins.b < nv and def_idx[usize(ins.b)] >= 0 {
+                                        let db_i = def_idx[usize(ins.b)]
+                                        let db = m.insts[usize(db_i)]
+                                        if db.op == MOP_CONST() or (db.op == MOP_LOAD() and db.a >= 0 and db.a < nv and is_local[usize(db.a)] != 0 and written_gen[usize(db.a)] != wgen and mir_licm_operand_inv(db.a, nv, def_blk, in_loop)) {
+                                            hoist_b = db_i
+                                            b_ok = true
+                                        }
+                                    }
+                                    // Only hoist operand defs if this instruction itself will hoist!
+                                    if a_ok and b_ok {
+                                        var need_regs: i32 = 1
+                                        if hoist_a >= 0 and m.insts[usize(hoist_a)].op == MOP_LOAD() { need_regs += 1 }
+                                        if hoist_b >= 0 and hoist_b != hoist_a and m.insts[usize(hoist_b)].op == MOP_LOAD() { need_regs += 1 }
+                                        if hoisted_regs + need_regs <= max_hoist {
+                                            var deps_ok = true
+                                            if hoist_a >= 0 {
+                                                let da_blk = def_blk[usize(ins.a)]
+                                                if da_blk >= 0 and in_loop[usize(da_blk)] != 0 {
+                                                    if mir_move_inst_to_preheader(inout m, usize(fe.blocks_start + da_blk), dst_abs, hoist_a) {
+                                                        def_blk[usize(ins.a)] = lp.preheader
+                                                        if m.insts[usize(hoist_a)].op == MOP_LOAD() { hoisted_regs += 1 }
+                                                    } else {
+                                                        deps_ok = false
+                                                    }
+                                                }
+                                            }
+                                            if deps_ok and hoist_b >= 0 and hoist_b != hoist_a {
+                                                let db_blk = def_blk[usize(ins.b)]
+                                                if db_blk >= 0 and in_loop[usize(db_blk)] != 0 {
+                                                    if mir_move_inst_to_preheader(inout m, usize(fe.blocks_start + db_blk), dst_abs, hoist_b) {
+                                                        def_blk[usize(ins.b)] = lp.preheader
+                                                        if m.insts[usize(hoist_b)].op == MOP_LOAD() { hoisted_regs += 1 }
+                                                    } else {
+                                                        deps_ok = false
+                                                    }
+                                                }
+                                            }
+                                            if deps_ok {
+                                                can_hoist = true
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if op == MOP_LOAD() and not has_mem_write and mb == lp.header {
+                                // Non-alloca invariant load in header (always executes, no memory writes in loop)
+                                if ins.a >= 0 and ins.a < nv and is_local[usize(ins.a)] == 0 and mir_licm_operand_inv(ins.a, nv, def_blk, in_loop) {
+                                    can_hoist = true
+                                }
+                            }
+                            if can_hoist {
+                                if mir_move_inst_to_preheader(inout m, src_abs, dst_abs, idx) {
+                                    def_blk[usize(ins.dst)] = lp.preheader
+                                    if not is_free_const { hoisted_regs += 1 }
+                                    m.folded_count += 1
+                                    changed = true
+                                }
+                            }
+                            cur = nxt
+                        }
+                        mi += 1
+                    }
+                }
+                lidx += 1
+            }
+            cur_d -= 1
+        }
+
+        mem_free(in_loop)
+        mem_free(written_gen as *mut u8)
+        mem_free(is_local)
+        mem_free(def_blk as *mut u8)
+        // Run IVSR on the same function reusing `li` and `def_idx`!
+        mir_ivsr_for_fn(inout m, fi, li, def_idx, nv)
+        mem_free(def_idx as *mut u8)
+}
+
+pub fn mir_licm(m: inout MirModule) {
+    mir_gvn_licm(inout m, false, true)
+}
+
+pub fn mir_gvn_licm(m: inout MirModule, do_gvn: bool, do_licm: bool) {
+    if not do_gvn and not do_licm { return }
+    var max_nv: usize = 64
+    var fi: usize = 0
+    while fi < m.funcs_len {
+        let nv = usize(m.funcs[fi].next_val)
+        if nv > max_nv { max_nv = nv }
+        fi += 1
+    }
+    let rep = mem_alloc(max_nv * 4) as *mut i32
+    let is_const = mem_alloc(max_nv)
+    let const_val = mem_alloc(max_nv * 8) as *mut u64
+    let buckets = mem_alloc(usize(256) * 4) as *mut i32
+    var ecap: usize = 128
+    var entries = mem_alloc(ecap * 40) as *mut GvnEntry
+
+    fi = 0
+    while fi < m.funcs_len {
+        let fe = m.funcs[fi]
+        let nv = fe.next_val
+        let nb = fe.blocks_count
+        if nv <= 0 or nb <= 0 {
+            fi += 1
+            continue
+        }
+        if nb == 1 {
+            if do_gvn {
+                var z: i32 = 0
+                while z < nv { rep[usize(z)] = z; is_const[usize(z)] = 0; const_val[usize(z)] = 0; z += 1 }
+                z = 0
+                while z < 256 { buckets[usize(z)] = -1; z += 1 }
+                var elen: usize = 0
+                gvn_process_block(inout m, fe, 0, rep, nv, inout entries, inout elen, inout ecap, buckets, is_const, const_val)
+            }
+            fi += 1
+            continue
+        }
+        // Fast check if only LICM is requested and function has no backward branch
+        if not do_gvn {
+            var has_be = false
+            var bbi: i32 = 0
+            while bbi < nb and not has_be {
+                var cur = m.blocks[usize(fe.blocks_start + bbi)].insts_start
+                while cur >= 0 {
+                    let ins = m.insts[usize(cur)]
+                    cur = ins.pad
+                    if ins.dead == 0 {
+                        if ins.op == MOP_BR() and ins.a - fe.blocks_start <= bbi { has_be = true; break }
+                        if ins.op == MOP_BR_COND() and (ins.b - fe.blocks_start <= bbi or ins.c - fe.blocks_start <= bbi) { has_be = true; break }
+                    }
+                }
+                bbi += 1
+            }
+            if not has_be { fi += 1; continue }
+        }
+        var li = mir_analyze_loops(m, i32(fi))
+        if do_gvn {
+            var z: i32 = 0
+            while z < nv { rep[usize(z)] = z; is_const[usize(z)] = 0; const_val[usize(z)] = 0; z += 1 }
+            z = 0
+            while z < 256 { buckets[usize(z)] = -1; z += 1 }
+            var elen: usize = 0
+            var stk_blk = intpool_new(usize(nb) + 1)
+            var stk_child = intpool_new(usize(nb) + 1)
+            var stk_elen = intpool_new(usize(nb) + 1)
+
+            intpool_push(inout stk_blk, 0)
+            intpool_push(inout stk_elen, 0)
+            gvn_process_block(inout m, fe, 0, rep, nv, inout entries, inout elen, inout ecap, buckets, is_const, const_val)
+            intpool_push(inout stk_child, li.dom_child_head[0])
+
+            while stk_blk.len > 0 {
+                let top = stk_blk.len - 1
+                let ch = stk_child.ptr[top]
+                if ch >= 0 {
+                    stk_child.ptr[top] = li.dom_child_next[usize(ch)]
+                    let saved = i32(elen)
+                    intpool_push(inout stk_blk, ch)
+                    intpool_push(inout stk_elen, saved)
+                    gvn_process_block(inout m, fe, ch, rep, nv, inout entries, inout elen, inout ecap, buckets, is_const, const_val)
+                    intpool_push(inout stk_child, li.dom_child_head[usize(ch)])
+                } else {
+                    let target_len = usize(stk_elen.ptr[top])
+                    while elen > target_len {
+                        elen -= 1
+                        let e = entries[elen]
+                        buckets[usize(e.bucket)] = e.prev_in_bucket
+                    }
+                    stk_blk.len -= 1
+                    stk_child.len -= 1
+                    stk_elen.len -= 1
+                }
+            }
+            mem_free(stk_blk.ptr as *mut u8)
+            mem_free(stk_child.ptr as *mut u8)
+            mem_free(stk_elen.ptr as *mut u8)
+        }
+        if do_licm and li.loops_len > 0 {
+            mir_licm_for_fn(inout m, fi, li)
+        }
+        mir_free_loops(inout li)
+        fi += 1
+    }
+
+    mem_free(entries as *mut u8)
+    mem_free(buckets as *mut u8)
+    mem_free(is_const)
+    mem_free(const_val as *mut u8)
+    mem_free(rep as *mut u8)
+}
+
+// ---------- Stage 1 Day 7: Induction-Variable Strength Reduction (IVSR) ----------
+// Turns `iv * stride` inside innermost loops (where `stride` is not a cheap LEA/SIB scale 1,2,3,4,5,8,9)
+// into a derived induction variable incremented by `step * stride` each iteration.
+
+fn mir_insert_before_term(m: inout MirModule, blk_abs: usize, ins: MirInst) -> i32 {
+    if m.insts_len >= m.insts_cap {
+        let ncap = m.insts_cap * 2
+        let np = mem_alloc(ncap * 56) as *mut MirInst
+        mem_copy(np as *mut u8, m.insts as *u8, m.insts_len * 56)
+        mem_free(m.insts as *mut u8)
+        m.insts = np
+        m.insts_cap = ncap
+    }
+    let new_idx = i32(m.insts_len)
+    m.insts[m.insts_len] = ins
+    m.insts_len += 1
+
+    var dprev: i32 = -1
+    var dcur = m.blocks[blk_abs].insts_start
+    while dcur >= 0 {
+        let dins = m.insts[usize(dcur)]
+        if dins.dead == 0 and mir_is_term(dins.op) { break }
+        dprev = dcur
+        dcur = dins.pad
+    }
+    m.insts[usize(new_idx)].pad = dcur
+    if dprev < 0 {
+        m.blocks[blk_abs].insts_start = new_idx
+    } else {
+        m.insts[usize(dprev)].pad = new_idx
+    }
+    m.blocks[blk_abs].insts_count += 1
+    return new_idx
+}
+
+fn mir_insert_before_inst(m: inout MirModule, blk_abs: usize, target_idx: i32, ins: MirInst) -> i32 {
+    if m.insts_len >= m.insts_cap {
+        let ncap = m.insts_cap * 2
+        let np = mem_alloc(ncap * 56) as *mut MirInst
+        mem_copy(np as *mut u8, m.insts as *u8, m.insts_len * 56)
+        mem_free(m.insts as *mut u8)
+        m.insts = np
+        m.insts_cap = ncap
+    }
+    let new_idx = i32(m.insts_len)
+    m.insts[m.insts_len] = ins
+    m.insts_len += 1
+
+    var dprev: i32 = -1
+    var dcur = m.blocks[blk_abs].insts_start
+    while dcur >= 0 and dcur != target_idx {
+        dprev = dcur
+        dcur = m.insts[usize(dcur)].pad
+    }
+    m.insts[usize(new_idx)].pad = dcur
+    if dprev < 0 {
+        m.blocks[blk_abs].insts_start = new_idx
+    } else {
+        m.insts[usize(dprev)].pad = new_idx
+    }
+    m.blocks[blk_abs].insts_count += 1
+    return new_idx
+}
+
+fn mir_is_cheap_mul_scale(k: i64) -> bool {
+    return k == 0 or k == 1 or k == 2 or k == 3 or k == 4 or k == 5 or k == 8 or k == 9 or k == 16 or k == 32 or k == 64
+}
+
+fn mir_ivsr_for_fn(m: inout MirModule, fi: usize, li: let MirLoopInfo, def_idx: *mut i32, nv: i32) {
+        let fe = m.funcs[fi]
+        var lidx: i32 = 0
+        while lidx < li.loops_len {
+            let lp = li.loops[usize(lidx)]
+            // Only innermost loops with single latch, known preheader, constant start & step, and 8-byte IV
+            if lp.is_innermost == 0 or lp.preheader < 0 or lp.latch_count != 1 or lp.iv_alloca < 0 or lp.iv_step == 0 or lp.iv_has_start == 0 {
+                lidx += 1
+                continue
+            }
+            let iv_a = lp.iv_alloca
+            if iv_a >= nv or def_idx[usize(iv_a)] < 0 or m.insts[usize(def_idx[usize(iv_a)])].a != 8 {
+                lidx += 1
+                continue
+            }
+            // Locate the single store updating iv_a inside the loop
+            var upd_blk: i32 = -1
+            var upd_store: i32 = -1
+            var mi: i32 = 0
+            while mi < lp.body_count {
+                let mb = li.loop_blocks.ptr[usize(lp.body_start + mi)]
+                var cur = m.blocks[usize(fe.blocks_start + mb)].insts_start
+                while cur >= 0 {
+                    let ins = m.insts[usize(cur)]
+                    if ins.dead == 0 and ins.op == MOP_STORE() and ins.a == iv_a {
+                        upd_blk = mb
+                        upd_store = cur
+                    }
+                    cur = ins.pad
+                }
+                mi += 1
+            }
+            if upd_blk < 0 or upd_store < 0 { lidx += 1; continue }
+
+            // Find at most 2 expensive `load(iv_a) * const_K` ops inside the loop body (dominating upd_blk)
+            var reduced: i32 = 0
+            mi = 0
+            while mi < lp.body_count and reduced < 2 {
+                let mb = li.loop_blocks.ptr[usize(lp.body_start + mi)]
+                var cur = m.blocks[usize(fe.blocks_start + mb)].insts_start
+                while cur >= 0 and reduced < 2 {
+                    let idx = cur
+                    let ins = m.insts[usize(idx)]
+                    cur = ins.pad
+                    if ins.dead != 0 or ins.op != MOP_MUL() or ins.dst < 0 { continue }
+                    if ins.ty_id != TID_I64() and ins.ty_id != TID_U64() and ins.ty_id != TID_USIZE() and ins.ty_id != TID_ISIZE() { continue }
+                    // Must execute BEFORE the IV update if in the same block (otherwise iv already incremented)
+                    if mb == upd_blk {
+                        var seen_upd = false
+                        var sc = m.blocks[usize(fe.blocks_start + mb)].insts_start
+                        while sc >= 0 and sc != idx {
+                            if sc == upd_store { seen_upd = true; break }
+                            sc = m.insts[usize(sc)].pad
+                        }
+                        if seen_upd { continue }
+                    }
+                    var k_val: i64 = 0
+                    var ok_mul = false
+                    if ins.a >= 0 and ins.a < nv and ins.b >= 0 and ins.b < nv and def_idx[usize(ins.a)] >= 0 and def_idx[usize(ins.b)] >= 0 {
+                        let da = m.insts[usize(def_idx[usize(ins.a)])]
+                        let db = m.insts[usize(def_idx[usize(ins.b)])]
+                        if da.op == MOP_LOAD() and da.a == iv_a and db.op == MOP_CONST() {
+                            k_val = i64(db.int_val)
+                            ok_mul = not mir_is_cheap_mul_scale(k_val)
+                        } else if db.op == MOP_LOAD() and db.a == iv_a and da.op == MOP_CONST() {
+                            k_val = i64(da.int_val)
+                            ok_mul = not mir_is_cheap_mul_scale(k_val)
+                        }
+                    }
+                    if not ok_mul { continue }
+
+                    // Create derived IV alloca in preheader initialized to start * k_val, updated by step * k_val
+                    let fn_i = i32(fi)
+                    let pre_abs = usize(fe.blocks_start + lp.preheader)
+                    let upd_abs = usize(fe.blocks_start + upd_blk)
+                    let d_slot = mir_fresh_val(inout m, fn_i)
+                    let d_init = mir_fresh_val(inout m, fn_i)
+                    let _a_i = mir_insert_before_term(inout m, pre_abs, MirInst {
+                        op: MOP_ALLOCA(), dst: d_slot, ty_id: ins.ty_id, a: 8, b: 8, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                    })
+                    let _c_i = mir_insert_before_term(inout m, pre_abs, MirInst {
+                        op: MOP_CONST(), dst: d_init, ty_id: ins.ty_id, a: 0, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: u64(lp.iv_start * k_val),
+                    })
+                    let _s_i = mir_insert_before_term(inout m, pre_abs, MirInst {
+                        op: MOP_STORE(), dst: -1, ty_id: ins.ty_id, a: d_slot, b: d_init, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                    })
+
+                    // Update derived IV right before `upd_store`
+                    let d_ld = mir_fresh_val(inout m, fn_i)
+                    let d_st = mir_fresh_val(inout m, fn_i)
+                    let d_nx = mir_fresh_val(inout m, fn_i)
+                    let _ul = mir_insert_before_inst(inout m, upd_abs, upd_store, MirInst {
+                        op: MOP_LOAD(), dst: d_ld, ty_id: ins.ty_id, a: d_slot, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                    })
+                    let _uc = mir_insert_before_inst(inout m, upd_abs, upd_store, MirInst {
+                        op: MOP_CONST(), dst: d_st, ty_id: ins.ty_id, a: 0, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: u64(lp.iv_step * k_val),
+                    })
+                    let _ua = mir_insert_before_inst(inout m, upd_abs, upd_store, MirInst {
+                        op: MOP_ADD(), dst: d_nx, ty_id: ins.ty_id, a: d_ld, b: d_st, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                    })
+                    let _us = mir_insert_before_inst(inout m, upd_abs, upd_store, MirInst {
+                        op: MOP_STORE(), dst: -1, ty_id: ins.ty_id, a: d_slot, b: d_nx, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                    })
+
+                    // Replace the multiplication instruction in place with `load d_slot`!
+                    m.insts[usize(idx)].op = MOP_LOAD()
+                    m.insts[usize(idx)].a = d_slot
+                    m.insts[usize(idx)].b = 0
+                    m.insts[usize(idx)].c = 0
+                    m.folded_count += 1
+                    reduced += 1
+                }
+                mi += 1
+            }
+            lidx += 1
+        }
+}

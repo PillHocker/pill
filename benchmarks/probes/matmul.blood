@@ -1,0 +1,30 @@
+// benchmarks/probes/matmul.blood
+namespace app
+@inline(never)
+pub fn matmul(a: [f64], b: [f64], mut c: Vec<f64>, n: u64) {
+    for i in 0..n {
+        for j in 0..n { c[i * n + j] = 0.0 }
+        for k in 0..n {
+            let aik = a[i * n + k]
+            let bo = k * n
+            let co = i * n
+            for j in 0..n { c[co + j] = c[co + j] + aik * b[bo + j] }
+        }
+    }
+}
+pub fn main() -> u8 {
+    let n: u64 = 128
+    let nn = n * n
+    let a = Vec.with_capacity<f64>(nn)
+    let b = Vec.with_capacity<f64>(nn)
+    let c = Vec.with_capacity<f64>(nn)
+    for i in 0..nn {
+        a.push(((i * 7 + 3) & 31).to_f64() * 0.125)
+        b.push(((i * 11 + 5) & 31).to_f64() * 0.125)
+        c.push(0.0)
+    }
+    for r in 0..4u64 { matmul(a.view_of()[0..nn], b.view_of()[0..nn], mut c, n.black_box()) }
+    let sum: f64 = 0.0
+    for i in 0..nn { sum = sum + c[i] }
+    (sum.to_i64() % 251).to_u8()
+}

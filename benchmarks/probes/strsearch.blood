@@ -1,0 +1,37 @@
+// benchmarks/probes/strsearch.blood
+namespace app
+@inline(never)
+pub fn search_bmh(hay: [u8], pat: [u8], skip: [u64]) -> i64 {
+    let n = hay.len()
+    let m = pat.len()
+    let last = m - 1
+    let count: i64 = 0
+    let i: u64 = 0
+    while i + m <= n {
+        let j = last
+        while hay[i + j] == pat[j] {
+            if j == 0 { count += 1; break }
+            j -= 1
+        }
+        i += skip[hay[i + last].to_u64()]
+    }
+    count
+}
+pub fn main() -> u8 {
+    let n: u64 = 1048576
+    let hay = Vec.with_capacity<u8>(n)
+    for i in 0..n { hay.push((97 + ((i * 7 + (i >> 5)) & 15)).to_u8()) }
+    let pat_v = std.bytes.of_str("abcdefgh")
+    let m = pat_v.len()
+    let p: u64 = 0
+    while p + m < n {
+        for k in 0..m { hay[p + k] = pat_v[k] }
+        p += 257
+    }
+    let skip = Vec.with_capacity<u64>(256)
+    for i in 0..256u64 { skip.push(m) }
+    for i in 0..(m - 1) { skip[pat_v[i].to_u64()] = m - 1 - i }
+    let acc: i64 = 0
+    for r in 0..40u64 { acc += search_bmh(hay.view_of()[0..n.black_box()], pat_v.view_of()[0..m], skip.view_of()[0..256]) }
+    (acc % 251).to_u8()
+}

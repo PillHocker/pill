@@ -1,0 +1,51 @@
+// benchmarks/probes/strsearch.pill: Horspool substring search over 1 MB text
+extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8
+
+fn search_bmh(hay: *u8, n: usize, pat: *u8, m: usize, skip: *usize) -> i64 {
+    var count: i64 = 0
+    var i: usize = 0
+    let last = m - 1
+    while i + m <= n {
+        var j = last
+        while hay[i + j] == pat[j] {
+            if j == 0 {
+                count += 1
+                break
+            }
+            j -= 1
+        }
+        i += skip[usize(hay[i + last])]
+    }
+    return count
+}
+
+fn main() -> i32 {
+    let n: usize = 1048576
+    let hay = mmap(0, u64(n), 3, 34, -1, 0)
+    var i: usize = 0
+    while i < n {
+        hay[i] = u8(97 + ((i * 7 + (i >> 5)) & 15))
+        i += 1
+    }
+    let pat = "abcdefgh"
+    let m = pat.len
+    i = 0
+    while i + m < n {
+        var k: usize = 0
+        while k < m { hay[i + k] = pat[k]; k += 1 }
+        i += 257
+    }
+    let skip = mmap(0, 256 * 8, 3, 34, -1, 0) as *mut usize
+    i = 0
+    while i < 256 { skip[i] = m; i += 1 }
+    i = 0
+    while i + 1 < m { skip[usize(pat[i])] = m - 1 - i; i += 1 }
+
+    var acc: i64 = 0
+    var r: i64 = 0
+    while r < 40 {
+        acc += search_bmh(hay, n, pat.ptr, m, skip as *usize)
+        r += 1
+    }
+    return i32(acc % 251)
+}

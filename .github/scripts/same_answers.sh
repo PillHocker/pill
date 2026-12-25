@@ -5,7 +5,7 @@ set -euo pipefail
 elf=$1
 root=$(cd "$(dirname "$0")/../.." && pwd)
 # Programs known to be wrong. Fixing one makes this script fail until it is removed here.
-known_wrong=" mandel "   # float literals are parsed as 32-bit
+known_wrong=""
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

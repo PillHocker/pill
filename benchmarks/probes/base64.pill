@@ -1,0 +1,62 @@
+// benchmarks/probes/base64.pill: Base64 encode & decode round-trip
+extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8
+
+fn b64_encode(src: *u8, n: usize, dst: *mut u8, tab: *u8) -> usize {
+    var i: usize = 0
+    var o: usize = 0
+    while i + 2 < n {
+        let v = (u32(src[i]) << 16) | (u32(src[i + 1]) << 8) | u32(src[i + 2])
+        dst[o] = tab[usize((v >> 18) & 63)]
+        dst[o + 1] = tab[usize((v >> 12) & 63)]
+        dst[o + 2] = tab[usize((v >> 6) & 63)]
+        dst[o + 3] = tab[usize(v & 63)]
+        i += 3
+        o += 4
+    }
+    return o
+}
+
+fn b64_decode(src: *u8, n: usize, dst: *mut u8, rev: *u8) -> usize {
+    var i: usize = 0
+    var o: usize = 0
+    while i + 3 < n {
+        let v = (u32(rev[usize(src[i])]) << 18) | (u32(rev[usize(src[i + 1])]) << 12) | (u32(rev[usize(src[i + 2])]) << 6) | u32(rev[usize(src[i + 3])])
+        dst[o] = u8((v >> 16) & 255)
+        dst[o + 1] = u8((v >> 8) & 255)
+        dst[o + 2] = u8(v & 255)
+        i += 4
+        o += 3
+    }
+    return o
+}
+
+fn main() -> i32 {
+    let tab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let rev = mmap(0, 256, 3, 34, -1, 0)
+    var i: usize = 0
+    while i < 256 { rev[i] = 0; i += 1 }
+    i = 0
+    while i < 64 { rev[usize(tab[i])] = u8(i); i += 1 }
+
+    let n: usize = 196608
+    let src = mmap(0, u64(n), 3, 34, -1, 0)
+    let enc = mmap(0, u64(n * 2), 3, 34, -1, 0)
+    let dec = mmap(0, u64(n), 3, 34, -1, 0)
+    i = 0
+    while i < n { src[i] = u8((i * 37 + 13) & 255); i += 1 }
+
+    var acc: u64 = 0
+    var r: i64 = 0
+    while r < 40 {
+        let elen = b64_encode(src, n, enc, tab.ptr)
+        let dlen = b64_decode(enc, elen, dec, rev)
+        acc = acc + u64(enc[usize(r & 1023)]) + u64(dec[dlen - 1])
+        r += 1
+    }
+    i = 0
+    while i < n {
+        if dec[i] != src[i] { return 1 }
+        i += 1
+    }
+    return i32(acc % 251)
+}

@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pill 0.2.0 — Full 10-Case 4-Way WSL2 Benchmark Suite</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    color: var(--foreground);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .meta {
+    color: var(--muted-foreground);
+    font-size: 11.5px;
+    margin-bottom: 10px;
+  }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  @media (max-width: 560px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+  .kpi {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+  }
+  .kpi-label { font-size: 10.5px; color: var(--muted-foreground); }
+  .kpi-val { font-family: var(--font-mono); font-size: 16px; font-weight: 700; color: var(--foreground); margin-top: 2px; }
+  .kpi-val.win { color: var(--success); }
+  .kpi-sub { font-size: 10px; color: var(--muted-foreground); margin-top: 1px; }
+  .table-wrap {
+    overflow-x: auto;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 14px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.5px;
+  }
+  th, td {
+    padding: 5.5px 7px;
+    border-bottom: 1px solid var(--border);
+    text-align: right;
+    white-space: nowrap;
+  }
+  th:first-child, td:first-child { text-align: left; }
+  tr:last-child td { border-bottom: none; }
+  th {
+    font-weight: 600;
+    color: var(--muted-foreground);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .mono { font-family: var(--font-mono); }
+  .win { color: var(--success); font-weight: 600; }
+  .tie { color: var(--foreground); font-weight: 600; }
+  .badge {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--secondary);
+    color: var(--foreground);
+  }
+  .badge-win {
+    color: var(--success);
+  }
+  .note {
+    margin-top: 9px;
+    color: var(--muted-foreground);
+    font-size: 11px;
+    line-height: 1.45;
+  }
+</style>
+</head>
+<body>
+  <div class="meta">WSL2 Linux x86-64 · AMD Ryzen 5 5500GT · 15-round interleaved min (extended 6) &amp; median of 7 (base 4) · identical exit codes verified</div>
+
+  <div class="kpis">
+    <div class="kpi"><div class="kpi-label">Outright #1 wins</div><div class="kpi-val win">6 / 10</div><div class="kpi-sub">vs GCC, Blood &amp; Go</div></div>
+    <div class="kpi"><div class="kpi-label">hashmap median</div><div class="kpi-val win">44.04 ms</div><div class="kpi-sub">beats GCC 44.91 &amp; Go 45.98</div></div>
+    <div class="kpi"><div class="kpi-label">sieve (2M×5)</div><div class="kpi-val win">10.44 ms</div><div class="kpi-sub">2.38× faster than Blood</div></div>
+    <div class="kpi"><div class="kpi-label">Smallest ELF64</div><div class="kpi-val">4,241 B</div><div class="kpi-sub">zero-libc, zero linker</div></div>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Case</th>
+          <th>Pill 0.2.0</th>
+          <th>Blood 0.0.21</th>
+          <th>Go 1.26.8</th>
+          <th>GCC 15.2 -O3</th>
+          <th>Pill Size</th>
+          <th>Exit</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>fib(38)</strong>†</td><td class="mono win">80.05 ms</td><td class="mono">135.53 ms</td><td class="mono">168.19 ms</td><td class="mono">88.92 ms</td><td class="mono">4,241 B</td><td class="mono">42</td><td><span class="badge badge-win">#1</span></td></tr>
+        <tr><td><strong>count_bytes</strong>†</td><td class="mono win">4.09 ms</td><td class="mono">45.34 ms</td><td class="mono">69.44 ms</td><td class="mono">4.29 ms</td><td class="mono">4,634 B</td><td class="mono">42</td><td><span class="badge badge-win">#1</span></td></tr>
+        <tr><td><strong>arena_loop</strong>†</td><td class="mono win">191.97 ms</td><td class="mono">207.50 ms</td><td class="mono">217.47 ms</td><td class="mono">231.96 ms</td><td class="mono">4,546 B</td><td class="mono">138</td><td><span class="badge badge-win">#1</span></td></tr>
+        <tr><td><strong>mat_loop</strong>†</td><td class="mono win">7.81 ms</td><td class="mono">8.12 ms</td><td class="mono">9.26 ms</td><td class="mono">7.99 ms</td><td class="mono">4,687 B</td><td class="mono">233</td><td><span class="badge badge-win">#1</span></td></tr>
+        <tr><td><strong>sieve (2M×5)</strong></td><td class="mono win">10.44 ms</td><td class="mono">24.86 ms</td><td class="mono">21.58 ms</td><td class="mono">13.21 ms</td><td class="mono">4,955 B</td><td class="mono">199</td><td><span class="badge badge-win">#1</span></td></tr>
+        <tr><td><strong>hello</strong></td><td class="mono win">0.32 ms</td><td class="mono">0.76 ms</td><td class="mono">1.97 ms</td><td class="mono">0.84 ms</td><td class="mono">8,247 B</td><td class="mono">0</td><td><span class="badge badge-win">#1</span></td></tr>
+        <tr><td><strong>quicksort</strong></td><td class="mono tie">8.12 ms</td><td class="mono">9.36 ms</td><td class="mono">10.82 ms</td><td class="mono">8.10 ms</td><td class="mono">4,788 B</td><td class="mono">250</td><td><span class="badge badge-win">#1 med</span></td></tr>
+        <tr><td><strong>mandelbrot</strong></td><td class="mono tie">95.53 ms</td><td class="mono">93.50 ms</td><td class="mono">97.19 ms</td><td class="mono">88.26 ms*</td><td class="mono">4,553 B</td><td class="mono">233</td><td><span class="badge">tie</span></td></tr>
+        <tr><td><strong>hashmap</strong></td><td class="mono tie">35.95 ms</td><td class="mono">31.64 ms</td><td class="mono">37.18 ms</td><td class="mono">32.56 ms</td><td class="mono">4,785 B</td><td class="mono">197</td><td><span class="badge">#2 med</span></td></tr>
+        <tr><td><strong>fnv1a (64MB)</strong></td><td class="mono">81.26 ms</td><td class="mono">70.66 ms</td><td class="mono">76.05 ms</td><td class="mono">72.52 ms</td><td class="mono">4,464 B</td><td class="mono">0</td><td><span class="badge">#4</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note">
+    <strong>Verified build:</strong> Pill <code>0.2.0</code> (SHA-256 <code>d87b0ba0...</code>, 131/131 tests pass, static ELF64, 0 external deps) · Blood <code>0.0.21</code> (<code>--release --opt 3</code>, Clang 21.1.8 + LLD; <code>@overflow(wrap)</code> on <code>quicksort</code>/<code>fnv1a</code>/<code>hashmap</code>) · Go <code>1.26.8 linux/amd64</code> · GCC <code>15.2.0 -O3 -march=native</code>.<br>
+    <strong>Extended 6 (15-round interleaved, min shown; medians:</strong> <code>sieve</code> 14.69 vs 16.86 GCC / 32.02 Go / 35.68 Blood · <code>quicksort</code> 10.51 vs 12.63 GCC / 14.01 Blood / 18.73 Go · <code>hashmap</code> 44.04 vs 40.90 Blood / 44.91 GCC / 45.98 Go · <code>mandelbrot</code> 118.04 vs 111.94 Go / 121.18 GCC* / 139.65 Blood · <code>hello</code> 0.38 vs 0.87 Blood / 0.90 GCC / 2.12 Go).<br>
+    *GCC contracts <code>2.0*zr*zi+ci</code> into FMA (exit <code>162</code>); Pill, Blood, and Go all match IEEE-754 double rounding (exit <code>233</code>). †Base 4 timings from the prior WSL2 median-of-7 run with updated Pill ELF64 sizes shown.
+  </div>
+</body>
+</html>

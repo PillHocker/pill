@@ -4,11 +4,11 @@ fn add(a: V3, b: V3) -> V3 { return V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.
 fn cross(a: V3, b: V3) -> V3 { return V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
 fn main() -> i32 {
     var p = V3 { x: 1, y: 2, z: 3 }
-    let q = V3 { x: 3, y: 1, z: 2 }
+    let q = V3 { x: 3, y: 2, z: 2 }
     var i: i64 = 0
     while i < 10000000 {
         p = add(cross(p, q), q)
         i += 1
     }
-    return i32((p.x ^ p.y ^ p.z) & 127)
+    return i32((p.x ^ (p.y * 3) ^ (p.z * 5)) & 127)
 }

@@ -80,3 +80,23 @@ pub fn next_pow2_usize(x: usize) -> usize {
     }
     return p
 }
+
+pub fn popcnt(x: u64) -> u64 {
+    return popcnt_u64(x)
+}
+
+pub fn lzcnt(x: u64) -> u64 {
+    return lzcnt_u64(x)
+}
+
+pub fn tzcnt(x: u64) -> u64 {
+    return tzcnt_u64(x)
+}
+
+pub fn sqrt(x: f64) -> f64 {
+    return sqrt_f64(x)
+}
+
+pub fn sqrt32(x: f32) -> f32 {
+    return sqrt_f32(x)
+}
