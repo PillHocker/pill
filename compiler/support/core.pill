@@ -48,6 +48,19 @@ extern "C" fn WaitForSingleObject(hHandle: i64, dwMilliseconds: u32) -> u32
 extern "C" fn GetExitCodeProcess(hProcess: i64, lpExitCode: *mut u32) -> i32
 
 // Spawn executable natively via Win32 and return its exit code (-1 on launch failure).
+pub fn host_is_linux() -> bool {
+    return false
+}
+
+pub fn stdin_read(buf: *mut u8, n: usize) -> usize {
+    if n == 0 { return 0 }
+    let h = GetStdHandle(-10)
+    var read_n: u32 = 0
+    let r = ReadFile(h, buf, u32(n), &read_n, 0 as *mut u8)
+    if r == 0 { return 0 }
+    return usize(read_n)
+}
+
 pub fn run_exe_wait(exe_path: [u8]) -> i32 {
     let cmd = make_cstr(exe_path)
     let si = mem_alloc(104)

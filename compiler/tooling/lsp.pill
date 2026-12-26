@@ -1,12 +1,91 @@
 // compiler/tooling/lsp.pill — Built-in zero-dependency Language Server Protocol (LSP) over stdio
 // Supports: initialize, initialized, textDocument/didOpen, textDocument/didChange,
-//           textDocument/didSave, textDocument/publishDiagnostics, shutdown, exit.
+//           textDocument/didSave, textDocument/didClose, textDocument/publishDiagnostics,
+//           textDocument/hover, textDocument/definition, textDocument/documentSymbol,
+//           shutdown, exit.
 
-fn lsp_read_byte(h: i64, ok: inout bool) -> u8 {
+struct LspDoc {
+    uri: [u8],
+    text: [u8],
+}
+
+struct LspDocStore {
+    ptr: *mut LspDoc,
+    len: usize,
+    cap: usize,
+}
+
+fn lsp_docs_new() -> LspDocStore {
+    return LspDocStore {
+        ptr: mem_alloc(usize(16 * 32)) as *mut LspDoc,
+        len: 0,
+        cap: 16,
+    }
+}
+
+fn lsp_dup_bytes(s: [u8]) -> [u8] {
+    let p = mem_alloc(s.len + 1)
+    if s.len > 0 { mem_copy(p, s.ptr, s.len) }
+    p[s.len] = 0
+    return make_slice(p, s.len)
+}
+
+fn lsp_docs_set(store: inout LspDocStore, uri: [u8], text: [u8]) {
+    var i: usize = 0
+    while i < store.len {
+        if bytes_eq(store.ptr[i].uri, uri) {
+            mem_free(store.ptr[i].text.ptr)
+            store.ptr[i].text = lsp_dup_bytes(text)
+            return
+        }
+        i += 1
+    }
+    if store.len >= store.cap {
+        let ncap = store.cap * 2
+        let np = mem_alloc(ncap * 32) as *mut LspDoc
+        mem_copy(np as *mut u8, store.ptr as *mut u8, store.len * 32)
+        mem_free(store.ptr as *mut u8)
+        store.ptr = np
+        store.cap = ncap
+    }
+    store.ptr[store.len] = LspDoc {
+        uri: lsp_dup_bytes(uri),
+        text: lsp_dup_bytes(text),
+    }
+    store.len += 1
+}
+
+fn lsp_docs_get(store: let LspDocStore, uri: [u8]) -> FileData {
+    var i: usize = 0
+    while i < store.len {
+        if bytes_eq(store.ptr[i].uri, uri) {
+            return FileData { ok: true, data: store.ptr[i].text }
+        }
+        i += 1
+    }
+    return FileData { ok: false, data: make_slice(0 as *mut u8, 0) }
+}
+
+fn lsp_docs_remove(store: inout LspDocStore, uri: [u8]) {
+    var i: usize = 0
+    while i < store.len {
+        if bytes_eq(store.ptr[i].uri, uri) {
+            mem_free(store.ptr[i].uri.ptr)
+            mem_free(store.ptr[i].text.ptr)
+            if i + 1 < store.len {
+                store.ptr[i] = store.ptr[store.len - 1]
+            }
+            store.len -= 1
+            return
+        }
+        i += 1
+    }
+}
+
+fn lsp_read_byte(ok: inout bool) -> u8 {
     var ch: u8 = 0
-    var read_n: u32 = 0
-    let r = ReadFile(h, &ch, 1, &read_n, 0 as *mut u8)
-    if r == 0 or read_n == 0 {
+    let got = stdin_read(&ch, 1)
+    if got == 0 {
         ok = false
         return 0
     }
@@ -14,15 +93,14 @@ fn lsp_read_byte(h: i64, ok: inout bool) -> u8 {
     return ch
 }
 
-fn lsp_read_exact(h: i64, buf: *mut u8, n: usize) -> bool {
+fn lsp_read_exact(buf: *mut u8, n: usize) -> bool {
     var got: usize = 0
     while got < n {
-        var read_n: u32 = 0
-        let r = ReadFile(h, (buf as usize + got) as *mut u8, u32(n - got), &read_n, 0 as *mut u8)
-        if r == 0 or read_n == 0 {
+        let r = stdin_read((buf as usize + got) as *mut u8, n - got)
+        if r == 0 {
             return false
         }
-        got += usize(read_n)
+        got += r
     }
     return true
 }
@@ -43,14 +121,14 @@ fn lsp_starts_ci(s: [u8], prefix: [u8]) -> bool {
     return true
 }
 
-fn lsp_read_msg(h: i64) -> FileData {
+fn lsp_read_msg() -> FileData {
     var content_len: usize = 0
     var line = bytebuf_new(64)
     var ok = true
     while true {
         line.len = 0
         while true {
-            let ch = lsp_read_byte(h, inout ok)
+            let ch = lsp_read_byte(inout ok)
             if not ok {
                 mem_free(line.ptr)
                 return FileData { ok: false, data: make_slice(0 as *mut u8, 0) }
@@ -84,7 +162,7 @@ fn lsp_read_msg(h: i64) -> FileData {
         return FileData { ok: true, data: make_slice(0 as *mut u8, 0) }
     }
     let body = mem_alloc(content_len + 1)
-    if not lsp_read_exact(h, body, content_len) {
+    if not lsp_read_exact(body, content_len) {
         mem_free(body)
         return FileData { ok: false, data: make_slice(0 as *mut u8, 0) }
     }
@@ -103,7 +181,6 @@ fn lsp_send_json(payload: [u8]) {
 }
 
 fn lsp_find_key_pos(json: [u8], key: [u8]) -> isize {
-    // Searches for `"key":` outside escaped string characters
     var i: usize = 0
     while i + key.len + 2 < json.len {
         if json[i] == b'"' {
@@ -140,6 +217,23 @@ fn lsp_hex_val(ch: u8) -> u8 {
     if ch >= b'a' and ch <= b'f' { return ch - b'a' + 10 }
     if ch >= b'A' and ch <= b'F' { return ch - b'A' + 10 }
     return 0
+}
+
+fn lsp_json_extract_int(json: [u8], key: [u8], default_val: i32) -> i32 {
+    let start = lsp_find_key_pos(json, key)
+    if start < 0 { return default_val }
+    var p = usize(start)
+    if p >= json.len { return default_val }
+    var neg = false
+    if json[p] == b'-' { neg = true; p += 1 }
+    if p >= json.len or json[p] < b'0' or json[p] > b'9' { return default_val }
+    var v: i32 = 0
+    while p < json.len and json[p] >= b'0' and json[p] <= b'9' {
+        v = v * 10 + i32(json[p] - b'0')
+        p += 1
+    }
+    if neg { return -v }
+    return v
 }
 
 fn lsp_json_extract_string(json: [u8], key: [u8]) -> FileData {
@@ -234,18 +328,78 @@ fn lsp_uri_to_path(uri: [u8]) -> ByteBuf {
     return out
 }
 
-fn lsp_check_source_and_publish(uri: [u8], src: [u8]) {
-    var path_buf = lsp_uri_to_path(uri)
-    let path = bytebuf_slice(path_buf)
-    var diag = diag_new(true)
-    diag.lsp = true
-    diag.lsp_buf = bytebuf_new(128)
+fn lsp_path_to_uri(path: [u8]) -> ByteBuf {
+    var out = bytebuf_new(path.len + 16)
+    bytebuf_append(inout out, "file:///")
+    var i: usize = 0
+    while i < path.len {
+        if path[i] == b'\\' {
+            bytebuf_push(inout out, b'/')
+        } else {
+            bytebuf_push(inout out, path[i])
+        }
+        i += 1
+    }
+    return out
+}
 
-    var ar = ast_new(1024)
-    var decls = intpool_new(64)
+fn lsp_is_ident_ch(c: u8) -> bool {
+    return (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'_'
+}
+
+fn lsp_ident_at(src: [u8], line0: i32, col0: i32) -> [u8] {
+    if line0 < 0 or col0 < 0 { return make_slice(0 as *mut u8, 0) }
+    var cur_line: i32 = 0
+    var pos: usize = 0
+    while pos < src.len and cur_line < line0 {
+        if src[pos] == b'\n' { cur_line += 1 }
+        pos += 1
+    }
+    if cur_line != line0 { return make_slice(0 as *mut u8, 0) }
+    var line_end = pos
+    while line_end < src.len and src[line_end] != b'\n' and src[line_end] != b'\r' {
+        line_end += 1
+    }
+    var idx = pos + usize(col0)
+    if idx >= line_end {
+        if line_end > pos { idx = line_end - 1 }
+        else { return make_slice(0 as *mut u8, 0) }
+    }
+    if not lsp_is_ident_ch(src[idx]) {
+        if idx > pos and lsp_is_ident_ch(src[idx - 1]) {
+            idx -= 1
+        } else {
+            return make_slice(0 as *mut u8, 0)
+        }
+    }
+    var s = idx
+    while s > pos and lsp_is_ident_ch(src[s - 1]) { s -= 1 }
+    var e = idx + 1
+    while e < line_end and lsp_is_ident_ch(src[e]) { e += 1 }
+    return src[s..e]
+}
+
+fn lsp_line_trimmed(src: [u8], line1: i32) -> [u8] {
+    if line1 <= 0 { return make_slice(0 as *mut u8, 0) }
+    var cur: i32 = 1
+    var pos: usize = 0
+    while pos < src.len and cur < line1 {
+        if src[pos] == b'\n' { cur += 1 }
+        pos += 1
+    }
+    if cur != line1 { return make_slice(0 as *mut u8, 0) }
+    while pos < src.len and (src[pos] == b' ' or src[pos] == b'\t') { pos += 1 }
+    var end = pos
+    while end < src.len and src[end] != b'\n' and src[end] != b'\r' { end += 1 }
+    while end > pos and (src[end - 1] == b' ' or src[end - 1] == b'\t' or src[end - 1] == b'{') {
+        end -= 1
+    }
+    return src[pos..end]
+}
+
+fn lsp_parse_doc(path: [u8], src: [u8], ar: inout AstArena, decls: inout IntPool, diag: inout DiagBuf) {
     var visited = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
     arglist_push(inout visited, path)
-
     let file_id = srctab_add(inout ar.sources, path, src)
     var toks = tokvec_new(256)
     lex_source(path, file_id, src, inout toks, inout diag)
@@ -271,6 +425,21 @@ fn lsp_check_source_and_publish(uri: [u8], src: [u8]) {
         load_and_parse(imp_path, inout ar, inout decls, inout visited, inout total_toks, inout diag)
         ii += 1
     }
+    mem_free(imports.ptr as *mut u8)
+    mem_free(toks.ptr as *mut u8)
+    mem_free(visited.ptr as *mut u8)
+}
+
+fn lsp_check_source_and_publish(uri: [u8], src: [u8]) {
+    var path_buf = lsp_uri_to_path(uri)
+    let path = bytebuf_slice(path_buf)
+    var diag = diag_new(true)
+    diag.lsp = true
+    diag.lsp_buf = bytebuf_new(128)
+
+    var ar = ast_new(1024)
+    var decls = intpool_new(64)
+    lsp_parse_doc(path, src, inout ar, inout decls, inout diag)
 
     var env = ty_env_new()
     var mvs_state = mvs_new()
@@ -295,18 +464,389 @@ fn lsp_check_source_and_publish(uri: [u8], src: [u8]) {
     mem_free(msg.ptr)
     mem_free(diag.lsp_buf.ptr)
     mem_free(diag.first_msg.ptr)
-    mem_free(imports.ptr as *mut u8)
-    mem_free(toks.ptr as *mut u8)
     mem_free(decls.ptr as *mut u8)
-    mem_free(visited.ptr as *mut u8)
     mem_free(path_buf.ptr)
 }
 
+fn lsp_append_id_prefix(resp: inout ByteBuf, id_raw: FileData) {
+    bytebuf_append(inout resp, "{\"jsonrpc\":\"2.0\",\"id\":")
+    if id_raw.ok {
+        bytebuf_append(inout resp, id_raw.data)
+    } else {
+        bytebuf_append(inout resp, "null")
+    }
+}
+
+fn lsp_append_range(out: inout ByteBuf, line0: i32, col0: i32, end_col0: i32) {
+    bytebuf_append(inout out, "{\"start\":{\"line\":")
+    bytebuf_append_i64(inout out, i64(line0))
+    bytebuf_append(inout out, ",\"character\":")
+    bytebuf_append_i64(inout out, i64(col0))
+    bytebuf_append(inout out, "},\"end\":{\"line\":")
+    bytebuf_append_i64(inout out, i64(line0))
+    bytebuf_append(inout out, ",\"character\":")
+    bytebuf_append_i64(inout out, i64(end_col0))
+    bytebuf_append(inout out, "}}")
+}
+
+// Find a local declaration (NK_VAR / NK_FOR) with matching name inside a block at or before `cursor_line1`.
+fn lsp_find_local_in_block(ar: let AstArena, bid: i32, name: [u8], cursor_line1: i32) -> i32 {
+    if bid <= 0 { return 0 }
+    let b = ar.ptr[usize(bid)]
+    if b.kind != NK_BLOCK() { return 0 }
+    var best: i32 = 0
+    var i: i32 = 0
+    while i < b.b {
+        let sid = ar.extra.ptr[usize(b.a + i)]
+        let s = ar.ptr[usize(sid)]
+        if s.line <= cursor_line1 {
+            if (s.kind == NK_VAR() or s.kind == NK_FOR()) and bytes_eq(ast_name(ar, sid), name) {
+                best = sid
+            } else if s.kind == NK_WHILE() or s.kind == NK_FOR() {
+                let inner = lsp_find_local_in_block(ar, s.b, name, cursor_line1)
+                if inner > 0 { best = inner }
+            } else if s.kind == NK_IF() {
+                let t1 = lsp_find_local_in_block(ar, s.b, name, cursor_line1)
+                if t1 > 0 { best = t1 }
+                if s.c > 0 {
+                    let t2 = lsp_find_local_in_block(ar, s.c, name, cursor_line1)
+                    if t2 > 0 { best = t2 }
+                }
+            }
+        }
+        i += 1
+    }
+    return best
+}
+
+// Resolve `ident` at `(line0, col0)` in file_id 0 to its defining AST node id (0 if not found).
+fn lsp_resolve_symbol(ar: let AstArena, decls: let IntPool, ident: [u8], line0: i32) -> i32 {
+    if ident.len == 0 { return 0 }
+    let line1 = line0 + 1
+    // 1. Check enclosing function (closest NK_FN/NK_GENERIC_FN/NK_SUBSCRIPT in file 0 with line <= line1)
+    var enc_fn: i32 = 0
+    var di: usize = 0
+    while di < decls.len {
+        let did = decls.ptr[di]
+        let n = ar.ptr[usize(did)]
+        if n.file_id == 0 and (n.kind == NK_FN() or n.kind == NK_GENERIC_FN() or n.kind == NK_SUBSCRIPT()) {
+            if n.line <= line1 {
+                enc_fn = did
+            }
+        }
+        di += 1
+    }
+    if enc_fn > 0 {
+        var real_fn = enc_fn
+        if ar.ptr[usize(real_fn)].kind == NK_GENERIC_FN() {
+            real_fn = ar.ptr[usize(real_fn)].a
+        }
+        let fn_n = ar.ptr[usize(real_fn)]
+        // Check local vars/for-vars in body (if body exists: fn_n.d)
+        if fn_n.d > 0 {
+            let loc = lsp_find_local_in_block(ar, fn_n.d, ident, line1)
+            if loc > 0 { return loc }
+        }
+        // Check parameters of enclosing function
+        var pi: i32 = 0
+        while pi < fn_n.b {
+            let pid = ar.extra.ptr[usize(fn_n.a + pi)]
+            if bytes_eq(ast_name(ar, pid), ident) {
+                return pid
+            }
+            pi += 1
+        }
+    }
+    // 2. Check top-level declarations (prefer file 0, then imports)
+    var fallback: i32 = 0
+    di = 0
+    while di < decls.len {
+        let did = decls.ptr[di]
+        let n = ar.ptr[usize(did)]
+        if bytes_eq(ast_name(ar, did), ident) {
+            if n.file_id == 0 { return did }
+            if fallback == 0 { fallback = did }
+        }
+        // Also check enum variants and struct fields
+        if n.kind == NK_ENUM() or n.kind == NK_STRUCT() {
+            var mi: i32 = 0
+            while mi < n.b {
+                let mid = ar.extra.ptr[usize(n.a + mi)]
+                if bytes_eq(ast_name(ar, mid), ident) {
+                    if n.file_id == 0 { return mid }
+                    if fallback == 0 { fallback = mid }
+                }
+                mi += 1
+            }
+        }
+        di += 1
+    }
+    return fallback
+}
+
+fn lsp_get_doc_source(store: let LspDocStore, uri: [u8], out_owned: inout bool) -> FileData {
+    let cached = lsp_docs_get(store, uri)
+    if cached.ok {
+        out_owned = false
+        return cached
+    }
+    var path_buf = lsp_uri_to_path(uri)
+    let disk = read_file_all(bytebuf_slice(path_buf))
+    mem_free(path_buf.ptr)
+    out_owned = disk.ok
+    return disk
+}
+
+fn lsp_handle_document_symbol(store: let LspDocStore, id_raw: FileData, uri: [u8]) {
+    var owned = false
+    let src_fd = lsp_get_doc_source(store, uri, inout owned)
+    var resp = bytebuf_new(256)
+    lsp_append_id_prefix(inout resp, id_raw)
+    if not src_fd.ok {
+        bytebuf_append(inout resp, ",\"result\":[]}")
+        lsp_send_json(bytebuf_slice(resp))
+        mem_free(resp.ptr)
+        return
+    }
+    var path_buf = lsp_uri_to_path(uri)
+    var diag = diag_new(true)
+    var ar = ast_new(1024)
+    var decls = intpool_new(64)
+    lsp_parse_doc(bytebuf_slice(path_buf), src_fd.data, inout ar, inout decls, inout diag)
+
+    bytebuf_append(inout resp, ",\"result\":[")
+    var emitted: i32 = 0
+    var di: usize = 0
+    while di < decls.len {
+        let did = decls.ptr[di]
+        let n = ar.ptr[usize(did)]
+        if n.file_id == 0 {
+            var kind: i32 = 0
+            if n.kind == NK_FN() or n.kind == NK_GENERIC_FN() { kind = 12 }
+            else if n.kind == NK_STRUCT() { kind = 23 }
+            else if n.kind == NK_ENUM() { kind = 10 }
+            else if n.kind == NK_EFFECT() { kind = 11 }
+            else if n.kind == NK_SUBSCRIPT() { kind = 6 }
+            if kind > 0 {
+                let sname = ast_name(ar, did)
+                if sname.len > 0 {
+                    if emitted > 0 { bytebuf_push(inout resp, b',') }
+                    var l0 = n.line - 1
+                    if l0 < 0 { l0 = 0 }
+                    var c0 = n.col - 1
+                    if c0 < 0 { c0 = 0 }
+                    let ec0 = c0 + i32(sname.len)
+                    bytebuf_append(inout resp, "{\"name\":\"")
+                    bytebuf_append_json_escaped(inout resp, sname)
+                    bytebuf_append(inout resp, "\",\"kind\":")
+                    bytebuf_append_i64(inout resp, i64(kind))
+                    bytebuf_append(inout resp, ",\"range\":")
+                    lsp_append_range(inout resp, l0, c0, ec0)
+                    bytebuf_append(inout resp, ",\"selectionRange\":")
+                    lsp_append_range(inout resp, l0, c0, ec0)
+                    bytebuf_push(inout resp, b'}')
+                    emitted += 1
+                }
+            }
+        }
+        di += 1
+    }
+    bytebuf_append(inout resp, "]}")
+    lsp_send_json(bytebuf_slice(resp))
+
+    mem_free(resp.ptr)
+    mem_free(diag.first_msg.ptr)
+    mem_free(decls.ptr as *mut u8)
+    mem_free(path_buf.ptr)
+    if owned { mem_free(src_fd.data.ptr) }
+}
+
+fn lsp_handle_definition(store: let LspDocStore, id_raw: FileData, uri: [u8], line0: i32, col0: i32) {
+    var owned = false
+    let src_fd = lsp_get_doc_source(store, uri, inout owned)
+    var resp = bytebuf_new(256)
+    lsp_append_id_prefix(inout resp, id_raw)
+    if not src_fd.ok {
+        bytebuf_append(inout resp, ",\"result\":null}")
+        lsp_send_json(bytebuf_slice(resp))
+        mem_free(resp.ptr)
+        return
+    }
+    let ident = lsp_ident_at(src_fd.data, line0, col0)
+    var path_buf = lsp_uri_to_path(uri)
+    var diag = diag_new(true)
+    var ar = ast_new(1024)
+    var decls = intpool_new(64)
+    lsp_parse_doc(bytebuf_slice(path_buf), src_fd.data, inout ar, inout decls, inout diag)
+
+    let target = lsp_resolve_symbol(ar, decls, ident, line0)
+    if target <= 0 {
+        bytebuf_append(inout resp, ",\"result\":null}")
+    } else {
+        let tn = ar.ptr[usize(target)]
+        var tl0 = tn.line - 1
+        if tl0 < 0 { tl0 = 0 }
+        var tc0 = tn.col - 1
+        if tc0 < 0 { tc0 = 0 }
+        let tname = ast_name(ar, target)
+        let tec0 = tc0 + i32(tname.len)
+        bytebuf_append(inout resp, ",\"result\":{\"uri\":\"")
+        if tn.file_id == 0 {
+            bytebuf_append_json_escaped(inout resp, uri)
+        } else {
+            var turi = lsp_path_to_uri(ast_file(ar, target))
+            bytebuf_append_json_escaped(inout resp, bytebuf_slice(turi))
+            mem_free(turi.ptr)
+        }
+        bytebuf_append(inout resp, "\",\"range\":")
+        lsp_append_range(inout resp, tl0, tc0, tec0)
+        bytebuf_append(inout resp, "}}")
+    }
+    lsp_send_json(bytebuf_slice(resp))
+
+    mem_free(resp.ptr)
+    mem_free(diag.first_msg.ptr)
+    mem_free(decls.ptr as *mut u8)
+    mem_free(path_buf.ptr)
+    if owned { mem_free(src_fd.data.ptr) }
+}
+
+fn lsp_handle_hover(store: let LspDocStore, id_raw: FileData, uri: [u8], line0: i32, col0: i32) {
+    var owned = false
+    let src_fd = lsp_get_doc_source(store, uri, inout owned)
+    var resp = bytebuf_new(256)
+    lsp_append_id_prefix(inout resp, id_raw)
+    if not src_fd.ok {
+        bytebuf_append(inout resp, ",\"result\":null}")
+        lsp_send_json(bytebuf_slice(resp))
+        mem_free(resp.ptr)
+        return
+    }
+    let ident = lsp_ident_at(src_fd.data, line0, col0)
+    var path_buf = lsp_uri_to_path(uri)
+    var diag = diag_new(true)
+    var ar = ast_new(1024)
+    var decls = intpool_new(64)
+    lsp_parse_doc(bytebuf_slice(path_buf), src_fd.data, inout ar, inout decls, inout diag)
+
+    let target = lsp_resolve_symbol(ar, decls, ident, line0)
+    if target <= 0 {
+        bytebuf_append(inout resp, ",\"result\":null}")
+    } else {
+        let tn = ar.ptr[usize(target)]
+        var sig = ast_name(ar, target)
+        if usize(tn.file_id) < ar.sources.len {
+            let trimmed = lsp_line_trimmed(ar.sources.ptr[usize(tn.file_id)].src, tn.line)
+            if trimmed.len > 0 { sig = trimmed }
+        }
+        var md = bytebuf_new(sig.len + 32)
+        bytebuf_append(inout md, "```pill\n")
+        bytebuf_append(inout md, sig)
+        bytebuf_append(inout md, "\n```")
+        bytebuf_append(inout resp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"")
+        bytebuf_append_json_escaped(inout resp, bytebuf_slice(md))
+        bytebuf_append(inout resp, "\"}}}")
+        mem_free(md.ptr)
+    }
+    lsp_send_json(bytebuf_slice(resp))
+
+    mem_free(resp.ptr)
+    mem_free(diag.first_msg.ptr)
+    mem_free(decls.ptr as *mut u8)
+    mem_free(path_buf.ptr)
+    if owned { mem_free(src_fd.data.ptr) }
+}
+
+fn lsp_prefix_match(label: [u8], prefix: [u8]) -> bool {
+    if prefix.len == 0 { return true }
+    if label.len < prefix.len { return false }
+    var i: usize = 0
+    while i < prefix.len {
+        if label[i] != prefix[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn lsp_append_comp_item(resp: inout ByteBuf, emitted: inout i32, label: [u8], kind: i32) {
+    if emitted > 0 { bytebuf_push(inout resp, b',') }
+    bytebuf_append(inout resp, "{\"label\":\"")
+    bytebuf_append_json_escaped(inout resp, label)
+    bytebuf_append(inout resp, "\",\"kind\":")
+    bytebuf_append_i64(inout resp, i64(kind))
+    bytebuf_push(inout resp, b'}')
+    emitted += 1
+}
+
+fn lsp_handle_completion(store: let LspDocStore, id_raw: FileData, uri: [u8], line0: i32, col0: i32) {
+    var owned = false
+    let src_fd = lsp_get_doc_source(store, uri, inout owned)
+    var resp = bytebuf_new(512)
+    lsp_append_id_prefix(inout resp, id_raw)
+    if not src_fd.ok {
+        bytebuf_append(inout resp, ",\"result\":[]}")
+        lsp_send_json(bytebuf_slice(resp))
+        mem_free(resp.ptr)
+        return
+    }
+    let prefix = lsp_ident_at(src_fd.data, line0, col0)
+    var path_buf = lsp_uri_to_path(uri)
+    var diag = diag_new(true)
+    var ar = ast_new(1024)
+    var decls = intpool_new(64)
+    lsp_parse_doc(bytebuf_slice(path_buf), src_fd.data, inout ar, inout decls, inout diag)
+
+    bytebuf_append(inout resp, ",\"result\":[")
+    var emitted: i32 = 0
+    var di: usize = 0
+    while di < decls.len {
+        let did = decls.ptr[di]
+        let n = ar.ptr[usize(did)]
+        let sname = ast_name(ar, did)
+        if sname.len > 0 and lsp_prefix_match(sname, prefix) {
+            var kind: i32 = 0
+            if n.kind == NK_FN() or n.kind == NK_GENERIC_FN() { kind = 3 } // Function
+            else if n.kind == NK_STRUCT() { kind = 22 } // Struct
+            else if n.kind == NK_ENUM() { kind = 13 } // Enum
+            else if n.kind == NK_EFFECT() { kind = 8 } // Interface
+            if kind > 0 {
+                lsp_append_comp_item(inout resp, inout emitted, sname, kind)
+            }
+        }
+        di += 1
+    }
+    // Common keywords & primitive types matching prefix
+    if lsp_prefix_match("fn", prefix) { lsp_append_comp_item(inout resp, inout emitted, "fn", 14) }
+    if lsp_prefix_match("struct", prefix) { lsp_append_comp_item(inout resp, inout emitted, "struct", 14) }
+    if lsp_prefix_match("enum", prefix) { lsp_append_comp_item(inout resp, inout emitted, "enum", 14) }
+    if lsp_prefix_match("effect", prefix) { lsp_append_comp_item(inout resp, inout emitted, "effect", 14) }
+    if lsp_prefix_match("let", prefix) { lsp_append_comp_item(inout resp, inout emitted, "let", 14) }
+    if lsp_prefix_match("var", prefix) { lsp_append_comp_item(inout resp, inout emitted, "var", 14) }
+    if lsp_prefix_match("for", prefix) { lsp_append_comp_item(inout resp, inout emitted, "for", 14) }
+    if lsp_prefix_match("while", prefix) { lsp_append_comp_item(inout resp, inout emitted, "while", 14) }
+    if lsp_prefix_match("return", prefix) { lsp_append_comp_item(inout resp, inout emitted, "return", 14) }
+    if lsp_prefix_match("i64", prefix) { lsp_append_comp_item(inout resp, inout emitted, "i64", 14) }
+    if lsp_prefix_match("i32", prefix) { lsp_append_comp_item(inout resp, inout emitted, "i32", 14) }
+    if lsp_prefix_match("u64", prefix) { lsp_append_comp_item(inout resp, inout emitted, "u64", 14) }
+    if lsp_prefix_match("usize", prefix) { lsp_append_comp_item(inout resp, inout emitted, "usize", 14) }
+    if lsp_prefix_match("f64", prefix) { lsp_append_comp_item(inout resp, inout emitted, "f64", 14) }
+    if lsp_prefix_match("bool", prefix) { lsp_append_comp_item(inout resp, inout emitted, "bool", 14) }
+
+    bytebuf_append(inout resp, "]}")
+    lsp_send_json(bytebuf_slice(resp))
+
+    mem_free(resp.ptr)
+    mem_free(diag.first_msg.ptr)
+    mem_free(decls.ptr as *mut u8)
+    mem_free(path_buf.ptr)
+    if owned { mem_free(src_fd.data.ptr) }
+}
+
 pub fn run_lsp_server() -> i32 {
-    let stdin_h = GetStdHandle(-10)
+    var docs = lsp_docs_new()
     var shutdown_seen = false
     while true {
-        let fd = lsp_read_msg(stdin_h)
+        let fd = lsp_read_msg()
         if not fd.ok {
             return 0
         }
@@ -317,27 +857,17 @@ pub fn run_lsp_server() -> i32 {
             if bytes_eq(method, "initialize") {
                 let id_fd = lsp_json_extract_id_raw(body)
                 var resp = bytebuf_new(256)
-                bytebuf_append(inout resp, "{\"jsonrpc\":\"2.0\",\"id\":")
-                if id_fd.ok {
-                    bytebuf_append(inout resp, id_fd.data)
-                    mem_free(id_fd.data.ptr)
-                } else {
-                    bytebuf_append(inout resp, "null")
-                }
-                bytebuf_append(inout resp, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1},\"serverInfo\":{\"name\":\"pillc-lsp\",\"version\":\"0.2.0\"}}}")
+                lsp_append_id_prefix(inout resp, id_fd)
+                if id_fd.ok { mem_free(id_fd.data.ptr) }
+                bytebuf_append(inout resp, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]}},\"serverInfo\":{\"name\":\"pillc-lsp\",\"version\":\"0.3.4\"}}}")
                 lsp_send_json(bytebuf_slice(resp))
                 mem_free(resp.ptr)
             } else if bytes_eq(method, "shutdown") {
                 shutdown_seen = true
                 let id_fd = lsp_json_extract_id_raw(body)
                 var resp = bytebuf_new(64)
-                bytebuf_append(inout resp, "{\"jsonrpc\":\"2.0\",\"id\":")
-                if id_fd.ok {
-                    bytebuf_append(inout resp, id_fd.data)
-                    mem_free(id_fd.data.ptr)
-                } else {
-                    bytebuf_append(inout resp, "null")
-                }
+                lsp_append_id_prefix(inout resp, id_fd)
+                if id_fd.ok { mem_free(id_fd.data.ptr) }
                 bytebuf_append(inout resp, ",\"result\":null}")
                 lsp_send_json(bytebuf_slice(resp))
                 mem_free(resp.ptr)
@@ -351,12 +881,14 @@ pub fn run_lsp_server() -> i32 {
                 let text_fd = lsp_json_extract_string(body, "text")
                 if uri_fd.ok {
                     if text_fd.ok {
+                        lsp_docs_set(inout docs, uri_fd.data, text_fd.data)
                         lsp_check_source_and_publish(uri_fd.data, text_fd.data)
                         mem_free(text_fd.data.ptr)
                     } else if bytes_eq(method, "textDocument/didSave") {
                         var path_buf = lsp_uri_to_path(uri_fd.data)
                         let disk_fd = read_file_all(bytebuf_slice(path_buf))
                         if disk_fd.ok {
+                            lsp_docs_set(inout docs, uri_fd.data, disk_fd.data)
                             lsp_check_source_and_publish(uri_fd.data, disk_fd.data)
                             mem_free(disk_fd.data.ptr)
                         }
@@ -366,6 +898,50 @@ pub fn run_lsp_server() -> i32 {
                 } else if text_fd.ok {
                     mem_free(text_fd.data.ptr)
                 }
+            } else if bytes_eq(method, "textDocument/didClose") {
+                let uri_fd = lsp_json_extract_string(body, "uri")
+                if uri_fd.ok {
+                    lsp_docs_remove(inout docs, uri_fd.data)
+                    mem_free(uri_fd.data.ptr)
+                }
+            } else if bytes_eq(method, "textDocument/documentSymbol") {
+                let id_fd = lsp_json_extract_id_raw(body)
+                let uri_fd = lsp_json_extract_string(body, "uri")
+                if uri_fd.ok {
+                    lsp_handle_document_symbol(docs, id_fd, uri_fd.data)
+                    mem_free(uri_fd.data.ptr)
+                }
+                if id_fd.ok { mem_free(id_fd.data.ptr) }
+            } else if bytes_eq(method, "textDocument/definition") {
+                let id_fd = lsp_json_extract_id_raw(body)
+                let uri_fd = lsp_json_extract_string(body, "uri")
+                let line0 = lsp_json_extract_int(body, "line", -1)
+                let col0 = lsp_json_extract_int(body, "character", -1)
+                if uri_fd.ok {
+                    lsp_handle_definition(docs, id_fd, uri_fd.data, line0, col0)
+                    mem_free(uri_fd.data.ptr)
+                }
+                if id_fd.ok { mem_free(id_fd.data.ptr) }
+            } else if bytes_eq(method, "textDocument/hover") {
+                let id_fd = lsp_json_extract_id_raw(body)
+                let uri_fd = lsp_json_extract_string(body, "uri")
+                let line0 = lsp_json_extract_int(body, "line", -1)
+                let col0 = lsp_json_extract_int(body, "character", -1)
+                if uri_fd.ok {
+                    lsp_handle_hover(docs, id_fd, uri_fd.data, line0, col0)
+                    mem_free(uri_fd.data.ptr)
+                }
+                if id_fd.ok { mem_free(id_fd.data.ptr) }
+            } else if bytes_eq(method, "textDocument/completion") {
+                let id_fd = lsp_json_extract_id_raw(body)
+                let uri_fd = lsp_json_extract_string(body, "uri")
+                let line0 = lsp_json_extract_int(body, "line", -1)
+                let col0 = lsp_json_extract_int(body, "character", -1)
+                if uri_fd.ok {
+                    lsp_handle_completion(docs, id_fd, uri_fd.data, line0, col0)
+                    mem_free(uri_fd.data.ptr)
+                }
+                if id_fd.ok { mem_free(id_fd.data.ptr) }
             }
             mem_free(method_fd.data.ptr)
         }

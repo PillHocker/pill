@@ -1,0 +1,74 @@
+// stdlib/http/http.pill — Zero-allocation HTTP/1.1 request parser & response formatter
+// Platform-independent (Windows & Linux).
+
+import std.core.fmt
+
+pub struct HttpRequest {
+    ok: bool,
+    method: [u8],
+    path: [u8],
+    version: [u8],
+    body: [u8],
+}
+
+fn http_find_byte(s: [u8], start: usize, ch: u8) -> isize {
+    var i = start
+    while i < s.len {
+        if s[i] == ch { return isize(i) }
+        i += 1
+    }
+    return -1
+}
+
+pub fn http_parse_request(raw: [u8]) -> HttpRequest {
+    let empty = raw[0..0]
+    let sp1 = http_find_byte(raw, 0, b' ')
+    if sp1 <= 0 {
+        return HttpRequest { ok: false, method: empty, path: empty, version: empty, body: empty }
+    }
+    let sp2 = http_find_byte(raw, usize(sp1) + 1, b' ')
+    if sp2 <= sp1 + 1 {
+        return HttpRequest { ok: false, method: empty, path: empty, version: empty, body: empty }
+    }
+    var line_end = http_find_byte(raw, usize(sp2) + 1, b'\n')
+    if line_end < 0 { line_end = isize(raw.len) }
+    var v_end = usize(line_end)
+    if v_end > usize(sp2) + 1 and raw[v_end - 1] == b'\r' { v_end -= 1 }
+
+    // Find "\r\n\r\n" body separator
+    var body_start = raw.len
+    var i: usize = usize(line_end)
+    while i + 3 < raw.len {
+        if raw[i] == b'\r' and raw[i + 1] == b'\n' and raw[i + 2] == b'\r' and raw[i + 3] == b'\n' {
+            body_start = i + 4
+            break
+        }
+        i += 1
+    }
+    return HttpRequest {
+        ok: true,
+        method: raw[0..usize(sp1)],
+        path: raw[(usize(sp1) + 1)..usize(sp2)],
+        version: raw[(usize(sp2) + 1)..v_end],
+        body: raw[body_start..raw.len],
+    }
+}
+
+pub fn http_format_response(
+    out: inout FmtBuf,
+    status: i32,
+    reason: [u8],
+    content_type: [u8],
+    body: [u8],
+) {
+    fmt_str(inout out, "HTTP/1.1 ")
+    fmt_i64(inout out, i64(status))
+    fmt_byte(inout out, b' ')
+    fmt_str(inout out, reason)
+    fmt_str(inout out, "\r\nContent-Type: ")
+    fmt_str(inout out, content_type)
+    fmt_str(inout out, "\r\nContent-Length: ")
+    fmt_i64(inout out, i64(body.len))
+    fmt_str(inout out, "\r\nConnection: close\r\n\r\n")
+    fmt_str(inout out, body)
+}

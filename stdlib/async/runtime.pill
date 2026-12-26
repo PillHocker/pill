@@ -1,0 +1,69 @@
+// stdlib/async/runtime.pill — Zero-dependency structured concurrency task scope & scheduler
+// Works identically on Windows and Linux with zero OS thread overhead when not installed.
+
+pub struct AsyncTask {
+    id: i32,
+    state: i32, // 0=pending, 1=done, 2=cancelled
+    arg: i64,
+    result: i64,
+}
+
+pub struct AsyncScope {
+    tasks: *mut AsyncTask,
+    len: usize,
+    cap: usize,
+    cancelled: bool,
+    completed: usize,
+}
+
+pub fn async_scope_from_raw(buf: *mut AsyncTask, cap: usize) -> AsyncScope {
+    return AsyncScope {
+        tasks: buf,
+        len: 0,
+        cap: cap,
+        cancelled: false,
+        completed: 0,
+    }
+}
+
+pub fn async_spawn(s: inout AsyncScope, arg: i64) -> i32 {
+    if s.len >= s.cap or s.cancelled {
+        return -1
+    }
+    let id = i32(s.len)
+    s.tasks[s.len] = AsyncTask { id: id, state: 0, arg: arg, result: 0 }
+    s.len += 1
+    return id
+}
+
+pub fn async_cancel(s: inout AsyncScope) {
+    s.cancelled = true
+    var i: usize = 0
+    while i < s.len {
+        if s.tasks[i].state == 0 {
+            s.tasks[i].state = 2
+        }
+        i += 1
+    }
+}
+
+pub fn async_complete(s: inout AsyncScope, task_id: i32, res: i64) {
+    if task_id < 0 or usize(task_id) >= s.len { return }
+    if s.tasks[usize(task_id)].state == 0 {
+        s.tasks[usize(task_id)].state = 1
+        s.tasks[usize(task_id)].result = res
+        s.completed += 1
+    }
+}
+
+pub fn async_next_pending(s: let AsyncScope) -> i32 {
+    if s.cancelled { return -1 }
+    var i: usize = 0
+    while i < s.len {
+        if s.tasks[i].state == 0 {
+            return s.tasks[i].id
+        }
+        i += 1
+    }
+    return -1
+}

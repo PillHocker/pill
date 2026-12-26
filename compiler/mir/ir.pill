@@ -1012,17 +1012,77 @@ fn mir_lower_stmt(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
     if s.kind == NK_FOR() {
         let fn_id = mb.cur_fn
         let iter_n = ar.ptr[usize(s.a)]
-        var start_v = mir_emit_const(inout m, fn_id, mb.cur_blk, TID_USIZE(), 0)
-        var end_v = start_v
         if iter_n.kind == NK_RANGE() {
-            start_v = mir_lower_expr(inout m, inout mb, env, ar, iter_n.a)
-            end_v = mir_lower_expr(inout m, inout mb, env, ar, iter_n.b)
-        } else {
-            let sl_v = mir_lower_expr(inout m, inout mb, env, ar, s.a)
-            end_v = mir_emit_gep_const(inout m, fn_id, mb.cur_blk, sl_v, 8, TID_USIZE())
+            let elem_ty = iter_n.ty_id
+            let is_incl = iter_n.c != 0
+            let esz = mir_ty_size(env, elem_ty)
+            let eal = env.types[usize(elem_ty)].align
+            let start_v = mir_lower_expr(inout m, inout mb, env, ar, iter_n.a)
+            let end_v = mir_lower_expr(inout m, inout mb, env, ar, iter_n.b)
+            let idx_slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, elem_ty, esz, eal)
+            mir_emit_store(inout m, mb.cur_blk, idx_slot, start_v, elem_ty)
+
+            let hdr = mir_add_block(inout m, fn_id)
+            let body = mir_add_block(inout m, fn_id)
+            let step = mir_add_block(inout m, fn_id)
+            let exit = mir_add_block(inout m, fn_id)
+            mir_emit_br(inout m, mb.cur_blk, hdr)
+
+            mb.cur_blk = hdr
+            let cur_i = mir_emit_load(inout m, fn_id, hdr, idx_slot, elem_ty)
+            var cmp_op = MOP_LT()
+            if is_incl { cmp_op = MOP_LE() }
+            let cond_v = mir_emit_bin(inout m, fn_id, hdr, cmp_op, TID_BOOL(), cur_i, end_v)
+            m.insts[usize(m.blocks[usize(hdr)].preds_start)].c = elem_ty
+            mir_emit_br_cond(inout m, hdr, cond_v, body, exit)
+
+            mb.scope_depth += 1
+            mb_push_var(inout mb, ast_name(ar, sid), idx_slot, elem_ty, 0)
+            let prev_brk = mb.break_blk
+            let prev_cont = mb.cont_blk
+            mb.break_blk = exit
+            mb.cont_blk = step
+            mb.cur_blk = body
+            let _bt = mir_lower_block(inout m, inout mb, env, ar, s.b)
+            let direct_step = mb.cur_blk == body and not mb_blk_has_term(m, body)
+            if not direct_step and not mb_blk_has_term(m, mb.cur_blk) {
+                mir_emit_br(inout m, mb.cur_blk, step)
+            }
+            mb.break_blk = prev_brk
+            mb.cont_blk = prev_cont
+            mb_pop_scope(inout mb)
+
+            var inc_blk = step
+            if direct_step { inc_blk = body }
+            mb.cur_blk = inc_blk
+            let si_v = mir_emit_load(inout m, fn_id, inc_blk, idx_slot, elem_ty)
+            let one = mir_emit_const(inout m, fn_id, inc_blk, elem_ty, 1)
+            let inc = mir_emit_bin(inout m, fn_id, inc_blk, MOP_ADD(), elem_ty, si_v, one)
+            mir_emit_store(inout m, inc_blk, idx_slot, inc, elem_ty)
+            mir_emit_br(inout m, inc_blk, hdr)
+
+            mb.cur_blk = exit
+            return
         }
+
+        // `for x in slice`
+        let sl_tid = iter_n.ty_id
+        let elem_ty = env.types[usize(sl_tid)].elem_or_sym
+        let esz = mir_ty_size(env, elem_ty)
+        let eal = env.types[usize(elem_ty)].align
+        var sl_addr: i32 = 0
+        if iter_n.kind == NK_IDENT() or iter_n.kind == NK_FIELD_EXPR() or iter_n.kind == NK_INDEX() or (iter_n.kind == NK_UNARY() and iter_n.a == TK_STAR()) {
+            sl_addr = mir_lower_addr(inout m, inout mb, env, ar, s.a)
+        } else {
+            sl_addr = mir_lower_expr(inout m, inout mb, env, ar, s.a)
+        }
+        let ptr_v = mir_emit_load(inout m, fn_id, mb.cur_blk, sl_addr, TID_USIZE())
+        let len_p = mir_emit_gep_const(inout m, fn_id, mb.cur_blk, sl_addr, 8, TID_USIZE())
+        let len_v = mir_emit_load(inout m, fn_id, mb.cur_blk, len_p, TID_USIZE())
         let idx_slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, TID_USIZE(), 8, 8)
-        mir_emit_store(inout m, mb.cur_blk, idx_slot, start_v, TID_USIZE())
+        let zero_v = mir_emit_const(inout m, fn_id, mb.cur_blk, TID_USIZE(), 0)
+        mir_emit_store(inout m, mb.cur_blk, idx_slot, zero_v, TID_USIZE())
+        let elem_slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, elem_ty, esz, eal)
 
         let hdr = mir_add_block(inout m, fn_id)
         let body = mir_add_block(inout m, fn_id)
@@ -1032,16 +1092,33 @@ fn mir_lower_stmt(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
 
         mb.cur_blk = hdr
         let cur_i = mir_emit_load(inout m, fn_id, hdr, idx_slot, TID_USIZE())
-        let cond_v = mir_emit_bin(inout m, fn_id, hdr, MOP_LT(), TID_BOOL(), cur_i, end_v)
+        let cond_v = mir_emit_bin(inout m, fn_id, hdr, MOP_LT(), TID_BOOL(), cur_i, len_v)
+        m.insts[usize(m.blocks[usize(hdr)].preds_start)].c = TID_USIZE()
         mir_emit_br_cond(inout m, hdr, cond_v, body, exit)
 
+        mb.cur_blk = body
+        let bi_v = mir_emit_load(inout m, fn_id, body, idx_slot, TID_USIZE())
+        var byte_off = bi_v
+        if esz > 1 {
+            let esz_v = mir_emit_const(inout m, fn_id, body, TID_USIZE(), u64(esz))
+            byte_off = mir_emit_bin(inout m, fn_id, body, MOP_MUL(), TID_USIZE(), bi_v, esz_v)
+        }
+        let elem_ptr = mir_emit_bin(inout m, fn_id, body, MOP_GEP(), TID_USIZE(), ptr_v, byte_off)
+        if mir_is_agg(env, elem_ty) {
+            let _mc = mir_emit(inout m, body, MirInst {
+                op: MOP_MEMCOPY(), dst: -1, ty_id: elem_ty, a: elem_slot, b: elem_ptr, c: esz, dead: 0, pad: -1, sym: "", int_val: 0,
+            })
+        } else {
+            let ev = mir_emit_load(inout m, fn_id, body, elem_ptr, elem_ty)
+            mir_emit_store(inout m, body, elem_slot, ev, elem_ty)
+        }
+
         mb.scope_depth += 1
-        mb_push_var(inout mb, ast_name(ar, sid), idx_slot, TID_USIZE(), 0)
+        mb_push_var(inout mb, ast_name(ar, sid), elem_slot, elem_ty, 0)
         let prev_brk = mb.break_blk
         let prev_cont = mb.cont_blk
         mb.break_blk = exit
         mb.cont_blk = step
-        mb.cur_blk = body
         let _bt = mir_lower_block(inout m, inout mb, env, ar, s.b)
         if not mb_blk_has_term(m, mb.cur_blk) {
             mir_emit_br(inout m, mb.cur_blk, step)
@@ -4987,7 +5064,7 @@ pub fn mir_inline_self_rec(m: inout MirModule) {
         }
         var levels: i32 = 0
         if self_calls == 1 and lv <= 36 {
-            levels = 3
+            levels = 1
         } else if self_calls == 2 and lv <= 24 and fe.blocks_count <= 5 {
             levels = 2
         }

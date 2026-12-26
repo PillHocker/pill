@@ -1,0 +1,301 @@
+// compiler/backend/mir_arm64.pill — AAPCS64 SSA MIR -> ARM64 (AArch64) instruction selector
+// Supports standalone Linux ARM64 ELF64 (`--target=arm64-linux`) and macOS ARM64 Mach-O (`--target=arm64-macos`).
+
+fn a64_load_val(b: inout A64Buf, rt: i32, vid: i32, val_off: *mut i32) {
+    let off = val_off[usize(vid)]
+    if off <= 240 {
+        a64_ldur(inout b, rt, A64_FP(), -off)
+    } else {
+        a64_mov_imm64(inout b, A64_X11(), u64(off))
+        a64_sub_rr(inout b, A64_X11(), A64_FP(), A64_X11())
+        a64_ldr_x0(inout b, rt, A64_X11())
+    }
+}
+
+fn a64_store_val(b: inout A64Buf, rt: i32, vid: i32, val_off: *mut i32) {
+    if vid < 0 { return }
+    let off = val_off[usize(vid)]
+    if off <= 240 {
+        a64_stur(inout b, rt, A64_FP(), -off)
+    } else {
+        a64_mov_imm64(inout b, A64_X11(), u64(off))
+        a64_sub_rr(inout b, A64_X11(), A64_FP(), A64_X11())
+        a64_str_x0(inout b, rt, A64_X11())
+    }
+}
+
+fn a64_emit_func(
+    b: inout A64Buf,
+    m: let MirModule,
+    env: let TypeEnv,
+    mi: usize,
+    fn_lbls: let IntPool,
+    mir_fn_lbls: let IntPool,
+) {
+    let fe = m.funcs[mi]
+    a64_bind_label(inout b, mir_fn_lbls.ptr[mi])
+    a64_prologue_fp_lr(inout b)
+
+    let nv = fe.next_val
+    var alloc_nv = nv
+    if alloc_nv < 1 { alloc_nv = 1 }
+    let val_off = mem_alloc(usize(alloc_nv) * 4) as *mut i32
+    var cur_off: i32 = 0
+    var vi: i32 = 0
+    while vi < nv {
+        cur_off += 8
+        val_off[usize(vi)] = cur_off
+        vi += 1
+    }
+    // Allocate extra stack space for MOP_ALLOCA slots
+    let alloca_off = mem_alloc(usize(alloc_nv) * 4) as *mut i32
+    var bi: i32 = 0
+    while bi < fe.blocks_count {
+        var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead == 0 and ins.op == MOP_ALLOCA() and ins.dst >= 0 {
+                var sz = ins.a
+                if sz < 8 { sz = 8 }
+                sz = (sz + 7) & (-8)
+                cur_off += sz
+                alloca_off[usize(ins.dst)] = cur_off
+            }
+        }
+        bi += 1
+    }
+
+    let frame_sz = (cur_off + 15) & (-16)
+    if frame_sz > 0 {
+        if frame_sz <= 4080 {
+            a64_sub_imm(inout b, A64_SP(), A64_SP(), u32(frame_sz))
+        } else {
+            a64_mov_imm64(inout b, A64_X9(), u64(frame_sz))
+            a64_sub_rr(inout b, A64_SP(), A64_SP(), A64_X9())
+        }
+    }
+
+    // Create block labels
+    var blk_lbls = intpool_new(usize(fe.blocks_count + 1))
+    bi = 0
+    while bi < fe.blocks_count {
+        intpool_push(inout blk_lbls, a64_new_label(inout b))
+        bi += 1
+    }
+
+    // Emit basic blocks
+    bi = 0
+    while bi < fe.blocks_count {
+        a64_bind_label(inout b, blk_lbls.ptr[usize(bi)])
+        var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead != 0 { continue }
+            let op = ins.op
+
+            if op == MOP_BLOCK_PARAM() {
+                if ins.a < 8 {
+                    a64_store_val(inout b, ins.a, ins.dst, val_off)
+                }
+            } else if op == MOP_CONST() {
+                a64_mov_imm64(inout b, A64_X9(), ins.int_val)
+                a64_store_val(inout b, A64_X9(), ins.dst, val_off)
+            } else if op == MOP_COPY() or op == MOP_CAST() {
+                a64_load_val(inout b, A64_X9(), ins.a, val_off)
+                a64_store_val(inout b, A64_X9(), ins.dst, val_off)
+            } else if op == MOP_ALLOCA() {
+                let ao = alloca_off[usize(ins.dst)]
+                a64_mov_imm64(inout b, A64_X9(), u64(ao))
+                a64_sub_rr(inout b, A64_X9(), A64_FP(), A64_X9())
+                a64_store_val(inout b, A64_X9(), ins.dst, val_off)
+            } else if op == MOP_LOAD() {
+                a64_load_val(inout b, A64_X9(), ins.a, val_off)
+                let sz = mir_ty_size(env, ins.ty_id)
+                if sz == 1 { a64_ldrb_x0(inout b, A64_X10(), A64_X9()) }
+                else if sz == 4 { a64_ldr_w0(inout b, A64_X10(), A64_X9()) }
+                else { a64_ldr_x0(inout b, A64_X10(), A64_X9()) }
+                a64_store_val(inout b, A64_X10(), ins.dst, val_off)
+            } else if op == MOP_STORE() {
+                a64_load_val(inout b, A64_X9(), ins.a, val_off)
+                a64_load_val(inout b, A64_X10(), ins.b, val_off)
+                let sz = mir_ty_size(env, ins.ty_id)
+                if sz == 1 { a64_strb_x0(inout b, A64_X10(), A64_X9()) }
+                else if sz == 4 { a64_str_w0(inout b, A64_X10(), A64_X9()) }
+                else { a64_str_x0(inout b, A64_X10(), A64_X9()) }
+            } else if op == MOP_GEP() {
+                a64_load_val(inout b, A64_X9(), ins.a, val_off)
+                if ins.b >= 0 {
+                    a64_load_val(inout b, A64_X10(), ins.b, val_off)
+                } else {
+                    a64_mov_imm64(inout b, A64_X10(), ins.int_val)
+                }
+                a64_add_rr(inout b, A64_X9(), A64_X9(), A64_X10())
+                a64_store_val(inout b, A64_X9(), ins.dst, val_off)
+            } else if op == MOP_NEG() {
+                a64_load_val(inout b, A64_X9(), ins.a, val_off)
+                a64_sub_rr(inout b, A64_X9(), A64_XZR(), A64_X9())
+                a64_store_val(inout b, A64_X9(), ins.dst, val_off)
+            } else if op == MOP_ADD() or op == MOP_SUB() or op == MOP_MUL() or op == MOP_DIV() or op == MOP_MOD() or op == MOP_AND() or op == MOP_OR() or op == MOP_XOR() or op == MOP_SHL() or op == MOP_SHR() {
+                a64_load_val(inout b, A64_X9(), ins.a, val_off)
+                a64_load_val(inout b, A64_X10(), ins.b, val_off)
+                if ins.ty_id == TID_F64() {
+                    a64_fmov_dx(inout b, 0, A64_X9())
+                    a64_fmov_dx(inout b, 1, A64_X10())
+                    if op == MOP_ADD() { a64_fadd_d(inout b, 0, 0, 1) }
+                    else if op == MOP_SUB() { a64_fsub_d(inout b, 0, 0, 1) }
+                    else if op == MOP_MUL() { a64_fmul_d(inout b, 0, 0, 1) }
+                    else if op == MOP_DIV() { a64_fdiv_d(inout b, 0, 0, 1) }
+                    a64_fmov_xd(inout b, A64_X9(), 0)
+                } else {
+                    let is_u = ins.ty_id == TID_U8() or ins.ty_id == TID_U16() or ins.ty_id == TID_U32() or ins.ty_id == TID_U64() or ins.ty_id == TID_USIZE()
+                    if op == MOP_ADD() { a64_add_rr(inout b, A64_X9(), A64_X9(), A64_X10()) }
+                    else if op == MOP_SUB() { a64_sub_rr(inout b, A64_X9(), A64_X9(), A64_X10()) }
+                    else if op == MOP_MUL() { a64_mul_rr(inout b, A64_X9(), A64_X9(), A64_X10()) }
+                    else if op == MOP_DIV() {
+                        if is_u { a64_udiv_rr(inout b, A64_X9(), A64_X9(), A64_X10()) }
+                        else { a64_sdiv_rr(inout b, A64_X9(), A64_X9(), A64_X10()) }
+                    } else if op == MOP_MOD() {
+                        if is_u { a64_udiv_rr(inout b, A64_X11(), A64_X9(), A64_X10()) }
+                        else { a64_sdiv_rr(inout b, A64_X11(), A64_X9(), A64_X10()) }
+                        a64_msub(inout b, A64_X9(), A64_X11(), A64_X10(), A64_X9())
+                    } else if op == MOP_AND() { a64_and_rr(inout b, A64_X9(), A64_X9(), A64_X10()) }
+                    else if op == MOP_OR() { a64_orr_rr(inout b, A64_X9(), A64_X9(), A64_X10()) }
+                    else if op == MOP_XOR() { a64_eor_rr(inout b, A64_X9(), A64_X9(), A64_X10()) }
+                    else if op == MOP_SHL() { a64_lslv(inout b, A64_X9(), A64_X9(), A64_X10()) }
+                    else if op == MOP_SHR() {
+                        if is_u { a64_lsrv(inout b, A64_X9(), A64_X9(), A64_X10()) }
+                        else { a64_asrv(inout b, A64_X9(), A64_X9(), A64_X10()) }
+                    }
+                }
+                a64_store_val(inout b, A64_X9(), ins.dst, val_off)
+            } else if op >= MOP_EQ() and op <= MOP_GE() {
+                a64_load_val(inout b, A64_X9(), ins.a, val_off)
+                a64_load_val(inout b, A64_X10(), ins.b, val_off)
+                a64_cmp_rr(inout b, A64_X9(), A64_X10())
+                let is_u = ins.c == TID_U8() or ins.c == TID_U16() or ins.c == TID_U32() or ins.c == TID_U64() or ins.c == TID_USIZE()
+                var cc = A64_CC_EQ()
+                if op == MOP_NE() { cc = A64_CC_NE() }
+                else if op == MOP_LT() { if is_u { cc = A64_CC_CC() } else { cc = A64_CC_LT() } }
+                else if op == MOP_LE() { if is_u { cc = A64_CC_LS() } else { cc = A64_CC_LE() } }
+                else if op == MOP_GT() { if is_u { cc = A64_CC_HI() } else { cc = A64_CC_GT() } }
+                else if op == MOP_GE() { if is_u { cc = A64_CC_CS() } else { cc = A64_CC_GE() } }
+                a64_cset(inout b, A64_X9(), cc)
+                a64_store_val(inout b, A64_X9(), ins.dst, val_off)
+            } else if op == MOP_CALL() {
+                var ai: i32 = 0
+                while ai < ins.b and ai < 8 {
+                    let arg_v = m.args.ptr[usize(ins.a + ai)]
+                    a64_load_val(inout b, ai, arg_v, val_off)
+                    ai += 1
+                }
+                let fidx = ins.c
+                if fidx >= 0 and usize(fidx) < fn_lbls.len and fn_lbls.ptr[usize(fidx)] >= 0 {
+                    a64_bl(inout b, fn_lbls.ptr[usize(fidx)])
+                }
+                if ins.dst >= 0 {
+                    a64_store_val(inout b, A64_X0(), ins.dst, val_off)
+                }
+            } else if op == MOP_BR() {
+                let tgt = ins.a - fe.blocks_start
+                a64_b(inout b, blk_lbls.ptr[usize(tgt)])
+            } else if op == MOP_BR_COND() {
+                a64_load_val(inout b, A64_X9(), ins.a, val_off)
+                let tb = ins.b - fe.blocks_start
+                let fb = ins.c - fe.blocks_start
+                a64_cbnz(inout b, A64_X9(), blk_lbls.ptr[usize(tb)])
+                a64_b(inout b, blk_lbls.ptr[usize(fb)])
+            } else if op == MOP_RET() {
+                if ins.a >= 0 {
+                    a64_load_val(inout b, A64_X0(), ins.a, val_off)
+                } else {
+                    a64_movz(inout b, A64_X0(), 0, 0)
+                }
+                a64_epilogue_fp_lr(inout b)
+            }
+        }
+        bi += 1
+    }
+
+    mem_free(blk_lbls.ptr as *mut u8)
+    mem_free(val_off as *mut u8)
+    mem_free(alloca_off as *mut u8)
+}
+
+pub fn backend_compile_mir_arm64(
+    m: let MirModule,
+    env: let TypeEnv,
+    out_path: [u8],
+    is_macos: bool,
+    diag: inout DiagBuf,
+) -> bool {
+    var b = a64_new()
+    var fn_lbls = intpool_new(env.funcs_len + 1)
+    var mir_fn_lbls = intpool_new(m.funcs_len + 1)
+    var main_lbl: i32 = -1
+
+    var fi: usize = 0
+    while fi < env.funcs_len {
+        intpool_push(inout fn_lbls, -1)
+        fi += 1
+    }
+    var mi: usize = 0
+    while mi < m.funcs_len {
+        let lbl = a64_new_label(inout b)
+        intpool_push(inout mir_fn_lbls, lbl)
+        let fidx = ty_find_fn(env, m.funcs[mi].name)
+        if fidx >= 0 { fn_lbls.ptr[usize(fidx)] = lbl }
+        if bytes_eq(m.funcs[mi].name, "main") { main_lbl = lbl }
+        mi += 1
+    }
+    if main_lbl < 0 {
+        a64_free(inout b)
+        mem_free(fn_lbls.ptr as *mut u8)
+        mem_free(mir_fn_lbls.ptr as *mut u8)
+        diag_error(inout diag, out_path, 1, 1, "arm64 backend: missing 'main' function")
+        return false
+    }
+
+    // _start stub: bl main; exit syscall
+    a64_bl(inout b, main_lbl)
+    if is_macos {
+        // macOS ARM64: x16 = 1 (SYS_exit), x0 = exit code, svc #0x80
+        a64_movz(inout b, A64_X16(), 1, 0)
+        a64_svc(inout b, 0x80)
+    } else {
+        // Linux ARM64: x8 = 94 (SYS_exit_group), x0 = exit code, svc #0
+        a64_movz(inout b, A64_X8(), 94, 0)
+        a64_svc(inout b, 0)
+    }
+
+    mi = 0
+    while mi < m.funcs_len {
+        a64_emit_func(inout b, m, env, mi, fn_lbls, mir_fn_lbls)
+        mi += 1
+    }
+    a64_patch(inout b)
+
+    mem_free(fn_lbls.ptr as *mut u8)
+    mem_free(mir_fn_lbls.ptr as *mut u8)
+
+    var ok = false
+    if is_macos {
+        ok = macho_write_arm64_exe(out_path, b.bytes)
+    } else {
+        var wrap_cb = cb_new()
+        bytebuf_append(inout wrap_cb.bytes, bytebuf_slice(b.bytes))
+        let empty_r = ByteBuf { ptr: 0 as *mut u8, len: 0, cap: 0 }
+        let empty_d = ByteBuf { ptr: 0 as *mut u8, len: 0, cap: 0 }
+        let empty_n = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+        let empty_p = IntPool { ptr: 0 as *mut i32, len: 0, cap: 0 }
+        // EM_AARCH64 = 183 (0xB7)
+        ok = elf_write_exe_ex(out_path, inout wrap_cb, empty_r, 0xB7, empty_d, empty_n, empty_p)
+        mem_free(wrap_cb.bytes.ptr)
+    }
+    a64_free(inout b)
+    if not ok {
+        diag_error(inout diag, out_path, 1, 1, "arm64 backend: failed to write executable")
+    }
+    return ok
+}

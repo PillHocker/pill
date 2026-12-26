@@ -1,0 +1,91 @@
+// stdlib/cluster/wire.pill — Zero-copy little-endian binary wire framing (/ no_alloc)
+// Frame layout (16-byte header + payload):
+//   [0..4]   magic = 0x50494C57 ("PILW")
+//   [4..8]   msg_type: u32
+//   [8..12]  payload_len: u32
+//   [12..16] checksum: u32 (FNV-1a 32-bit over payload)
+//   [16..]   payload bytes (zero-copy slice)
+
+pub fn wire_magic() -> u32 { return 0x50494C57 }
+
+pub fn wire_write_u32_le(buf: *mut u8, off: usize, v: u32) / no_alloc {
+    let x = u64(v)
+    buf[off + 0] = u8(x & 0xFF)
+    buf[off + 1] = u8((x >> 8) & 0xFF)
+    buf[off + 2] = u8((x >> 16) & 0xFF)
+    buf[off + 3] = u8((x >> 24) & 0xFF)
+}
+
+pub fn wire_read_u32_le(buf: *u8, off: usize) -> u32 / no_alloc {
+    return u32(buf[off + 0]) | (u32(buf[off + 1]) << 8) | (u32(buf[off + 2]) << 16) | (u32(buf[off + 3]) << 24)
+}
+
+pub fn wire_write_u64_le(buf: *mut u8, off: usize, v: u64) / no_alloc {
+    buf[off + 0] = u8(v & 0xFF)
+    buf[off + 1] = u8((v >> 8) & 0xFF)
+    buf[off + 2] = u8((v >> 16) & 0xFF)
+    buf[off + 3] = u8((v >> 24) & 0xFF)
+    buf[off + 4] = u8((v >> 32) & 0xFF)
+    buf[off + 5] = u8((v >> 40) & 0xFF)
+    buf[off + 6] = u8((v >> 48) & 0xFF)
+    buf[off + 7] = u8((v >> 56) & 0xFF)
+}
+
+pub fn wire_read_u64_le(buf: *u8, off: usize) -> u64 / no_alloc {
+    let lo = u64(wire_read_u32_le(buf, off))
+    let hi = u64(wire_read_u32_le(buf, off + 4))
+    return lo | (hi << 32)
+}
+
+pub fn wire_checksum(data: [u8]) -> u32 / no_alloc {
+    var h: u32 = 2166136261
+    var i: usize = 0
+    while i < data.len {
+        h = (h ^ u32(data[i])) * 16777619
+        i += 1
+    }
+    return h
+}
+
+pub struct WireFrame {
+    ok: bool,
+    msg_type: u32,
+    payload: [u8],
+}
+
+// Encode a framed message into caller buffer `dst` (must have cap >= 16 + payload.len).
+// Returns total written bytes, or 0 on overflow.
+pub fn wire_encode(dst: *mut u8, dst_cap: usize, msg_type: u32, payload: [u8]) -> usize / no_alloc {
+    let need = 16 + payload.len
+    if need > dst_cap { return 0 }
+    wire_write_u32_le(dst, 0, wire_magic())
+    wire_write_u32_le(dst, 4, msg_type)
+    wire_write_u32_le(dst, 8, u32(payload.len))
+    wire_write_u32_le(dst, 12, wire_checksum(payload))
+    var i: usize = 0
+    while i < payload.len {
+        dst[16 + i] = payload[i]
+        i += 1
+    }
+    return need
+}
+
+// Zero-copy O(1) bounds + checksum validation returning a slice directly into `raw`.
+pub fn wire_decode(raw: [u8]) -> WireFrame / no_alloc {
+    let empty = raw[0..0]
+    if raw.len < 16 { return WireFrame { ok: false, msg_type: 0, payload: empty } }
+    if wire_read_u32_le(raw.ptr, 0) != wire_magic() {
+        return WireFrame { ok: false, msg_type: 0, payload: empty }
+    }
+    let mtype = wire_read_u32_le(raw.ptr, 4)
+    let plen = usize(wire_read_u32_le(raw.ptr, 8))
+    let csum = wire_read_u32_le(raw.ptr, 12)
+    if 16 + plen > raw.len {
+        return WireFrame { ok: false, msg_type: 0, payload: empty }
+    }
+    let pay = raw[16..(16 + plen)]
+    if wire_checksum(pay) != csum {
+        return WireFrame { ok: false, msg_type: 0, payload: empty }
+    }
+    return WireFrame { ok: true, msg_type: mtype, payload: pay }
+}

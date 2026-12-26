@@ -1,8 +1,7 @@
-Release v0.3.0: scalar optimizer, float registers, inlining/SROA, and AVX2 loop vectorizer
+Beta v0.3.4: multi-arch/GPU/WASM backends, Linux self-host, DWARF, tooling, and 6-language benchmarks
 
-- Fix exact IEEE-754 float literal parsing and NaN equality/inequality checks
-- Add scalar optimizer: division strength reduction, rotate recognition, dominator loop analysis (--loops), GVN, LICM, scaled addressing, and branchless cmov
-- Add direct XMM float register allocation, Win64 callee-saved XMM preservation, float constant pooling, and scalar FMA3
-- Add cost-based inlining with IPCP, SROA, small-aggregate register ABI, and O(N) compiler speedups
-- Add general 256-bit AVX2/FMA3 loop vectorizer (--explain-vec, @fast_math, runtime alias checks, masked byte predicates) and startup AVX2/FMA3 CPUID check
-- Add differential fuzzer (tools/fuzz/), --no-pass=<name> flags, docs/optimizations.md, and 16-probe 30-run Linux benchmark results
+- Add native Linux self-hosting (3-stage bit-for-bit verified), `for i in lo..hi` / `lo..=hi`, LSP hover/definition/symbols/completion, `pillc pkg`, `@test fn`, and `import c`
+- Add ARM64 Linux ELF64 & signed ARM64 macOS Mach-O (`--target=arm64-linux`, `--target=arm64-macos`), WebAssembly (`--target=wasm32`), GPU SPIR-V (`--target=spirv`), NVIDIA PTX sm_75 (`--target=ptx`), and ELF64 DWARF `-g` debug info
+- Add stdlib modules (`fmt`, `fs`, `sha256`, `tensor`, `async`, `http`, `tcp`, `cluster`, `ml/autodiff`), `@grad`, `--hot`, and `--cert`
+- Vectorize affine-offset 2D loops (5.3x speedup on matmul), tune self-recursion inlining, and add macOS Apple Silicon smoke test to CI
+- Refresh Linux & Windows benchmarks across Pill, C (GCC/Clang), C++ (G++), Rust, Blood, and Go with redesigned README charts and official language logos

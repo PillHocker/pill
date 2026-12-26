@@ -150,69 +150,75 @@
   <h1>Pill vs Blood, GCC, Clang and Go on Linux</h1>
 <!-- results:start -->
 <p class="summary">Pill has the lowest median on 4 of 6 benchmarks, and a lower median than Blood's default build on 6 of 6.</p>
-<p class="meta">WSL · AMD Ryzen 5 5500GT with Radeon Graphics · blood 0.0.21 · gcc 15.2.0 · clang 21.1.8 · go1.26.8 · median of 30 interleaved runs, process startup included · all exit codes match · shorter bars are faster</p>
+<p class="meta">WSL · AMD Ryzen 5 5500GT with Radeon Graphics · blood 0.0.21 · gcc 15.2.0 · g++ 15.2.0 · clang 21.1.8 · go1.26.8 · rustc 1.101.0 · median of 20 interleaved runs, process startup included · all exit codes match · shorter bars are faster</p>
 <div class="grid">
 <div class="panel"><div class="panel-head"><span class="panel-title">fib</span><span class="panel-sub">fib(38), naive recursion</span></div>
-<div class="bar-row"><span class="bar-label">GCC</span><div class="bar-track"><div class="bar-fill fill-gcc" style="width:33.5%"></div></div><span class="bar-val best">56.44 ms</span></div>
-<div class="bar-row"><span class="bar-label pill">Pill</span><div class="bar-track"><div class="bar-fill fill-pill" style="width:42.8%"></div></div><span class="bar-val">72.14 ms</span></div>
-<div class="bar-row"><span class="bar-label">Clang</span><div class="bar-track"><div class="bar-fill fill-clang" style="width:58.1%"></div></div><span class="bar-val">97.90 ms</span></div>
-<div class="bar-row"><span class="bar-label">Blood (wrap)</span><div class="bar-track"><div class="bar-fill fill-bloodwrap" style="width:60.5%"></div></div><span class="bar-val">102.09 ms</span></div>
-<div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill fill-blood" style="width:87.8%"></div></div><span class="bar-val">147.98 ms</span></div>
-<div class="bar-row"><span class="bar-label">Go</span><div class="bar-track"><div class="bar-fill fill-go" style="width:100.0%"></div></div><span class="bar-val">168.63 ms</span></div>
+<div class="bar-row"><span class="bar-label">G++ (C++)</span><div class="bar-track"><div class="bar-fill fill-cpp" style="width:32.7%"></div></div><span class="bar-val best">50.68 ms</span></div>
+<div class="bar-row"><span class="bar-label">GCC (C)</span><div class="bar-track"><div class="bar-fill fill-gcc" style="width:33.3%"></div></div><span class="bar-val">51.69 ms</span></div>
+<div class="bar-row"><span class="bar-label pill">Pill</span><div class="bar-track"><div class="bar-fill fill-pill" style="width:41.5%"></div></div><span class="bar-val">64.36 ms</span></div>
+<div class="bar-row"><span class="bar-label">Clang (C)</span><div class="bar-track"><div class="bar-fill fill-clang" style="width:54.9%"></div></div><span class="bar-val">85.26 ms</span></div>
+<div class="bar-row"><span class="bar-label">Blood (wrap)</span><div class="bar-track"><div class="bar-fill fill-bloodwrap" style="width:58.7%"></div></div><span class="bar-val">91.07 ms</span></div>
+<div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill fill-blood" style="width:90.2%"></div></div><span class="bar-val">140.00 ms</span></div>
+<div class="bar-row"><span class="bar-label">Go</span><div class="bar-track"><div class="bar-fill fill-go" style="width:100.0%"></div></div><span class="bar-val">155.20 ms</span></div>
 </div>
 <div class="panel"><div class="panel-head"><span class="panel-title">count_bytes</span><span class="panel-sub">4 MB buffer, 32 passes</span></div>
-<div class="bar-row"><span class="bar-label pill">Pill</span><div class="bar-track"><div class="bar-fill fill-pill" style="width:10.8%"></div></div><span class="bar-val best">9.33 ms</span></div>
-<div class="bar-row"><span class="bar-label">Clang</span><div class="bar-track"><div class="bar-fill fill-clang" style="width:19.9%"></div></div><span class="bar-val">17.24 ms</span></div>
-<div class="bar-row"><span class="bar-label">Blood (wrap)</span><div class="bar-track"><div class="bar-fill fill-bloodwrap" style="width:22.6%"></div></div><span class="bar-val">19.54 ms</span></div>
-<div class="bar-row"><span class="bar-label">GCC</span><div class="bar-track"><div class="bar-fill fill-gcc" style="width:36.2%"></div></div><span class="bar-val">31.33 ms</span></div>
-<div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill fill-blood" style="width:59.5%"></div></div><span class="bar-val">51.53 ms</span></div>
-<div class="bar-row"><span class="bar-label">Go</span><div class="bar-track"><div class="bar-fill fill-go" style="width:100.0%"></div></div><span class="bar-val">86.63 ms</span></div>
+<div class="bar-row"><span class="bar-label pill">Pill</span><div class="bar-track"><div class="bar-fill fill-pill" style="width:9.3%"></div></div><span class="bar-val best">6.83 ms</span></div>
+<div class="bar-row"><span class="bar-label">Clang (C)</span><div class="bar-track"><div class="bar-fill fill-clang" style="width:21.2%"></div></div><span class="bar-val">15.64 ms</span></div>
+<div class="bar-row"><span class="bar-label">Blood (wrap)</span><div class="bar-track"><div class="bar-fill fill-bloodwrap" style="width:23.0%"></div></div><span class="bar-val">16.97 ms</span></div>
+<div class="bar-row"><span class="bar-label">G++ (C++)</span><div class="bar-track"><div class="bar-fill fill-cpp" style="width:39.2%"></div></div><span class="bar-val">28.87 ms</span></div>
+<div class="bar-row"><span class="bar-label">GCC (C)</span><div class="bar-track"><div class="bar-fill fill-gcc" style="width:39.4%"></div></div><span class="bar-val">28.99 ms</span></div>
+<div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill fill-blood" style="width:60.1%"></div></div><span class="bar-val">44.24 ms</span></div>
+<div class="bar-row"><span class="bar-label">Go</span><div class="bar-track"><div class="bar-fill fill-go" style="width:100.0%"></div></div><span class="bar-val">73.63 ms</span></div>
 </div>
 <div class="panel"><div class="panel-head"><span class="panel-title">arena_graph</span><span class="panel-sub">10.2M graph hops</span></div>
-<div class="bar-row"><span class="bar-label">Go</span><div class="bar-track"><div class="bar-fill fill-go" style="width:77.4%"></div></div><span class="bar-val best">72.64 ms</span></div>
-<div class="bar-row"><span class="bar-label pill">Pill</span><div class="bar-track"><div class="bar-fill fill-pill" style="width:78.1%"></div></div><span class="bar-val">73.28 ms</span></div>
-<div class="bar-row"><span class="bar-label">GCC</span><div class="bar-track"><div class="bar-fill fill-gcc" style="width:81.5%"></div></div><span class="bar-val">76.48 ms</span></div>
-<div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill fill-blood" style="width:84.3%"></div></div><span class="bar-val">79.11 ms</span></div>
-<div class="bar-row"><span class="bar-label">Blood (wrap)</span><div class="bar-track"><div class="bar-fill fill-bloodwrap" style="width:86.5%"></div></div><span class="bar-val">81.18 ms</span></div>
-<div class="bar-row"><span class="bar-label">Clang</span><div class="bar-track"><div class="bar-fill fill-clang" style="width:100.0%"></div></div><span class="bar-val">93.81 ms</span></div>
+<div class="bar-row"><span class="bar-label">Go</span><div class="bar-track"><div class="bar-fill fill-go" style="width:70.2%"></div></div><span class="bar-val best">58.86 ms</span></div>
+<div class="bar-row"><span class="bar-label pill">Pill</span><div class="bar-track"><div class="bar-fill fill-pill" style="width:72.9%"></div></div><span class="bar-val">61.07 ms</span></div>
+<div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill fill-blood" style="width:83.6%"></div></div><span class="bar-val">70.06 ms</span></div>
+<div class="bar-row"><span class="bar-label">Blood (wrap)</span><div class="bar-track"><div class="bar-fill fill-bloodwrap" style="width:84.0%"></div></div><span class="bar-val">70.39 ms</span></div>
+<div class="bar-row"><span class="bar-label">GCC (C)</span><div class="bar-track"><div class="bar-fill fill-gcc" style="width:87.4%"></div></div><span class="bar-val">73.25 ms</span></div>
+<div class="bar-row"><span class="bar-label">G++ (C++)</span><div class="bar-track"><div class="bar-fill fill-cpp" style="width:87.9%"></div></div><span class="bar-val">73.65 ms</span></div>
+<div class="bar-row"><span class="bar-label">Clang (C)</span><div class="bar-track"><div class="bar-fill fill-clang" style="width:100.0%"></div></div><span class="bar-val">83.83 ms</span></div>
 </div>
 <div class="panel"><div class="panel-head"><span class="panel-title">mat_loop</span><span class="panel-sub">200 × 256 × 256</span></div>
-<div class="bar-row"><span class="bar-label pill">Pill</span><div class="bar-track"><div class="bar-fill fill-pill" style="width:13.9%"></div></div><span class="bar-val best">2.25 ms</span></div>
-<div class="bar-row"><span class="bar-label">Blood (wrap)</span><div class="bar-track"><div class="bar-fill fill-bloodwrap" style="width:16.4%"></div></div><span class="bar-val">2.66 ms</span></div>
-<div class="bar-row"><span class="bar-label">Clang</span><div class="bar-track"><div class="bar-fill fill-clang" style="width:16.5%"></div></div><span class="bar-val">2.67 ms</span></div>
-<div class="bar-row"><span class="bar-label">GCC</span><div class="bar-track"><div class="bar-fill fill-gcc" style="width:32.7%"></div></div><span class="bar-val">5.30 ms</span></div>
-<div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill fill-blood" style="width:62.1%"></div></div><span class="bar-val">10.06 ms</span></div>
-<div class="bar-row"><span class="bar-label">Go</span><div class="bar-track"><div class="bar-fill fill-go" style="width:100.0%"></div></div><span class="bar-val">16.20 ms</span></div>
+<div class="bar-row"><span class="bar-label pill">Pill</span><div class="bar-track"><div class="bar-fill fill-pill" style="width:14.1%"></div></div><span class="bar-val best">2.03 ms</span></div>
+<div class="bar-row"><span class="bar-label">Blood (wrap)</span><div class="bar-track"><div class="bar-fill fill-bloodwrap" style="width:17.3%"></div></div><span class="bar-val">2.49 ms</span></div>
+<div class="bar-row"><span class="bar-label">Clang (C)</span><div class="bar-track"><div class="bar-fill fill-clang" style="width:17.8%"></div></div><span class="bar-val">2.55 ms</span></div>
+<div class="bar-row"><span class="bar-label">GCC (C)</span><div class="bar-track"><div class="bar-fill fill-gcc" style="width:32.7%"></div></div><span class="bar-val">4.71 ms</span></div>
+<div class="bar-row"><span class="bar-label">G++ (C++)</span><div class="bar-track"><div class="bar-fill fill-cpp" style="width:33.0%"></div></div><span class="bar-val">4.75 ms</span></div>
+<div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill fill-blood" style="width:62.0%"></div></div><span class="bar-val">8.91 ms</span></div>
+<div class="bar-row"><span class="bar-label">Go</span><div class="bar-track"><div class="bar-fill fill-go" style="width:100.0%"></div></div><span class="bar-val">14.38 ms</span></div>
 </div>
 <div class="panel"><div class="panel-head"><span class="panel-title">simd_dot</span><span class="panel-sub">2,000 × 16,384 i32</span></div>
-<div class="bar-row"><span class="bar-label pill">Pill</span><div class="bar-track"><div class="bar-fill fill-pill" style="width:14.4%"></div></div><span class="bar-val best">2.90 ms</span></div>
-<div class="bar-row"><span class="bar-label">Clang</span><div class="bar-track"><div class="bar-fill fill-clang" style="width:16.5%"></div></div><span class="bar-val">3.31 ms</span></div>
-<div class="bar-row"><span class="bar-label">GCC</span><div class="bar-track"><div class="bar-fill fill-gcc" style="width:16.6%"></div></div><span class="bar-val">3.34 ms</span></div>
-<div class="bar-row"><span class="bar-label">Blood (wrap)</span><div class="bar-track"><div class="bar-fill fill-bloodwrap" style="width:17.1%"></div></div><span class="bar-val">3.44 ms</span></div>
-<div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill fill-blood" style="width:17.3%"></div></div><span class="bar-val">3.48 ms</span></div>
-<div class="bar-row"><span class="bar-label">Go</span><div class="bar-track"><div class="bar-fill fill-go" style="width:100.0%"></div></div><span class="bar-val">20.10 ms</span></div>
+<div class="bar-row"><span class="bar-label pill">Pill</span><div class="bar-track"><div class="bar-fill fill-pill" style="width:15.3%"></div></div><span class="bar-val best">2.68 ms</span></div>
+<div class="bar-row"><span class="bar-label">Clang (C)</span><div class="bar-track"><div class="bar-fill fill-clang" style="width:16.4%"></div></div><span class="bar-val">2.88 ms</span></div>
+<div class="bar-row"><span class="bar-label">G++ (C++)</span><div class="bar-track"><div class="bar-fill fill-cpp" style="width:16.5%"></div></div><span class="bar-val">2.89 ms</span></div>
+<div class="bar-row"><span class="bar-label">GCC (C)</span><div class="bar-track"><div class="bar-fill fill-gcc" style="width:16.8%"></div></div><span class="bar-val">2.94 ms</span></div>
+<div class="bar-row"><span class="bar-label">Blood (wrap)</span><div class="bar-track"><div class="bar-fill fill-bloodwrap" style="width:16.8%"></div></div><span class="bar-val">2.94 ms</span></div>
+<div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill fill-blood" style="width:17.2%"></div></div><span class="bar-val">3.02 ms</span></div>
+<div class="bar-row"><span class="bar-label">Go</span><div class="bar-track"><div class="bar-fill fill-go" style="width:100.0%"></div></div><span class="bar-val">17.53 ms</span></div>
 </div>
 <div class="panel"><div class="panel-head"><span class="panel-title">http_parse</span><span class="panel-sub">500,000 requests</span></div>
-<div class="bar-row"><span class="bar-label pill">Pill</span><div class="bar-track"><div class="bar-fill fill-pill" style="width:66.6%"></div></div><span class="bar-val best">33.13 ms</span></div>
-<div class="bar-row"><span class="bar-label">Clang</span><div class="bar-track"><div class="bar-fill fill-clang" style="width:69.7%"></div></div><span class="bar-val">34.69 ms</span></div>
-<div class="bar-row"><span class="bar-label">Blood (wrap)</span><div class="bar-track"><div class="bar-fill fill-bloodwrap" style="width:77.3%"></div></div><span class="bar-val">38.45 ms</span></div>
-<div class="bar-row"><span class="bar-label">GCC</span><div class="bar-track"><div class="bar-fill fill-gcc" style="width:87.6%"></div></div><span class="bar-val">43.59 ms</span></div>
-<div class="bar-row"><span class="bar-label">Go</span><div class="bar-track"><div class="bar-fill fill-go" style="width:97.2%"></div></div><span class="bar-val">48.33 ms</span></div>
-<div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill fill-blood" style="width:100.0%"></div></div><span class="bar-val">49.75 ms</span></div>
+<div class="bar-row"><span class="bar-label pill">Pill</span><div class="bar-track"><div class="bar-fill fill-pill" style="width:64.0%"></div></div><span class="bar-val best">28.25 ms</span></div>
+<div class="bar-row"><span class="bar-label">Clang (C)</span><div class="bar-track"><div class="bar-fill fill-clang" style="width:66.7%"></div></div><span class="bar-val">29.44 ms</span></div>
+<div class="bar-row"><span class="bar-label">Blood (wrap)</span><div class="bar-track"><div class="bar-fill fill-bloodwrap" style="width:78.4%"></div></div><span class="bar-val">34.61 ms</span></div>
+<div class="bar-row"><span class="bar-label">GCC (C)</span><div class="bar-track"><div class="bar-fill fill-gcc" style="width:83.6%"></div></div><span class="bar-val">36.89 ms</span></div>
+<div class="bar-row"><span class="bar-label">G++ (C++)</span><div class="bar-track"><div class="bar-fill fill-cpp" style="width:84.5%"></div></div><span class="bar-val">37.31 ms</span></div>
+<div class="bar-row"><span class="bar-label">Go</span><div class="bar-track"><div class="bar-fill fill-go" style="width:99.6%"></div></div><span class="bar-val">43.97 ms</span></div>
+<div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill fill-blood" style="width:100.0%"></div></div><span class="bar-val">44.13 ms</span></div>
 </div>
 </div>
 <h2>Same benchmarks, slightly altered</h2>
 <p class="meta">pillc has dedicated optimizations for the loop in count_bytes (counting bytes that pass one comparison with a constant) and for the exact recursion in fib. The first also covers the &lt; 11 variant; the other two variants fall outside both.</p>
-<div class="table-wrap"><table><thead><tr><th>Median ms</th><th>Pill</th><th>Blood</th><th>Blood (wrap)</th><th>GCC</th><th>Clang</th><th>Go</th></tr></thead><tbody>
-<tr><td>fib with one extra ^ 1</td><td class="mono">77.88</td><td class="mono">153.63</td><td class="mono">101.42</td><td class="mono best">58.47</td><td class="mono">97.91</td><td class="mono">179.22</td></tr>
-<tr><td>count_bytes with &lt; 11 instead of == &#x27;\n&#x27;</td><td class="mono best">10.51</td><td class="mono">51.94</td><td class="mono">23.58</td><td class="mono">31.30</td><td class="mono">22.39</td><td class="mono">81.42</td></tr>
-<tr><td>count_bytes counting &#x27;\n&#x27; and &#x27;\r&#x27;</td><td class="mono best">10.30</td><td class="mono">60.00</td><td class="mono">21.92</td><td class="mono">31.88</td><td class="mono">18.79</td><td class="mono">95.53</td></tr>
+<div class="table-wrap"><table><thead><tr><th>Median ms</th><th>Pill</th><th>Blood</th><th>Blood (wrap)</th><th>GCC (C)</th><th>Clang (C)</th><th>G++ (C++)</th><th>Go</th></tr></thead><tbody>
+<tr><td>fib with one extra ^ 1</td><td class="mono">71.19</td><td class="mono">137.86</td><td class="mono">91.28</td><td class="mono best">51.18</td><td class="mono">84.98</td><td class="mono">51.99</td><td class="mono">159.28</td></tr>
+<tr><td>count_bytes with &lt; 11 instead of == &#x27;\n&#x27;</td><td class="mono best">7.98</td><td class="mono">43.77</td><td class="mono">22.11</td><td class="mono">29.29</td><td class="mono">19.87</td><td class="mono">29.83</td><td class="mono">72.83</td></tr>
+<tr><td>count_bytes counting &#x27;\n&#x27; and &#x27;\r&#x27;</td><td class="mono best">9.09</td><td class="mono">55.67</td><td class="mono">18.41</td><td class="mono">29.58</td><td class="mono">16.63</td><td class="mono">29.77</td><td class="mono">81.69</td></tr>
 </tbody></table></div>
 <h2>Startup and binary size</h2>
-<div class="table-wrap"><table><thead><tr><th>Median ms</th><th>Pill</th><th>Blood</th><th>Blood (wrap)</th><th>GCC</th><th>Clang</th><th>Go</th></tr></thead><tbody>
-<tr><td>Empty program</td><td class="mono best">0.42</td><td class="mono">0.97</td><td class="mono">1.02</td><td class="mono">0.92</td><td class="mono">0.95</td><td class="mono">2.28</td></tr>
+<div class="table-wrap"><table><thead><tr><th>Median ms</th><th>Pill</th><th>Blood</th><th>Blood (wrap)</th><th>GCC (C)</th><th>Clang (C)</th><th>G++ (C++)</th><th>Go</th></tr></thead><tbody>
+<tr><td>Empty program</td><td class="mono best">0.37</td><td class="mono">0.82</td><td class="mono">0.82</td><td class="mono">0.75</td><td class="mono">0.78</td><td class="mono">0.79</td><td class="mono">1.86</td></tr>
 </tbody></table></div>
-<p class="meta">fib binary: Pill 8,235 B · Blood 95,392 B · Blood (wrap) 95,328 B · GCC 15,792 B · Clang 15,904 B · Go 2,128,245 B</p>
+<p class="meta">fib binary: Pill 8,235 B · Blood 95,392 B · Blood (wrap) 95,328 B · GCC (C) 15,792 B · Clang (C) 15,904 B · G++ (C++) 15,800 B · Go 2,128,245 B</p>
 <!-- results:end -->
   <div class="note">
     Generated by <code>benchmarks/linux/run.ps1 -UpdateHtml</code> from the sources in <code>benchmarks/linux/</code>; do not edit the numbers by hand.

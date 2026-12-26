@@ -1,0 +1,380 @@
+// compiler/backend/wasm32.pill — Pure-Pill WebAssembly 1.0 binary emitter (`--target=wasm32`)
+// Zero external dependencies; encodes Type, Function, Memory, Export, and Code sections directly.
+
+fn wasm_put_uleb(b: inout ByteBuf, val: u64) {
+    var v = val
+    while true {
+        var byte_v = u8(v & 0x7F)
+        v = v >> 7
+        if v != 0 { byte_v = byte_v | 0x80 }
+        bytebuf_push(inout b, byte_v)
+        if v == 0 { break }
+    }
+}
+
+fn wasm_put_sleb(b: inout ByteBuf, val: i64) {
+    var v = val
+    var more = true
+    while more {
+        var byte_v = u8(v & 0x7F)
+        v = v >> 7
+        let sign_bit = (byte_v & 0x40) != 0
+        if (v == 0 and not sign_bit) or (v == -1 and sign_bit) {
+            more = false
+        } else {
+            byte_v = byte_v | 0x80
+        }
+        bytebuf_push(inout b, byte_v)
+    }
+}
+
+fn wasm_put_section(out: inout ByteBuf, sec_id: u8, payload: let ByteBuf) {
+    bytebuf_push(inout out, sec_id)
+    wasm_put_uleb(inout out, u64(payload.len))
+    if payload.len > 0 {
+        bytebuf_append(inout out, bytebuf_slice(payload))
+    }
+}
+
+fn wasm_put_str(b: inout ByteBuf, s: [u8]) {
+    wasm_put_uleb(inout b, u64(s.len))
+    bytebuf_append(inout b, s)
+}
+
+fn wasm_is_f64(tid: i32) -> bool { return tid == TID_F64() }
+fn wasm_is_f32(tid: i32) -> bool { return tid == TID_F32() }
+
+// Emit a single MIR function body into `body` using a structured PC-dispatch loop
+// so arbitrary MIR CFGs (loops, branches, early returns) lower cleanly to valid WASM 1.0!
+// Locals layout:
+//   0 .. n_params-1       : i64 parameters
+//   n_params .. n_params+nv-1 : i64 SSA virtual registers
+//   pc_local (i32)        : current basic block index
+//   sp_local (i32)        : linear-memory stack pointer for allocas
+fn wasm_emit_func_body(
+    m: let MirModule,
+    env: let TypeEnv,
+    mi: usize,
+    fn_to_wasm: let IntPool,
+    body: inout ByteBuf,
+) {
+    let fe = m.funcs[mi]
+    var n_params: i32 = 0
+    if fe.blocks_count > 0 {
+        var cur = m.blocks[usize(fe.blocks_start)].insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead == 0 and ins.op == MOP_BLOCK_PARAM() {
+                if ins.a + 1 > n_params { n_params = ins.a + 1 }
+            }
+        }
+    }
+    var nv = fe.next_val
+    if nv < 1 { nv = 1 }
+    let v_base = u64(n_params)
+    let tmp_loc = u64(n_params + nv) // i64 scratch
+    let pc_loc = tmp_loc + 1         // i32 pc
+    let sp_loc = tmp_loc + 2         // i32 sp
+
+    // Local declarations: 2 groups: (nv i64 locals + 1 i64 scratch), (2 i32 locals: pc, sp)
+    wasm_put_uleb(inout body, 2)
+    wasm_put_uleb(inout body, u64(nv + 1))
+    bytebuf_push(inout body, 0x7E) // i64
+    wasm_put_uleb(inout body, 2)
+    bytebuf_push(inout body, 0x7F) // i32
+
+    // Save caller's global stack pointer ($g0) into sp_loc, init pc_local = 0
+    bytebuf_push(inout body, 0x23); wasm_put_uleb(inout body, 0)      // global.get 0
+    bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, sp_loc) // local.set sp_loc
+    bytebuf_push(inout body, 0x41); wasm_put_sleb(inout body, 0)      // i32.const 0
+    bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, pc_loc) // local.set pc
+
+    // Outer dispatch loop: (loop $dispatch ... br $dispatch)
+    bytebuf_push(inout body, 0x03); bytebuf_push(inout body, 0x40) // loop (void)
+
+    var bi: i32 = 0
+    while bi < fe.blocks_count {
+        // if (pc == bi) { ... }
+        bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, pc_loc)
+        bytebuf_push(inout body, 0x41); wasm_put_sleb(inout body, i64(bi))
+        bytebuf_push(inout body, 0x46) // i32.eq
+        bytebuf_push(inout body, 0x04); bytebuf_push(inout body, 0x40) // if (void)
+
+        var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead != 0 { continue }
+            let op = ins.op
+
+            if op == MOP_BLOCK_PARAM() {
+                bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, u64(ins.a))
+                bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, v_base + u64(ins.dst))
+            } else if op == MOP_CONST() {
+                bytebuf_push(inout body, 0x42); wasm_put_sleb(inout body, i64(ins.int_val)) // i64.const
+                bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, v_base + u64(ins.dst))
+            } else if op == MOP_COPY() or op == MOP_CAST() {
+                bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(ins.a))
+                bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, v_base + u64(ins.dst))
+            } else if op == MOP_ALLOCA() {
+                var sz = ins.a
+                if sz < 8 { sz = 8 }
+                sz = (sz + 7) & (-8)
+                // global[0] = global[0] - sz; dst = i64.extend_i32_u(global[0])
+                bytebuf_push(inout body, 0x23); wasm_put_uleb(inout body, 0) // global.get 0
+                bytebuf_push(inout body, 0x41); wasm_put_sleb(inout body, i64(sz))
+                bytebuf_push(inout body, 0x6B) // i32.sub
+                bytebuf_push(inout body, 0x24); wasm_put_uleb(inout body, 0) // global.set 0
+                bytebuf_push(inout body, 0x23); wasm_put_uleb(inout body, 0) // global.get 0
+                bytebuf_push(inout body, 0xAD) // i64.extend_i32_u
+                bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, v_base + u64(ins.dst))
+            } else if op == MOP_LOAD() {
+                bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(ins.a))
+                bytebuf_push(inout body, 0xA7) // i32.wrap_i64
+                let sz = mir_ty_size(env, ins.ty_id)
+                if sz == 1 {
+                    bytebuf_push(inout body, 0x31); bytebuf_push(inout body, 0); bytebuf_push(inout body, 0) // i64.load8_u
+                } else if sz == 4 {
+                    bytebuf_push(inout body, 0x34); bytebuf_push(inout body, 2); bytebuf_push(inout body, 0) // i64.load32_s
+                } else {
+                    bytebuf_push(inout body, 0x29); bytebuf_push(inout body, 3); bytebuf_push(inout body, 0) // i64.load
+                }
+                bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, v_base + u64(ins.dst))
+            } else if op == MOP_STORE() {
+                bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(ins.a))
+                bytebuf_push(inout body, 0xA7) // i32.wrap_i64
+                bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(ins.b))
+                let sz = mir_ty_size(env, ins.ty_id)
+                if sz == 1 {
+                    bytebuf_push(inout body, 0x3C); bytebuf_push(inout body, 0); bytebuf_push(inout body, 0) // i64.store8
+                } else if sz == 4 {
+                    bytebuf_push(inout body, 0x3E); bytebuf_push(inout body, 2); bytebuf_push(inout body, 0) // i64.store32
+                } else {
+                    bytebuf_push(inout body, 0x37); bytebuf_push(inout body, 3); bytebuf_push(inout body, 0) // i64.store
+                }
+            } else if op == MOP_GEP() {
+                bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(ins.a))
+                if ins.b >= 0 {
+                    bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(ins.b))
+                } else {
+                    bytebuf_push(inout body, 0x42); wasm_put_sleb(inout body, i64(ins.int_val))
+                }
+                bytebuf_push(inout body, 0x7C) // i64.add
+                bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, v_base + u64(ins.dst))
+            } else if op == MOP_NEG() {
+                bytebuf_push(inout body, 0x42); wasm_put_sleb(inout body, 0)
+                bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(ins.a))
+                bytebuf_push(inout body, 0x7D) // i64.sub
+                bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, v_base + u64(ins.dst))
+            } else if op >= MOP_ADD() and op <= MOP_SHR() {
+                bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(ins.a))
+                bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(ins.b))
+                if wasm_is_f64(ins.ty_id) {
+                    // Reinterpret i64 -> f64, compute, reinterpret back to i64
+                    bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, tmp_loc) // save b
+                    bytebuf_push(inout body, 0xBF) // f64.reinterpret_i64(a)
+                    bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, tmp_loc)
+                    bytebuf_push(inout body, 0xBF) // f64.reinterpret_i64(b)
+                    if op == MOP_ADD() { bytebuf_push(inout body, 0xA0) }
+                    else if op == MOP_SUB() { bytebuf_push(inout body, 0xA1) }
+                    else if op == MOP_MUL() { bytebuf_push(inout body, 0xA2) }
+                    else { bytebuf_push(inout body, 0xA3) }
+                    bytebuf_push(inout body, 0xBD) // i64.reinterpret_f64
+                } else {
+                    let is_u = ins.ty_id == TID_U8() or ins.ty_id == TID_U16() or ins.ty_id == TID_U32() or ins.ty_id == TID_U64() or ins.ty_id == TID_USIZE()
+                    if op == MOP_ADD() { bytebuf_push(inout body, 0x7C) }
+                    else if op == MOP_SUB() { bytebuf_push(inout body, 0x7D) }
+                    else if op == MOP_MUL() { bytebuf_push(inout body, 0x7E) }
+                    else if op == MOP_DIV() { if is_u { bytebuf_push(inout body, 0x80) } else { bytebuf_push(inout body, 0x7F) } }
+                    else if op == MOP_MOD() { if is_u { bytebuf_push(inout body, 0x82) } else { bytebuf_push(inout body, 0x81) } }
+                    else if op == MOP_AND() { bytebuf_push(inout body, 0x83) }
+                    else if op == MOP_OR() { bytebuf_push(inout body, 0x84) }
+                    else if op == MOP_XOR() { bytebuf_push(inout body, 0x85) }
+                    else if op == MOP_SHL() { bytebuf_push(inout body, 0x86) }
+                    else if op == MOP_SHR() { if is_u { bytebuf_push(inout body, 0x88) } else { bytebuf_push(inout body, 0x87) } }
+                }
+                bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, v_base + u64(ins.dst))
+            } else if op >= MOP_EQ() and op <= MOP_GE() {
+                bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(ins.a))
+                bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(ins.b))
+                let is_u = ins.c == TID_U8() or ins.c == TID_U16() or ins.c == TID_U32() or ins.c == TID_U64() or ins.c == TID_USIZE()
+                if op == MOP_EQ() { bytebuf_push(inout body, 0x51) }
+                else if op == MOP_NE() { bytebuf_push(inout body, 0x52) }
+                else if op == MOP_LT() { if is_u { bytebuf_push(inout body, 0x54) } else { bytebuf_push(inout body, 0x53) } }
+                else if op == MOP_GT() { if is_u { bytebuf_push(inout body, 0x56) } else { bytebuf_push(inout body, 0x55) } }
+                else if op == MOP_LE() { if is_u { bytebuf_push(inout body, 0x58) } else { bytebuf_push(inout body, 0x57) } }
+                else if op == MOP_GE() { if is_u { bytebuf_push(inout body, 0x5A) } else { bytebuf_push(inout body, 0x59) } }
+                bytebuf_push(inout body, 0xAD) // i64.extend_i32_u
+                bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, v_base + u64(ins.dst))
+            } else if op == MOP_CALL() {
+                var ai: i32 = 0
+                while ai < ins.b {
+                    let av = m.args.ptr[usize(ins.a + ai)]
+                    bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(av))
+                    ai += 1
+                }
+                let fidx = ins.c
+                if fidx >= 0 and usize(fidx) < fn_to_wasm.len and fn_to_wasm.ptr[usize(fidx)] >= 0 {
+                    bytebuf_push(inout body, 0x10); wasm_put_uleb(inout body, u64(fn_to_wasm.ptr[usize(fidx)])) // call
+                    if ins.dst >= 0 {
+                        bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, v_base + u64(ins.dst))
+                    } else {
+                        bytebuf_push(inout body, 0x1A) // drop
+                    }
+                }
+            } else if op == MOP_BR() {
+                let tgt = ins.a - fe.blocks_start
+                bytebuf_push(inout body, 0x41); wasm_put_sleb(inout body, i64(tgt))
+                bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, pc_loc)
+                bytebuf_push(inout body, 0x0C); wasm_put_uleb(inout body, 1) // br 1 (outer loop)
+            } else if op == MOP_BR_COND() {
+                let tb = ins.b - fe.blocks_start
+                let fb = ins.c - fe.blocks_start
+                bytebuf_push(inout body, 0x41); wasm_put_sleb(inout body, i64(tb))
+                bytebuf_push(inout body, 0x41); wasm_put_sleb(inout body, i64(fb))
+                bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(ins.a))
+                bytebuf_push(inout body, 0x50) // i64.eqz
+                bytebuf_push(inout body, 0x45) // i32.eqz (cond != 0)
+                bytebuf_push(inout body, 0x1B) // select (tb if cond != 0 else fb)
+                bytebuf_push(inout body, 0x21); wasm_put_uleb(inout body, pc_loc)
+                bytebuf_push(inout body, 0x0C); wasm_put_uleb(inout body, 1) // br 1 (outer loop)
+            } else if op == MOP_RET() {
+                // Restore caller's stack pointer before returning
+                bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, sp_loc)
+                bytebuf_push(inout body, 0x24); wasm_put_uleb(inout body, 0) // global.set 0
+                if ins.a >= 0 {
+                    bytebuf_push(inout body, 0x20); wasm_put_uleb(inout body, v_base + u64(ins.a))
+                } else {
+                    bytebuf_push(inout body, 0x42); wasm_put_sleb(inout body, 0)
+                }
+                bytebuf_push(inout body, 0x0F) // return
+            }
+        }
+        bytebuf_push(inout body, 0x0B) // end if
+        bi += 1
+    }
+
+    bytebuf_push(inout body, 0x0B) // end loop
+    bytebuf_push(inout body, 0x42); wasm_put_sleb(inout body, 0) // fallback i64.const 0
+    bytebuf_push(inout body, 0x0B) // end func
+}
+
+pub fn backend_compile_mir_wasm32(
+    m: let MirModule,
+    env: let TypeEnv,
+    out_path: [u8],
+    diag: inout DiagBuf,
+) -> bool {
+    var fn_to_wasm = intpool_new(env.funcs_len + 1)
+    var fi: usize = 0
+    while fi < env.funcs_len {
+        intpool_push(inout fn_to_wasm, -1)
+        fi += 1
+    }
+    var mi: usize = 0
+    while mi < m.funcs_len {
+        let fidx = ty_find_fn(env, m.funcs[mi].name)
+        if fidx >= 0 { fn_to_wasm.ptr[usize(fidx)] = i32(mi) }
+        mi += 1
+    }
+
+    // 1. Type section (id=1): one signature per MIR function (n_params x i64) -> i64
+    var sec_type = bytebuf_new(128)
+    wasm_put_uleb(inout sec_type, u64(m.funcs_len))
+    mi = 0
+    while mi < m.funcs_len {
+        let fe = m.funcs[mi]
+        var np: i32 = 0
+        if fe.blocks_count > 0 {
+            var cur = m.blocks[usize(fe.blocks_start)].insts_start
+            while cur >= 0 {
+                let ins = m.insts[usize(cur)]
+                cur = ins.pad
+                if ins.dead == 0 and ins.op == MOP_BLOCK_PARAM() and ins.a + 1 > np { np = ins.a + 1 }
+            }
+        }
+        bytebuf_push(inout sec_type, 0x60) // func type
+        wasm_put_uleb(inout sec_type, u64(np))
+        var pi: i32 = 0
+        while pi < np { bytebuf_push(inout sec_type, 0x7E); pi += 1 } // i64
+        wasm_put_uleb(inout sec_type, 1)
+        bytebuf_push(inout sec_type, 0x7E) // -> i64
+        mi += 1
+    }
+
+    // 2. Function section (id=3): map func i -> type i
+    var sec_func = bytebuf_new(64)
+    wasm_put_uleb(inout sec_func, u64(m.funcs_len))
+    mi = 0
+    while mi < m.funcs_len {
+        wasm_put_uleb(inout sec_func, u64(mi))
+        mi += 1
+    }
+
+    // 3. Memory section (id=5): 2 pages (128 KB) linear memory
+    var sec_mem = bytebuf_new(16)
+    wasm_put_uleb(inout sec_mem, 1)
+    bytebuf_push(inout sec_mem, 0x00) // limits: min only
+    wasm_put_uleb(inout sec_mem, 2)
+
+    // 3b. Global section (id=6): global 0 = mutable i32 stack pointer initialized to 65536
+    var sec_glob = bytebuf_new(16)
+    wasm_put_uleb(inout sec_glob, 1)
+    bytebuf_push(inout sec_glob, 0x7F) // i32
+    bytebuf_push(inout sec_glob, 0x01) // mut
+    bytebuf_push(inout sec_glob, 0x41); wasm_put_sleb(inout sec_glob, 65536) // i32.const 65536
+    bytebuf_push(inout sec_glob, 0x0B) // end
+
+    // 4. Export section (id=7): export "memory" + all functions (including "main")
+    var sec_exp = bytebuf_new(128)
+    wasm_put_uleb(inout sec_exp, u64(m.funcs_len + 1))
+    wasm_put_str(inout sec_exp, "memory")
+    bytebuf_push(inout sec_exp, 0x02) // memory export
+    wasm_put_uleb(inout sec_exp, 0)
+    mi = 0
+    while mi < m.funcs_len {
+        wasm_put_str(inout sec_exp, m.funcs[mi].name)
+        bytebuf_push(inout sec_exp, 0x00) // func export
+        wasm_put_uleb(inout sec_exp, u64(mi))
+        mi += 1
+    }
+
+    // 5. Code section (id=10)
+    var sec_code = bytebuf_new(1024)
+    wasm_put_uleb(inout sec_code, u64(m.funcs_len))
+    mi = 0
+    while mi < m.funcs_len {
+        var fbody = bytebuf_new(256)
+        wasm_emit_func_body(m, env, mi, fn_to_wasm, inout fbody)
+        wasm_put_uleb(inout sec_code, u64(fbody.len))
+        bytebuf_append(inout sec_code, bytebuf_slice(fbody))
+        mem_free(fbody.ptr)
+        mi += 1
+    }
+
+    // Assemble final .wasm module
+    var out = bytebuf_new(sec_type.len + sec_func.len + sec_mem.len + sec_exp.len + sec_code.len + 64)
+    bytebuf_push(inout out, 0x00); bytebuf_push(inout out, b'a'); bytebuf_push(inout out, b's'); bytebuf_push(inout out, b'm')
+    bytebuf_put_u32(inout out, 1) // version 1
+    wasm_put_section(inout out, 1, sec_type)
+    wasm_put_section(inout out, 3, sec_func)
+    wasm_put_section(inout out, 5, sec_mem)
+    wasm_put_section(inout out, 6, sec_glob)
+    wasm_put_section(inout out, 7, sec_exp)
+    wasm_put_section(inout out, 10, sec_code)
+
+    let ok = write_file_all(out_path, out.ptr, out.len)
+    mem_free(out.ptr)
+    mem_free(sec_type.ptr)
+    mem_free(sec_func.ptr)
+    mem_free(sec_mem.ptr)
+    mem_free(sec_glob.ptr)
+    mem_free(sec_exp.ptr)
+    mem_free(sec_code.ptr)
+    mem_free(fn_to_wasm.ptr as *mut u8)
+    if not ok {
+        diag_error(inout diag, out_path, 1, 1, "wasm32 backend: failed to write .wasm module")
+    }
+    return ok
+}

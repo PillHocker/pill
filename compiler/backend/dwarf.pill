@@ -1,0 +1,121 @@
+// compiler/backend/dwarf.pill — Native DWARF v4 `.debug_line` encoder (zero external dependencies)
+// Maps compiled machine-code PC offsets to source filenames and line numbers for gdb/lldb/readelf/perf.
+
+fn dwarf_put_uleb128(b: inout ByteBuf, val: u64) {
+    var v = val
+    while true {
+        var byte_v = u8(v & 0x7F)
+        v = v >> 7
+        if v != 0 { byte_v = byte_v | 0x80 }
+        bytebuf_push(inout b, byte_v)
+        if v == 0 { break }
+    }
+}
+
+fn dwarf_put_sleb128(b: inout ByteBuf, val: i64) {
+    var v = val
+    var more = true
+    while more {
+        var byte_v = u8(v & 0x7F)
+        v = v >> 7
+        let sign_bit = (byte_v & 0x40) != 0
+        if (v == 0 and not sign_bit) or (v == -1 and sign_bit) {
+            more = false
+        } else {
+            byte_v = byte_v | 0x80
+        }
+        bytebuf_push(inout b, byte_v)
+    }
+}
+
+// Encode a complete DWARF v4 `.debug_line` unit for `file_name` and parallel `(pcs, lines)` tables.
+pub fn dwarf_encode_debug_line(
+    file_name: [u8],
+    base_vaddr: u64,
+    text_off: u64,
+    text_sz: u64,
+    pcs: let IntPool,
+    lines: let IntPool,
+) -> ByteBuf {
+    var out = bytebuf_new(256 + pcs.len * 16)
+    // Reserve 4 bytes for unit_length (patched at end)
+    bytebuf_put_u32(inout out, 0)
+    // DWARF version 4
+    bytebuf_put_u16(inout out, 4)
+    // Reserve 4 bytes for header_length (patched after header)
+    let hdr_len_pos = out.len
+    bytebuf_put_u32(inout out, 0)
+    let hdr_start = out.len
+
+    bytebuf_push(inout out, 1)    // minimum_instruction_length = 1
+    bytebuf_push(inout out, 1)    // maximum_operations_per_instruction = 1 (DWARF v4)
+    bytebuf_push(inout out, 1)    // default_is_stmt = 1
+    bytebuf_push(inout out, 0xFB) // line_base = -5 (signed i8)
+    bytebuf_push(inout out, 14)   // line_range = 14
+    bytebuf_push(inout out, 13)   // opcode_base = 13
+
+    // standard_opcode_lengths[1..12]
+    bytebuf_push(inout out, 0)
+    bytebuf_push(inout out, 1)
+    bytebuf_push(inout out, 1)
+    bytebuf_push(inout out, 1)
+    bytebuf_push(inout out, 1)
+    bytebuf_push(inout out, 0)
+    bytebuf_push(inout out, 0)
+    bytebuf_push(inout out, 0)
+    bytebuf_push(inout out, 1)
+    bytebuf_push(inout out, 0)
+    bytebuf_push(inout out, 0)
+    bytebuf_push(inout out, 1)
+
+    // include_directories: empty terminator
+    bytebuf_push(inout out, 0)
+
+    // file_names: entry 1 = file_name, dir=0, mtime=0, size=0; then terminator 0
+    bytebuf_append(inout out, file_name)
+    bytebuf_push(inout out, 0)
+    dwarf_put_uleb128(inout out, 0)
+    dwarf_put_uleb128(inout out, 0)
+    dwarf_put_uleb128(inout out, 0)
+    bytebuf_push(inout out, 0)
+
+    let hdr_len = u32(out.len - hdr_start)
+    write_u32_at(out.ptr, hdr_len_pos, hdr_len)
+
+    // Emit line number program
+    var cur_line: i64 = 1
+    var i: usize = 0
+    while i < pcs.len and i < lines.len {
+        let pc = base_vaddr + text_off + u64(pcs.ptr[i])
+        let ln = i64(lines.ptr[i])
+        if ln > 0 {
+            // DW_LNE_set_address (extended opcode: 0, len=9, opcode=2, addr64)
+            bytebuf_push(inout out, 0)
+            bytebuf_push(inout out, 9)
+            bytebuf_push(inout out, 2)
+            bytebuf_put_u64(inout out, pc)
+            // DW_LNS_advance_line (opcode 3 + SLEB128 delta)
+            if ln != cur_line {
+                bytebuf_push(inout out, 3)
+                dwarf_put_sleb128(inout out, ln - cur_line)
+                cur_line = ln
+            }
+            // DW_LNS_copy (opcode 1)
+            bytebuf_push(inout out, 1)
+        }
+        i += 1
+    }
+
+    // End of sequence at end of .text
+    bytebuf_push(inout out, 0)
+    bytebuf_push(inout out, 9)
+    bytebuf_push(inout out, 2)
+    bytebuf_put_u64(inout out, base_vaddr + text_off + text_sz)
+    bytebuf_push(inout out, 0)
+    bytebuf_push(inout out, 1)
+    bytebuf_push(inout out, 1) // DW_LNE_end_sequence
+
+    let unit_len = u32(out.len - 4)
+    write_u32_at(out.ptr, 0, unit_len)
+    return out
+}

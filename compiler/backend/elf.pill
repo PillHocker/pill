@@ -13,6 +13,7 @@ pub fn elf_is_syscall_extern(name: [u8]) -> bool {
     if bytes_eq(name, "read") or bytes_eq(name, "write") or bytes_eq(name, "open") or bytes_eq(name, "close") { return true }
     if bytes_eq(name, "lseek") or bytes_eq(name, "mmap") or bytes_eq(name, "munmap") or bytes_eq(name, "brk") { return true }
     if bytes_eq(name, "getpid") or bytes_eq(name, "syscall") { return true }
+    if bytes_eq(name, "fork") or bytes_eq(name, "execve") or bytes_eq(name, "wait4") or bytes_eq(name, "chmod") { return true }
     return false
 }
 
@@ -79,6 +80,31 @@ pub fn elf_emit_syscall_stub(cb: inout CodeBuf, name: [u8]) -> bool {
         cb_ret(inout cb)
         return true
     }
+    if bytes_eq(name, "fork") {
+        cb_mov_ri64(inout cb, REG_RAX(), 57)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "execve") {
+        cb_mov_ri64(inout cb, REG_RAX(), 59)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "wait4") {
+        cb_mov_rr(inout cb, REG_R10(), REG_RCX()) // kernel arg3 is R10, SysV arg3 is RCX
+        cb_mov_ri64(inout cb, REG_RAX(), 61)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "chmod") {
+        cb_mov_ri64(inout cb, REG_RAX(), 90)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
     if bytes_eq(name, "syscall") {
         // syscall(num=rdi, a0=rsi, a1=rdx, a2=rcx, a3=r8, a4=r9, a5=[rsp+8])
         cb_mov_rr(inout cb, REG_RAX(), REG_RDI())
@@ -106,7 +132,41 @@ fn elf_write_phdr(out: *mut u8, off: usize, p_type: u32, p_flags: u32, p_offset:
     write_u64_at(out, off + 48, p_align)
 }
 
-pub fn elf_write_exe(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf) -> bool {
+fn elf_write_shdr(
+    out: *mut u8,
+    off: usize,
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+) {
+    write_u32_at(out, off + 0, sh_name)
+    write_u32_at(out, off + 4, sh_type)
+    write_u64_at(out, off + 8, sh_flags)
+    write_u64_at(out, off + 16, sh_addr)
+    write_u64_at(out, off + 24, sh_offset)
+    write_u64_at(out, off + 32, sh_size)
+    write_u32_at(out, off + 40, sh_link)
+    write_u32_at(out, off + 44, sh_info)
+    write_u64_at(out, off + 48, sh_addralign)
+    write_u64_at(out, off + 56, sh_entsize)
+}
+
+pub fn elf_write_exe_ex(
+    out_path: [u8],
+    code: inout CodeBuf,
+    rdata: let ByteBuf,
+    e_machine: u16,
+    dbg_line: let ByteBuf,
+    fn_names: let ArgList,
+    fn_pcs: let IntPool,
+) -> bool {
     let base_vaddr: u64 = 0x400000
     let page_sz: u64 = 0x1000
     let text_off: u64 = 0x1000
@@ -116,17 +176,79 @@ pub fn elf_write_exe(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf) ->
     let rdata_sz = u64(rdata.len)
 
     var num_ph: u16 = 1
-    var total_sz = text_seg_sz
+    var end_load = text_seg_sz
     if rdata_sz > 0 {
         num_ph = 2
-        total_sz = rdata_off + rdata_sz
+        end_load = rdata_off + rdata_sz
     }
 
-    // Patch all RIP-relative label and .rodata relocations relative to base_vaddr
+    // Patch x86-64 RIP-relative relocations (no-op if code.relocs is empty, e.g. ARM64)
     cb_patch(inout code, u32(text_off), u32(rdata_off), 0)
 
+    let has_debug = dbg_line.len > 0 or fn_names.len > 0
+    var shstrtab = bytebuf_new(128)
+    var strtab = bytebuf_new(128)
+    var symtab = bytebuf_new(128)
+    var sh_text_name: u32 = 0
+    var sh_rodata_name: u32 = 0
+    var sh_dbg_name: u32 = 0
+    var sh_sym_name: u32 = 0
+    var sh_str_name: u32 = 0
+    var sh_shstr_name: u32 = 0
+
+    var dbg_off: u64 = 0
+    var sym_off: u64 = 0
+    var str_off: u64 = 0
+    var shstr_off: u64 = 0
+    var shoff: u64 = 0
+    var shnum: u16 = 0
+    var shstrndx: u16 = 0
+    var total_sz = end_load
+
+    if has_debug {
+        bytebuf_push(inout shstrtab, 0)
+        sh_text_name = u32(shstrtab.len); bytebuf_append(inout shstrtab, ".text"); bytebuf_push(inout shstrtab, 0)
+        sh_rodata_name = u32(shstrtab.len); bytebuf_append(inout shstrtab, ".rodata"); bytebuf_push(inout shstrtab, 0)
+        sh_dbg_name = u32(shstrtab.len); bytebuf_append(inout shstrtab, ".debug_line"); bytebuf_push(inout shstrtab, 0)
+        sh_sym_name = u32(shstrtab.len); bytebuf_append(inout shstrtab, ".symtab"); bytebuf_push(inout shstrtab, 0)
+        sh_str_name = u32(shstrtab.len); bytebuf_append(inout shstrtab, ".strtab"); bytebuf_push(inout shstrtab, 0)
+        sh_shstr_name = u32(shstrtab.len); bytebuf_append(inout shstrtab, ".shstrtab"); bytebuf_push(inout shstrtab, 0)
+
+        // Build .strtab + .symtab (entry 0 is STN_UNDEF, 24 bytes each)
+        bytebuf_push(inout strtab, 0)
+        var zi0: i32 = 0
+        while zi0 < 24 { bytebuf_push(inout symtab, 0); zi0 += 1 }
+        var si: usize = 0
+        while si < fn_names.len and si < fn_pcs.len {
+            let nm_off = u32(strtab.len)
+            bytebuf_append(inout strtab, fn_names.ptr[si])
+            bytebuf_push(inout strtab, 0)
+            let sym_vaddr = base_vaddr + text_off + u64(fn_pcs.ptr[si])
+            bytebuf_put_u32(inout symtab, nm_off)
+            bytebuf_push(inout symtab, 0x12) // STB_GLOBAL (1<<4) | STT_FUNC (2)
+            bytebuf_push(inout symtab, 0)    // STV_DEFAULT
+            bytebuf_put_u16(inout symtab, 1) // shndx = 1 (.text)
+            bytebuf_put_u64(inout symtab, sym_vaddr)
+            bytebuf_put_u64(inout symtab, 0) // st_size
+            si += 1
+        }
+
+        var cur = elf_align_up_u64(end_load, 8)
+        dbg_off = cur
+        cur = elf_align_up_u64(cur + u64(dbg_line.len), 8)
+        sym_off = cur
+        cur = elf_align_up_u64(cur + u64(symtab.len), 8)
+        str_off = cur
+        cur = elf_align_up_u64(cur + u64(strtab.len), 8)
+        shstr_off = cur
+        cur = elf_align_up_u64(cur + u64(shstrtab.len), 8)
+        shoff = cur
+        shnum = 7 // null, .text, .rodata, .debug_line, .symtab, .strtab, .shstrtab
+        shstrndx = 6
+        total_sz = shoff + u64(shnum) * 64
+    }
+
     let out = mem_alloc(usize(total_sz))
-    // Zero header page
     var zi: usize = 0
     while zi < 0x1000 {
         out[zi] = 0
@@ -143,18 +265,18 @@ pub fn elf_write_exe(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf) ->
     out[6] = 1     // EV_CURRENT
     out[7] = 0     // ELFOSABI_SYSV
     write_u16_at(out, 16, 2)               // ET_EXEC
-    write_u16_at(out, 18, 0x3E)            // EM_X86_64
+    write_u16_at(out, 18, e_machine)       // EM_X86_64 (0x3E) or EM_AARCH64 (0xB7)
     write_u32_at(out, 20, 1)               // EV_CURRENT
     write_u64_at(out, 24, base_vaddr + text_off) // e_entry
     write_u64_at(out, 32, 64)              // e_phoff
-    write_u64_at(out, 40, 0)               // e_shoff
+    write_u64_at(out, 40, shoff)           // e_shoff
     write_u32_at(out, 48, 0)               // e_flags
     write_u16_at(out, 52, 64)              // e_ehsize
     write_u16_at(out, 54, 56)              // e_phentsize
     write_u16_at(out, 56, num_ph)          // e_phnum
     write_u16_at(out, 58, 64)              // e_shentsize
-    write_u16_at(out, 60, 0)               // e_shnum
-    write_u16_at(out, 62, 0)               // e_shstrndx
+    write_u16_at(out, 60, shnum)           // e_shnum
+    write_u16_at(out, 62, shstrndx)        // e_shstrndx
 
     // PT_LOAD[0]: headers + .text (PF_R | PF_X = 5)
     elf_write_phdr(out, 64, 1, 5, 0, base_vaddr, text_seg_sz, page_sz)
@@ -170,7 +292,50 @@ pub fn elf_write_exe(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf) ->
         mem_copy(((out as usize) + usize(rdata_off)) as *mut u8, rdata.ptr, usize(rdata_sz))
     }
 
+    if has_debug {
+        if dbg_line.len > 0 {
+            mem_copy(((out as usize) + usize(dbg_off)) as *mut u8, dbg_line.ptr, dbg_line.len)
+        }
+        if symtab.len > 0 {
+            mem_copy(((out as usize) + usize(sym_off)) as *mut u8, symtab.ptr, symtab.len)
+        }
+        if strtab.len > 0 {
+            mem_copy(((out as usize) + usize(str_off)) as *mut u8, strtab.ptr, strtab.len)
+        }
+        if shstrtab.len > 0 {
+            mem_copy(((out as usize) + usize(shstr_off)) as *mut u8, shstrtab.ptr, shstrtab.len)
+        }
+        let s0 = usize(shoff)
+        // 0: SHT_NULL
+        elf_write_shdr(out, s0 + 0 * 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        // 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+        elf_write_shdr(out, s0 + 1 * 64, sh_text_name, 1, 6, base_vaddr + text_off, text_off, text_sz, 0, 0, 16, 0)
+        // 2: .rodata (SHT_PROGBITS=1, SHF_ALLOC=2)
+        var r_addr: u64 = 0
+        if rdata_sz > 0 { r_addr = base_vaddr + rdata_off }
+        elf_write_shdr(out, s0 + 2 * 64, sh_rodata_name, 1, 2, r_addr, rdata_off, rdata_sz, 0, 0, 8, 0)
+        // 3: .debug_line (SHT_PROGBITS=1, flags=0)
+        elf_write_shdr(out, s0 + 3 * 64, sh_dbg_name, 1, 0, 0, dbg_off, u64(dbg_line.len), 0, 0, 1, 0)
+        // 4: .symtab (SHT_SYMTAB=2, sh_link=5 (.strtab), sh_info=1, entsize=24)
+        elf_write_shdr(out, s0 + 4 * 64, sh_sym_name, 2, 0, 0, sym_off, u64(symtab.len), 5, 1, 8, 24)
+        // 5: .strtab (SHT_STRTAB=3)
+        elf_write_shdr(out, s0 + 5 * 64, sh_str_name, 3, 0, 0, str_off, u64(strtab.len), 0, 0, 1, 0)
+        // 6: .shstrtab (SHT_STRTAB=3)
+        elf_write_shdr(out, s0 + 6 * 64, sh_shstr_name, 3, 0, 0, shstr_off, u64(shstrtab.len), 0, 0, 1, 0)
+    }
+
+    mem_free(shstrtab.ptr)
+    mem_free(strtab.ptr)
+    mem_free(symtab.ptr)
+
     let ok = write_file_all(out_path, out, usize(total_sz))
     mem_free(out)
     return ok
+}
+
+pub fn elf_write_exe(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf) -> bool {
+    let empty_dbg = ByteBuf { ptr: 0 as *mut u8, len: 0, cap: 0 }
+    let empty_names = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+    let empty_pcs = IntPool { ptr: 0 as *mut i32, len: 0, cap: 0 }
+    return elf_write_exe_ex(out_path, inout code, rdata, 0x3E, empty_dbg, empty_names, empty_pcs)
 }

@@ -1106,10 +1106,11 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
     }
 
     // Value classification in body_blk:
-    //   0 = unknown, 1 = uniform, 2 = IV, 3 = IV*scale, 4 = affine ptr (base + IV*scale), 5 = vector value, 6 = red load
+    //   0 = unknown, 1 = uniform, 2 = IV, 3 = (IV+off)*scale, 4 = affine ptr (base + (IV+off)*scale), 5 = vector value, 6 = red load, 7 = IV + uniform_off
     let vkind = mem_alloc(unv)
     let v_scale = mem_alloc(unv * 4) as *mut i32
     let v_base = mem_alloc(unv * 4) as *mut i32
+    let v_off = mem_alloc(unv * 4) as *mut i32
     let v_elem_ty = mem_alloc(unv * 4) as *mut i32
     let v_fits_u8 = mem_alloc(unv)
     let need_vec_scale = mem_alloc(unv)
@@ -1123,6 +1124,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
         }
         v_scale[z] = 0
         v_base[z] = -1
+        v_off[z] = -1
         v_elem_ty[z] = -1
         v_fits_u8[z] = 0
         z += 1
@@ -1196,7 +1198,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
                         ok = false; skip_reason = "mixed element widths"
                         break
                     }
-                    intpool_push(inout read_bases, v_base[usize(pa)])
+                    intpool_push(inout read_bases, pa)
                 } else {
                     ok = false; skip_reason = "non-consecutive memory load"
                     break
@@ -1218,39 +1220,42 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
                         ok = false; skip_reason = "mixed element widths"
                         break
                     }
-                    intpool_push(inout write_bases, v_base[usize(pa)])
+                    intpool_push(inout write_bases, pa)
                 } else {
                     ok = false; skip_reason = "non-consecutive memory store"
                     break
                 }
             } else if op == MOP_GEP() and ins.dst >= 0 and ins.a >= 0 and ins.a < nv {
-                // Consecutive address: gep(uniform_base, iv) or gep(uniform_base, iv * elem_sz)
-                if ins.b >= 0 and ins.b < nv and vkind[usize(ins.a)] == 1 and (vkind[usize(ins.b)] == 2 or vkind[usize(ins.b)] == 3) {
+                // Consecutive address: gep(uniform_base, iv | iv+off | (iv+off)*elem_sz)
+                if ins.b >= 0 and ins.b < nv and vkind[usize(ins.a)] == 1 and (vkind[usize(ins.b)] == 2 or vkind[usize(ins.b)] == 3 or vkind[usize(ins.b)] == 7) {
                     vkind[usize(ins.dst)] = 4
                     v_base[usize(ins.dst)] = ins.a
                     v_scale[usize(ins.dst)] = v_scale[usize(ins.b)]
+                    v_off[usize(ins.dst)] = v_off[usize(ins.b)]
                 } else {
                     ok = false; skip_reason = "non-affine GEP"
                     break
                 }
             } else if op == MOP_MUL() and ins.dst >= 0 and ins.a >= 0 and ins.a < nv and ins.b >= 0 and ins.b < nv {
-                // Check if this is `iv * elem_size` (address scaling) vs arithmetic `iv * k`
+                // Check if this is `(iv [+ off]) * elem_size` (address scaling) vs arithmetic `iv * k`
                 let ka = vkind[usize(ins.a)]
                 let kb = vkind[usize(ins.b)]
                 var matched_scale = false
                 if not vec_is_float_tid(ins.ty_id) {
-                    if ka == 2 and def_i[usize(ins.b)] >= 0 and m.insts[usize(def_i[usize(ins.b)])].op == MOP_CONST() {
+                    if (ka == 2 or ka == 7) and def_i[usize(ins.b)] >= 0 and m.insts[usize(def_i[usize(ins.b)])].op == MOP_CONST() {
                         let sc = i32(m.insts[usize(def_i[usize(ins.b)])].int_val)
                         if sc == 1 or sc == 2 or sc == 4 or sc == 8 {
                             vkind[usize(ins.dst)] = 3
                             v_scale[usize(ins.dst)] = sc
+                            v_off[usize(ins.dst)] = v_off[usize(ins.a)]
                             matched_scale = true
                         }
-                    } else if kb == 2 and def_i[usize(ins.a)] >= 0 and m.insts[usize(def_i[usize(ins.a)])].op == MOP_CONST() {
+                    } else if (kb == 2 or kb == 7) and def_i[usize(ins.a)] >= 0 and m.insts[usize(def_i[usize(ins.a)])].op == MOP_CONST() {
                         let sc = i32(m.insts[usize(def_i[usize(ins.a)])].int_val)
                         if sc == 1 or sc == 2 or sc == 4 or sc == 8 {
                             vkind[usize(ins.dst)] = 3
                             v_scale[usize(ins.dst)] = sc
+                            v_off[usize(ins.dst)] = v_off[usize(ins.b)]
                             matched_scale = true
                         }
                     }
@@ -1281,6 +1286,12 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
                 let kb = vkind[usize(ins.b)]
                 if ka == 1 and kb == 1 {
                     vkind[usize(ins.dst)] = 1
+                } else if op == MOP_ADD() and not vec_is_float_tid(ins.ty_id) and ((ka == 1 and kb == 2) or (kb == 1 and ka == 2)) {
+                    // Shifted IV: uniform_off + iv (used for 2D/row-offset GEP indexing like a[row_off + j])
+                    vkind[usize(ins.dst)] = 7
+                    v_scale[usize(ins.dst)] = 1
+                    if ka == 1 { v_off[usize(ins.dst)] = ins.a } else { v_off[usize(ins.dst)] = ins.b }
+                    v_elem_ty[usize(ins.dst)] = ins.ty_id
                 } else if (ka == 1 or ka == 2 or ka == 3 or ka == 5) and (kb == 1 or kb == 2 or kb == 3 or kb == 5) {
                     if (op == MOP_SHL() or op == MOP_SHR()) and kb != 1 {
                         ok = false; skip_reason = "non-uniform shift amount"
@@ -1356,38 +1367,54 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
         narrow_i64_to_i32 = true
     }
 
-    // Build runtime alias check pairs for (write_base, other_base)
+    // Build runtime alias check pairs for (write_gep, read_gep)
     var alias_a = intpool_new(4)
     var alias_b = intpool_new(4)
+    var alias_oa = intpool_new(4)
+    var alias_ob = intpool_new(4)
     if ok and has_mem_store {
         var wi: usize = 0
-        while wi < write_bases.len {
-            let wb = write_bases.ptr[wi]
-            // Check against all read bases
+        while wi < write_bases.len and ok {
+            let wp = write_bases.ptr[wi]
+            let wb = v_base[usize(wp)]
+            let wo = v_off[usize(wp)]
             var ri2: usize = 0
-            while ri2 < read_bases.len {
-                let rb = read_bases.ptr[ri2]
-                if rb != wb {
-                    // Check if distinct allocas (statically disjoint)
-                    var wb_src = wb
-                    var rb_src = rb
-                    if def_i[usize(wb)] >= 0 and m.insts[usize(def_i[usize(wb)])].op == MOP_LOAD() { wb_src = m.insts[usize(def_i[usize(wb)])].a }
-                    if def_i[usize(rb)] >= 0 and m.insts[usize(def_i[usize(rb)])].op == MOP_LOAD() { rb_src = m.insts[usize(def_i[usize(rb)])].a }
-                    let both_alloca = wb >= 0 and rb >= 0 and is_alloca[usize(wb)] != 0 and is_alloca[usize(rb)] != 0
-                    if not both_alloca and wb_src != rb_src {
-                        // Avoid duplicate pairs
-                        var dup = false
-                        var pi: usize = 0
-                        while pi < alias_a.len {
-                            if (alias_a.ptr[pi] == wb_src and alias_b.ptr[pi] == rb_src) or (alias_a.ptr[pi] == rb_src and alias_b.ptr[pi] == wb_src) {
-                                dup = true; break
-                            }
-                            pi += 1
+            while ri2 < read_bases.len and ok {
+                let rp = read_bases.ptr[ri2]
+                let rb = v_base[usize(rp)]
+                let ro = v_off[usize(rp)]
+                var wb_src = wb
+                var rb_src = rb
+                if def_i[usize(wb)] >= 0 and m.insts[usize(def_i[usize(wb)])].op == MOP_LOAD() { wb_src = m.insts[usize(def_i[usize(wb)])].a }
+                if def_i[usize(rb)] >= 0 and m.insts[usize(def_i[usize(rb)])].op == MOP_LOAD() { rb_src = m.insts[usize(def_i[usize(rb)])].a }
+                var wo_src = wo
+                var ro_src = ro
+                if wo >= 0 and def_i[usize(wo)] >= 0 and m.insts[usize(def_i[usize(wo)])].op == MOP_LOAD() { wo_src = m.insts[usize(def_i[usize(wo)])].a }
+                if ro >= 0 and def_i[usize(ro)] >= 0 and m.insts[usize(def_i[usize(ro)])].op == MOP_LOAD() { ro_src = m.insts[usize(def_i[usize(ro)])].a }
+                let same_stream = wb_src == rb_src and wo_src == ro_src
+                let both_alloca = wb >= 0 and rb >= 0 and is_alloca[usize(wb)] != 0 and is_alloca[usize(rb)] != 0 and wb != rb
+                if not same_stream and not both_alloca {
+                    // Reject complex body-defined offsets in alias check (only outer-defined or alloca-loaded offsets allowed)
+                    if wo >= 0 and def_blk[usize(wo)] == body_rel and (def_i[usize(wo)] < 0 or m.insts[usize(def_i[usize(wo)])].op != MOP_LOAD()) {
+                        ok = false; skip_reason = "complex write offset in alias check"; break
+                    }
+                    if ro >= 0 and def_blk[usize(ro)] == body_rel and (def_i[usize(ro)] < 0 or m.insts[usize(def_i[usize(ro)])].op != MOP_LOAD()) {
+                        ok = false; skip_reason = "complex read offset in alias check"; break
+                    }
+                    var dup = false
+                    var pi: usize = 0
+                    while pi < alias_a.len {
+                        if (alias_a.ptr[pi] == wb_src and alias_b.ptr[pi] == rb_src and alias_oa.ptr[pi] == wo_src and alias_ob.ptr[pi] == ro_src) or
+                           (alias_a.ptr[pi] == rb_src and alias_b.ptr[pi] == wb_src and alias_oa.ptr[pi] == ro_src and alias_ob.ptr[pi] == wo_src) {
+                            dup = true; break
                         }
-                        if not dup {
-                            intpool_push(inout alias_a, wb_src)
-                            intpool_push(inout alias_b, rb_src)
-                        }
+                        pi += 1
+                    }
+                    if not dup {
+                        intpool_push(inout alias_a, wb_src)
+                        intpool_push(inout alias_b, rb_src)
+                        intpool_push(inout alias_oa, wo_src)
+                        intpool_push(inout alias_ob, ro_src)
                     }
                 }
                 ri2 += 1
@@ -1400,7 +1427,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
         if explain { vec_explain_skip(fe.name, hdr_id, skip_reason) }
         mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8)
         mem_free(is_alloca); mem_free(written_in_loop); mem_free(read_in_loop)
-        mem_free(vkind); mem_free(v_scale as *mut u8); mem_free(v_base as *mut u8)
+        mem_free(vkind); mem_free(v_scale as *mut u8); mem_free(v_base as *mut u8); mem_free(v_off as *mut u8)
         mem_free(v_elem_ty as *mut u8); mem_free(v_fits_u8); mem_free(need_vec_scale)
         mem_free(red_allocas.ptr as *mut u8); mem_free(red_ops.ptr as *mut u8)
         mem_free(red_tys.ptr as *mut u8); mem_free(red_rhs.ptr as *mut u8)
@@ -1408,6 +1435,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
         mem_free(red_bin_idx.ptr as *mut u8)
         mem_free(read_bases.ptr as *mut u8); mem_free(write_bases.ptr as *mut u8)
         mem_free(alias_a.ptr as *mut u8); mem_free(alias_b.ptr as *mut u8)
+        mem_free(alias_oa.ptr as *mut u8); mem_free(alias_ob.ptr as *mut u8)
         return false
     }
 
@@ -1422,7 +1450,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
             if explain { vec_explain_skip(fe.name, hdr_id, "trip count < VF") }
             mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8)
             mem_free(is_alloca); mem_free(written_in_loop); mem_free(read_in_loop)
-            mem_free(vkind); mem_free(v_scale as *mut u8); mem_free(v_base as *mut u8)
+            mem_free(vkind); mem_free(v_scale as *mut u8); mem_free(v_base as *mut u8); mem_free(v_off as *mut u8)
             mem_free(v_elem_ty as *mut u8); mem_free(v_fits_u8); mem_free(need_vec_scale)
             mem_free(red_allocas.ptr as *mut u8); mem_free(red_ops.ptr as *mut u8)
             mem_free(red_tys.ptr as *mut u8); mem_free(red_rhs.ptr as *mut u8)
@@ -1430,6 +1458,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
             mem_free(red_bin_idx.ptr as *mut u8)
             mem_free(read_bases.ptr as *mut u8); mem_free(write_bases.ptr as *mut u8)
             mem_free(alias_a.ptr as *mut u8); mem_free(alias_b.ptr as *mut u8)
+            mem_free(alias_oa.ptr as *mut u8); mem_free(alias_ob.ptr as *mut u8)
             return false
         }
     }
@@ -1489,6 +1518,8 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
 
             let pa_src = alias_a.ptr[api]
             let pb_src = alias_b.ptr[api]
+            let oa_src = alias_oa.ptr[api]
+            let ob_src = alias_ob.ptr[api]
             var pa_ptr = pa_src
             if is_alloca[usize(pa_src)] != 0 {
                 pa_ptr = mir_emit_load(inout m, fn_i, chk_blk, pa_src, TID_USIZE())
@@ -1498,6 +1529,22 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
                 pb_ptr = mir_emit_load(inout m, fn_i, chk_blk, pb_src, TID_USIZE())
             }
             let c_esz = mir_emit_const(inout m, fn_i, chk_blk, TID_USIZE(), u64(esz))
+            if oa_src >= 0 {
+                var oa_v = oa_src
+                if is_alloca[usize(oa_src)] != 0 {
+                    oa_v = mir_emit_load(inout m, fn_i, chk_blk, oa_src, TID_USIZE())
+                }
+                let oa_b = mir_emit_bin(inout m, fn_i, chk_blk, MOP_MUL(), TID_USIZE(), oa_v, c_esz)
+                pa_ptr = mir_emit_bin(inout m, fn_i, chk_blk, MOP_ADD(), TID_USIZE(), pa_ptr, oa_b)
+            }
+            if ob_src >= 0 {
+                var ob_v = ob_src
+                if is_alloca[usize(ob_src)] != 0 {
+                    ob_v = mir_emit_load(inout m, fn_i, chk_blk, ob_src, TID_USIZE())
+                }
+                let ob_b = mir_emit_bin(inout m, fn_i, chk_blk, MOP_MUL(), TID_USIZE(), ob_v, c_esz)
+                pb_ptr = mir_emit_bin(inout m, fn_i, chk_blk, MOP_ADD(), TID_USIZE(), pb_ptr, ob_b)
+            }
             let start_off = mir_emit_bin(inout m, fn_i, chk_blk, MOP_MUL(), TID_USIZE(), g_iv, c_esz)
             let end_off = mir_emit_bin(inout m, fn_i, chk_blk, MOP_MUL(), TID_USIZE(), g_lim, c_esz)
             let a_s = mir_emit_bin(inout m, fn_i, chk_blk, MOP_ADD(), TID_USIZE(), pa_ptr, start_off)
@@ -1557,7 +1604,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
     z = 0
     while z < unv { splat_of[z] = -1; base_val_of[z] = -1; z += 1 }
 
-    // Pre-collect base pointers and uniform values used in body_blk
+    // Pre-collect base pointers and uniform values used in body_blk (including uniform arithmetic like i * n)
     cur = m.blocks[body_abs_new].insts_start
     while cur >= 0 {
         let at = cur
@@ -1572,6 +1619,13 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
         } else if op == MOP_CONST() and ins.dst >= 0 {
             let cv = mir_emit_const(inout m, fn_i, vec_pre, ins.ty_id, ins.int_val)
             base_val_of[usize(ins.dst)] = cv
+        } else if (op == MOP_ADD() or op == MOP_SUB() or op == MOP_MUL() or op == MOP_SHL() or op == MOP_SHR() or op == MOP_AND() or op == MOP_OR() or op == MOP_XOR()) and ins.dst >= 0 and vkind[usize(ins.dst)] == 1 {
+            var ha = ins.a
+            if ha >= 0 and base_val_of[usize(ha)] >= 0 { ha = base_val_of[usize(ha)] }
+            var hb = ins.b
+            if hb >= 0 and base_val_of[usize(hb)] >= 0 { hb = base_val_of[usize(hb)] }
+            let hv = mir_emit_bin(inout m, fn_i, vec_pre, op, ins.ty_id, ha, hb)
+            base_val_of[usize(ins.dst)] = hv
         }
     }
 
@@ -1632,7 +1686,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
         vb_viv0 = mir_emit_load(inout m, fn_i, vec_body, viv_slot, vtid)
     }
 
-    // Pre-compute GEP(base, vb_boff) once per unique affine base pointer used in body
+    // Pre-compute GEP(eff_base, vb_boff) once per affine GEP used in body
     let gep_cur_of = mem_alloc(unv * 4) as *mut i32
     z = 0
     while z < unv { gep_cur_of[z] = -1; z += 1 }
@@ -1642,13 +1696,33 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
             let ins = m.insts[usize(cur)]
             cur = ins.pad
             if ins.dead == 0 and ins.op == MOP_GEP() and ins.dst >= 0 and vkind[usize(ins.dst)] == 4 {
-                let bp = v_base[usize(ins.dst)]
-                if gep_cur_of[usize(bp)] < 0 {
-                    var bval = bp
-                    if base_val_of[usize(bp)] >= 0 { bval = base_val_of[usize(bp)] }
-                    let gcur = mir_emit_bin(inout m, fn_i, vec_body, MOP_GEP(), TID_USIZE(), bval, vb_boff)
-                    gep_cur_of[usize(bp)] = gcur
+                let gd = ins.dst
+                let bp = v_base[usize(gd)]
+                let op_off = v_off[usize(gd)]
+                var bval = bp
+                if base_val_of[usize(bp)] >= 0 { bval = base_val_of[usize(bp)] }
+                if op_off >= 0 {
+                    var oval = op_off
+                    if base_val_of[usize(op_off)] >= 0 { oval = base_val_of[usize(op_off)] }
+                    var obyte = oval
+                    if esz > 1 {
+                        let c_es2 = mir_fresh_val(inout m, fn_i)
+                        let _ci = vec_emit_before_term(inout m, usize(vec_pre), MirInst {
+                            op: MOP_CONST(), dst: c_es2, ty_id: TID_USIZE(), a: 0, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: u64(esz),
+                        })
+                        obyte = mir_fresh_val(inout m, fn_i)
+                        let _mi = vec_emit_before_term(inout m, usize(vec_pre), MirInst {
+                            op: MOP_MUL(), dst: obyte, ty_id: TID_USIZE(), a: oval, b: c_es2, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                        })
+                    }
+                    let eff = mir_fresh_val(inout m, fn_i)
+                    let _gi = vec_emit_before_term(inout m, usize(vec_pre), MirInst {
+                        op: MOP_GEP(), dst: eff, ty_id: TID_USIZE(), a: bval, b: obyte, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                    })
+                    bval = eff
                 }
+                let gcur = mir_emit_bin(inout m, fn_i, vec_body, MOP_GEP(), TID_USIZE(), bval, vb_boff)
+                gep_cur_of[usize(gd)] = gcur
             }
         }
     }
@@ -1747,7 +1821,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
                 if ins.a == iv_a {
                     vmap[usize(ins.dst)] = viv_u
                 } else if vkind[usize(ins.a)] == 4 {
-                    let gptr = gep_cur_of[usize(v_base[usize(ins.a)])]
+                    let gptr = gep_cur_of[usize(ins.a)]
                     let vd = mir_fresh_val(inout m, fn_i)
                     let _vl = mir_emit(inout m, vec_body, MirInst {
                         op: MOP_VLOAD(), dst: vd, ty_id: vtid, a: gptr, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: disp_bytes,
@@ -1755,7 +1829,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
                     vmap[usize(ins.dst)] = vd
                 }
             } else if op == MOP_STORE() and ins.a >= 0 and vkind[usize(ins.a)] == 4 {
-                let gptr = gep_cur_of[usize(v_base[usize(ins.a)])]
+                let gptr = gep_cur_of[usize(ins.a)]
                 var vval = vmap[usize(ins.b)]
                 if vval < 0 {
                     if splat_of[usize(ins.b)] < 0 {
@@ -1935,7 +2009,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
     mem_free(vacc_slots.ptr as *mut u8)
     mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8)
     mem_free(is_alloca); mem_free(written_in_loop); mem_free(read_in_loop)
-    mem_free(vkind); mem_free(v_scale as *mut u8); mem_free(v_base as *mut u8)
+    mem_free(vkind); mem_free(v_scale as *mut u8); mem_free(v_base as *mut u8); mem_free(v_off as *mut u8)
     mem_free(v_elem_ty as *mut u8); mem_free(v_fits_u8); mem_free(need_vec_scale)
     mem_free(red_allocas.ptr as *mut u8); mem_free(red_ops.ptr as *mut u8)
     mem_free(red_tys.ptr as *mut u8); mem_free(red_rhs.ptr as *mut u8)
@@ -1943,6 +2017,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
     mem_free(red_bin_idx.ptr as *mut u8)
     mem_free(read_bases.ptr as *mut u8); mem_free(write_bases.ptr as *mut u8)
     mem_free(alias_a.ptr as *mut u8); mem_free(alias_b.ptr as *mut u8)
+    mem_free(alias_oa.ptr as *mut u8); mem_free(alias_ob.ptr as *mut u8)
     return true
 }
 

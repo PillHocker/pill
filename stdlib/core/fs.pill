@@ -1,0 +1,112 @@
+// stdlib/core/fs.pill — Zero-dependency file I/O for Windows PE32+
+// Automatically swapped for stdlib/core/fs_linux.pill when building with --target=linux.
+
+extern "C" fn GetProcessHeap() -> i64
+extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
+extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
+extern "C" fn CreateFileA(
+    lpFileName: *u8,
+    dwDesiredAccess: u32,
+    dwShareMode: u32,
+    lpSecurityAttributes: *mut u8,
+    dwCreationDisposition: u32,
+    dwFlagsAndAttributes: u32,
+    hTemplateFile: i64,
+) -> i64
+extern "C" fn ReadFile(
+    hFile: i64,
+    lpBuffer: *mut u8,
+    nNumberOfBytesToRead: u32,
+    lpNumberOfBytesRead: *mut u32,
+    lpOverlapped: *mut u8,
+) -> i32
+extern "C" fn WriteFile(
+    hFile: i64,
+    lpBuffer: *u8,
+    nNumberOfBytesToWrite: u32,
+    lpNumberOfBytesWritten: *mut u32,
+    lpOverlapped: *mut u8,
+) -> i32
+extern "C" fn CloseHandle(hObject: i64) -> i32
+extern "C" fn GetFileSizeEx(hFile: i64, lpFileSize: *mut i64) -> i32
+
+pub struct FsBytes {
+    ok: bool,
+    data: [u8],
+    cap: usize,
+}
+
+fn fs_cstr(s: [u8]) -> *mut u8 {
+    let p = HeapAlloc(GetProcessHeap(), 0, u64(s.len + 1))
+    var i: usize = 0
+    while i < s.len {
+        p[i] = s[i]
+        i += 1
+    }
+    p[s.len] = 0
+    return p
+}
+
+pub fn fs_free_bytes(b: FsBytes) {
+    if b.cap > 0 {
+        HeapFree(GetProcessHeap(), 0, b.data.ptr as *mut u8)
+    }
+}
+
+pub fn fs_exists(path: [u8]) -> bool {
+    let cp = fs_cstr(path)
+    // GENERIC_READ = 0x80000000, FILE_SHARE_READ = 1, OPEN_EXISTING = 3, FILE_ATTRIBUTE_NORMAL = 128
+    let h = CreateFileA(cp as *u8, 0x80000000, 1, 0 as *mut u8, 3, 128, 0)
+    HeapFree(GetProcessHeap(), 0, cp)
+    if h == -1 { return false }
+    CloseHandle(h)
+    return true
+}
+
+pub fn fs_read_file(path: [u8]) -> FsBytes {
+    let cp = fs_cstr(path)
+    let h = CreateFileA(cp as *u8, 0x80000000, 1, 0 as *mut u8, 3, 128, 0)
+    HeapFree(GetProcessHeap(), 0, cp)
+    if h == -1 {
+        let empty = 0 as *mut u8
+        return FsBytes { ok: false, data: empty[0..0], cap: 0 }
+    }
+    var sz: i64 = 0
+    if GetFileSizeEx(h, &sz) == 0 or sz < 0 {
+        CloseHandle(h)
+        let empty = 0 as *mut u8
+        return FsBytes { ok: false, data: empty[0..0], cap: 0 }
+    }
+    let cap = usize(sz) + 1
+    let buf = HeapAlloc(GetProcessHeap(), 0, u64(cap))
+    var total: usize = 0
+    while total < usize(sz) {
+        var got: u32 = 0
+        let dst = ((buf as usize) + total) as *mut u8
+        let r = ReadFile(h, dst, u32(usize(sz) - total), &got, 0 as *mut u8)
+        if r == 0 or got == 0 { break }
+        total += usize(got)
+    }
+    CloseHandle(h)
+    buf[total] = 0
+    return FsBytes { ok: true, data: buf[0..total], cap: cap }
+}
+
+pub fn fs_write_file(path: [u8], data: [u8]) -> bool {
+    let cp = fs_cstr(path)
+    // GENERIC_WRITE = 0x40000000, CREATE_ALWAYS = 2, FILE_ATTRIBUTE_NORMAL = 128
+    let h = CreateFileA(cp as *u8, 0x40000000, 0, 0 as *mut u8, 2, 128, 0)
+    HeapFree(GetProcessHeap(), 0, cp)
+    if h == -1 { return false }
+    var off: usize = 0
+    var ok = true
+    while off < data.len {
+        var wr: u32 = 0
+        let src = ((data.ptr as usize) + off) as *u8
+        let r = WriteFile(h, src, u32(data.len - off), &wr, 0 as *mut u8)
+        if r == 0 or wr == 0 { ok = false; break }
+        off += usize(wr)
+    }
+    CloseHandle(h)
+    return ok
+}

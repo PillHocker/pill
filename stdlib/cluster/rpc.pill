@@ -1,0 +1,42 @@
+// stdlib/cluster/rpc.pill — Typed zero-copy RPC framing over Pill algebraic effects (/ no_alloc)
+// Pair with `effect RpcTransport { fn send(frame: [u8]) -> i32 }` to run identical cluster code
+// over live sockets or deterministic in-memory fault-injection handlers.
+
+import std.cluster.wire
+
+pub struct RpcCall {
+    ok: bool,
+    req_id: u64,
+    method_id: u32,
+    body: [u8],
+}
+
+// Encode an RPC call (8-byte req_id + body) inside a checksummed WireFrame.
+pub fn rpc_encode_call(dst: *mut u8, dst_cap: usize, req_id: u64, method_id: u32, body: [u8]) -> usize / no_alloc {
+    let pay_len = 8 + body.len
+    if 16 + pay_len > dst_cap { return 0 }
+    wire_write_u64_le(dst, 16, req_id)
+    var i: usize = 0
+    while i < body.len {
+        dst[24 + i] = body[i]
+        i += 1
+    }
+    let pay_sl = dst[16..(16 + pay_len)]
+    wire_write_u32_le(dst, 0, wire_magic())
+    wire_write_u32_le(dst, 4, method_id)
+    wire_write_u32_le(dst, 8, u32(pay_len))
+    wire_write_u32_le(dst, 12, wire_checksum(pay_sl))
+    return 16 + pay_len
+}
+
+// Zero-copy decode & verify an RPC call frame.
+pub fn rpc_decode_call(raw: [u8]) -> RpcCall / no_alloc {
+    let empty = raw[0..0]
+    let f = wire_decode(raw)
+    if not f.ok or f.payload.len < 8 {
+        return RpcCall { ok: false, req_id: 0, method_id: 0, body: empty }
+    }
+    let req_id = wire_read_u64_le(f.payload.ptr, 0)
+    let body = f.payload[8..f.payload.len]
+    return RpcCall { ok: true, req_id: req_id, method_id: f.msg_type, body: body }
+}

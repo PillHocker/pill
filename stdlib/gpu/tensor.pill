@@ -1,0 +1,49 @@
+// stdlib/gpu/tensor.pill — Zero-overhead strided 2D tensor views (CPU & GPU-compatible / no_alloc)
+
+pub struct Tensor2D {
+    ptr: *mut f64,
+    rows: usize,
+    cols: usize,
+    row_stride: usize,
+    col_stride: usize,
+}
+
+pub fn tensor2d_new(ptr: *mut f64, rows: usize, cols: usize) -> Tensor2D / no_alloc {
+    return Tensor2D {
+        ptr: ptr,
+        rows: rows,
+        cols: cols,
+        row_stride: cols,
+        col_stride: 1,
+    }
+}
+
+pub fn tensor2d_transpose(t: Tensor2D) -> Tensor2D / no_alloc {
+    return Tensor2D {
+        ptr: t.ptr,
+        rows: t.cols,
+        cols: t.rows,
+        row_stride: t.col_stride,
+        col_stride: t.row_stride,
+    }
+}
+
+pub fn tensor2d_get(t: Tensor2D, r: usize, c: usize) -> f64 / no_alloc {
+    return t.ptr[r * t.row_stride + c * t.col_stride]
+}
+
+pub fn tensor2d_set(t: inout Tensor2D, r: usize, c: usize, v: f64) / no_alloc {
+    t.ptr[r * t.row_stride + c * t.col_stride] = v
+}
+
+pub fn tensor2d_matmul(a: Tensor2D, b: Tensor2D, out: inout Tensor2D) / no_alloc {
+    for i in 0..a.rows {
+        for j in 0..b.cols {
+            var acc: f64 = 0.0
+            for k in 0..a.cols {
+                acc = acc + tensor2d_get(a, i, k) * tensor2d_get(b, k, j)
+            }
+            tensor2d_set(inout out, i, j, acc)
+        }
+    }
+}

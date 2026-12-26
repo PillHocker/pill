@@ -1,0 +1,42 @@
+// stdlib/ml/autodiff.pill — Zero-overhead forward-mode Dual64 automatic differentiation (/ no_alloc)
+// Computes exact (value, derivative) pairs in a single pass with zero heap allocations.
+
+pub struct Dual64 {
+    val: f64,
+    dot: f64,
+}
+
+pub fn dual_var(x: f64) -> Dual64 / no_alloc {
+    return Dual64 { val: x, dot: 1.0 }
+}
+
+pub fn dual_const(c: f64) -> Dual64 / no_alloc {
+    return Dual64 { val: c, dot: 0.0 }
+}
+
+pub fn dual_add(a: Dual64, b: Dual64) -> Dual64 / no_alloc {
+    return Dual64 { val: a.val + b.val, dot: a.dot + b.dot }
+}
+
+pub fn dual_sub(a: Dual64, b: Dual64) -> Dual64 / no_alloc {
+    return Dual64 { val: a.val - b.val, dot: a.dot - b.dot }
+}
+
+pub fn dual_mul(a: Dual64, b: Dual64) -> Dual64 / no_alloc {
+    return Dual64 { val: a.val * b.val, dot: a.dot * b.val + a.val * b.dot }
+}
+
+pub fn dual_div(a: Dual64, b: Dual64) -> Dual64 / no_alloc {
+    let inv = 1.0 / b.val
+    return Dual64 {
+        val: a.val * inv,
+        dot: (a.dot * b.val - a.val * b.dot) * inv * inv,
+    }
+}
+
+pub fn dual_relu(a: Dual64) -> Dual64 / no_alloc {
+    if a.val > 0.0 {
+        return a
+    }
+    return Dual64 { val: 0.0, dot: 0.0 }
+}

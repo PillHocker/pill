@@ -31,13 +31,15 @@ LANGS = {
     "pill": "Pill",
     "blood": "Blood",
     "bloodwrap": "Blood (wrap)",
-    "gcc": "GCC",
-    "clang": "Clang",
-    "go": "Go",
+    "gcc": "GCC (C)",
+    "clang": "Clang (C)",
+    "cpp": "G++ (C++)",
     "rust": "Rust",
+    "go": "Go",
 }
 BENCHES = ["empty", *SUITE, *ALTERED]
 C_FLAGS = ["-O3", "-march=native", "-ffp-contract=off"]
+CPP_FLAGS = ["-O3", "-march=native", "-ffp-contract=off", "-Drestrict=__restrict__", "-fpermissive", "-w", "-x", "c++"]
 RUST_FLAGS = ["-C", "opt-level=3", "-C", "target-cpu=native"]
 
 
@@ -75,6 +77,8 @@ def build_one(b, src, pill_dir, out, blood, rustc):
     (out / f"{b}.pill").chmod(0o755)
     for cc in ("gcc", "clang"):
         run([cc, *C_FLAGS, src / f"{b}.c", "-o", out / f"{b}.{cc}"])
+    if shutil.which("g++"):
+        run(["g++", *CPP_FLAGS, src / f"{b}.c", "-o", out / f"{b}.cpp"])
     if (src / f"{b}.go").exists():
         run(["go", "build", "-o", out / f"{b}.go", src / f"{b}.go"])
     if rustc and (src / f"{b}.rs").exists():
@@ -275,6 +279,8 @@ def main():
         del LANGS["rust"]
         if not args.no_rust:
             print("note: rustc not found in WSL PATH or ~/.cargo/bin; skipping Rust")
+    if not shutil.which("g++"):
+        del LANGS["cpp"]
 
     active_langs = list(LANGS.keys())
     with tempfile.TemporaryDirectory(prefix="pill_bench_") as d:
@@ -311,6 +317,7 @@ def main():
         cpu.group(1) if cpu else "unknown CPU",
         *([" ".join(run([blood, "--version"]).split()[:2])] if blood else []),
         "gcc " + run(["gcc", "-dumpfullversion"]),
+        "g++ " + run(["g++", "-dumpfullversion"]),
         "clang " + run(["clang", "-dumpversion"]),
         run(["go", "version"]).split()[2],
         *([" ".join(run([rustc, "--version"]).split()[:2])] if rustc else []),

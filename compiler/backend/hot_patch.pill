@@ -1,0 +1,55 @@
+// compiler/backend/hot_patch.pill — Live hot-reload function manifest emitter (`--hot`)
+// Emits `<out>.hot.json` recording each compiled function's name, block/instruction counts,
+// and deterministic SHA-256 fingerprint so a live hot-reload host patches only changed functions.
+
+pub fn hot_emit_manifest(m: let MirModule, out_path: [u8]) -> bool {
+    var mpath = bytebuf_new(out_path.len + 12)
+    bytebuf_append(inout mpath, out_path)
+    bytebuf_append(inout mpath, ".hot.json")
+
+    var json = bytebuf_new(512)
+    bytebuf_append(inout json, "{\"format\":\"pill-hot-v1\",\"functions\":[")
+    var fi: usize = 0
+    while fi < m.funcs_len {
+        let fe = m.funcs[fi]
+        if fi > 0 { bytebuf_push(inout json, b',') }
+        // Hash function's MIR opcodes + constants for deterministic delta detection
+        var fp = bytebuf_new(128)
+        bytebuf_append(inout fp, fe.name)
+        var icnt: i64 = 0
+        var bi: i32 = 0
+        while bi < fe.blocks_count {
+            var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+            while cur >= 0 {
+                let ins = m.insts[usize(cur)]
+                cur = ins.pad
+                if ins.dead == 0 {
+                    bytebuf_put_u32(inout fp, u32(ins.op))
+                    bytebuf_put_u64(inout fp, ins.int_val)
+                    icnt += 1
+                }
+            }
+            bi += 1
+        }
+        var hex = sha256_hex(bytebuf_slice(fp))
+        bytebuf_append(inout json, "{\"name\":\"")
+        bytebuf_append_json_escaped(inout json, fe.name)
+        bytebuf_append(inout json, "\",\"blocks\":")
+        bytebuf_append_i64(inout json, i64(fe.blocks_count))
+        bytebuf_append(inout json, ",\"insts\":")
+        bytebuf_append_i64(inout json, icnt)
+        bytebuf_append(inout json, ",\"sha256\":\"")
+        bytebuf_append(inout json, bytebuf_slice(hex))
+        bytebuf_append(inout json, "\"}")
+        mem_free(hex.ptr)
+        mem_free(fp.ptr)
+        fi += 1
+    }
+    bytebuf_append(inout json, "]}\n")
+
+    let s = bytebuf_slice(json)
+    let ok = write_file_all(bytebuf_slice(mpath), s.ptr, s.len)
+    mem_free(json.ptr)
+    mem_free(mpath.ptr)
+    return ok
+}

@@ -1,0 +1,501 @@
+// compiler/interop/c_import.pill — Built-in lightweight C99 header (.h) importer
+// Translates C struct/enum/typedef/function declarations directly into Pill declarations.
+// Usage in Pill:
+//   import c "mylib.h"
+//   import c "mylib.h" from "msvcrt.dll"
+
+fn cimp_is_space(c: u8) -> bool {
+    return c == b' ' or c == b'\t' or c == b'\r' or c == b'\n'
+}
+
+fn cimp_is_ident_start(c: u8) -> bool {
+    return (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or c == b'_'
+}
+
+fn cimp_is_ident(c: u8) -> bool {
+    return cimp_is_ident_start(c) or (c >= b'0' and c <= b'9')
+}
+
+struct CTok {
+    start: i32,
+    len: i32,
+    kind: i32, // 1=ident, 2=num, 3=punct
+}
+
+struct CTokBuf {
+    ptr: *mut CTok,
+    len: usize,
+    cap: usize,
+}
+
+fn ctok_new() -> CTokBuf {
+    return CTokBuf { ptr: mem_alloc(usize(256 * 12)) as *mut CTok, len: 0, cap: 256 }
+}
+
+fn ctok_push(tb: inout CTokBuf, s: i32, l: i32, k: i32) {
+    if tb.len >= tb.cap {
+        let ncap = tb.cap * 2
+        let np = mem_alloc(ncap * 12) as *mut CTok
+        mem_copy(np as *mut u8, tb.ptr as *mut u8, tb.len * 12)
+        mem_free(tb.ptr as *mut u8)
+        tb.ptr = np
+        tb.cap = ncap
+    }
+    tb.ptr[tb.len] = CTok { start: s, len: l, kind: k }
+    tb.len += 1
+}
+
+fn ctok_str(src: [u8], tk: CTok) -> [u8] {
+    return src[usize(tk.start)..usize(tk.start + tk.len)]
+}
+
+fn cimp_lex(src: [u8]) -> CTokBuf {
+    var tb = ctok_new()
+    var i: usize = 0
+    while i < src.len {
+        let c = src[i]
+        if cimp_is_space(c) { i += 1; continue }
+        // Line comment
+        if c == b'/' and i + 1 < src.len and src[i + 1] == b'/' {
+            while i < src.len and src[i] != b'\n' { i += 1 }
+            continue
+        }
+        // Block comment
+        if c == b'/' and i + 1 < src.len and src[i + 1] == b'*' {
+            i += 2
+            while i + 1 < src.len and not (src[i] == b'*' and src[i + 1] == b'/') { i += 1 }
+            if i + 1 < src.len { i += 2 }
+            continue
+        }
+        // Preprocessor line (#include, #define, #pragma, etc.)
+        if c == b'#' {
+            while i < src.len and src[i] != b'\n' { i += 1 }
+            continue
+        }
+        // String literal
+        if c == b'"' {
+            let s = i
+            i += 1
+            while i < src.len and src[i] != b'"' {
+                if src[i] == b'\\' and i + 1 < src.len { i += 2 } else { i += 1 }
+            }
+            if i < src.len { i += 1 }
+            ctok_push(inout tb, i32(s), i32(i - s), 3)
+            continue
+        }
+        if cimp_is_ident_start(c) {
+            let s = i
+            while i < src.len and cimp_is_ident(src[i]) { i += 1 }
+            ctok_push(inout tb, i32(s), i32(i - s), 1)
+            continue
+        }
+        if c >= b'0' and c <= b'9' {
+            let s = i
+            while i < src.len and (cimp_is_ident(src[i]) or src[i] == b'.') { i += 1 }
+            ctok_push(inout tb, i32(s), i32(i - s), 2)
+            continue
+        }
+        ctok_push(inout tb, i32(i), 1, 3)
+        i += 1
+    }
+    return tb
+}
+
+fn cimp_is_punct(src: [u8], tb: let CTokBuf, pos: usize, ch: u8) -> bool {
+    if pos >= tb.len { return false }
+    let tk = tb.ptr[pos]
+    return tk.kind == 3 and tk.len == 1 and src[usize(tk.start)] == ch
+}
+
+fn cimp_is_kw(src: [u8], tb: let CTokBuf, pos: usize, kw: [u8]) -> bool {
+    if pos >= tb.len { return false }
+    let tk = tb.ptr[pos]
+    return tk.kind == 1 and bytes_eq(ctok_str(src, tk), kw)
+}
+
+// Parse a C type starting at `pos` and append its Pill type string to `out`.
+// Returns true if a valid type was parsed; advances `pos`.
+fn cimp_parse_type(
+    src: [u8],
+    tb: let CTokBuf,
+    pos: inout usize,
+    td_names: let ArgList,
+    td_types: let ArgList,
+    out: inout ByteBuf,
+) -> bool {
+    var is_const = false
+    var is_unsigned = false
+    var is_signed = false
+    var long_cnt: i32 = 0
+    var base: [u8] = make_slice(0 as *mut u8, 0)
+    var saw_any = false
+
+    while pos < tb.len and tb.ptr[pos].kind == 1 {
+        let w = ctok_str(src, tb.ptr[pos])
+        if bytes_eq(w, "const") { is_const = true; pos += 1; saw_any = true }
+        else if bytes_eq(w, "volatile") or bytes_eq(w, "restrict") or bytes_eq(w, "__restrict") { pos += 1; saw_any = true }
+        else if bytes_eq(w, "unsigned") { is_unsigned = true; pos += 1; saw_any = true }
+        else if bytes_eq(w, "signed") { is_signed = true; pos += 1; saw_any = true }
+        else if bytes_eq(w, "long") { long_cnt += 1; pos += 1; saw_any = true }
+        else if bytes_eq(w, "struct") or bytes_eq(w, "enum") {
+            pos += 1
+            if pos < tb.len and tb.ptr[pos].kind == 1 {
+                base = ctok_str(src, tb.ptr[pos])
+                pos += 1
+                saw_any = true
+            }
+            break
+        } else if bytes_eq(w, "void") or bytes_eq(w, "char") or bytes_eq(w, "short") or bytes_eq(w, "int") or bytes_eq(w, "float") or bytes_eq(w, "double") or bytes_eq(w, "bool") or bytes_eq(w, "_Bool") {
+            base = w
+            pos += 1
+            saw_any = true
+            break
+        } else {
+            if not saw_any {
+                base = w
+                pos += 1
+                saw_any = true
+            }
+            break
+        }
+    }
+    if not saw_any { return false }
+
+    // Count pointer indirections
+    var ptrs: i32 = 0
+    while pos < tb.len {
+        if cimp_is_punct(src, tb, pos, b'*') {
+            ptrs += 1
+            pos += 1
+        } else if cimp_is_kw(src, tb, pos, "const") or cimp_is_kw(src, tb, pos, "restrict") {
+            pos += 1
+        } else {
+            break
+        }
+    }
+
+    // Resolve Pill base type
+    var pty: [u8] = "i32"
+    if base.len == 0 {
+        if long_cnt > 0 {
+            if is_unsigned { pty = "u64" } else { pty = "i64" }
+        } else if is_unsigned {
+            pty = "u32"
+        } else {
+            pty = "i32"
+        }
+    } else if bytes_eq(base, "void") {
+        if ptrs > 0 { pty = "u8" } else { pty = "void" }
+    } else if bytes_eq(base, "char") {
+        if is_unsigned { pty = "u8" } else if ptrs > 0 { pty = "u8" } else { pty = "i8" }
+    } else if bytes_eq(base, "short") {
+        if is_unsigned { pty = "u16" } else { pty = "i16" }
+    } else if bytes_eq(base, "int") {
+        if long_cnt > 0 {
+            if is_unsigned { pty = "u64" } else { pty = "i64" }
+        } else if is_unsigned {
+            pty = "u32"
+        } else {
+            pty = "i32"
+        }
+    } else if bytes_eq(base, "float") {
+        pty = "f32"
+    } else if bytes_eq(base, "double") {
+        pty = "f64"
+    } else if bytes_eq(base, "bool") or bytes_eq(base, "_Bool") {
+        pty = "bool"
+    } else if bytes_eq(base, "int8_t") { pty = "i8" }
+    else if bytes_eq(base, "uint8_t") { pty = "u8" }
+    else if bytes_eq(base, "int16_t") { pty = "i16" }
+    else if bytes_eq(base, "uint16_t") { pty = "u16" }
+    else if bytes_eq(base, "int32_t") { pty = "i32" }
+    else if bytes_eq(base, "uint32_t") or bytes_eq(base, "DWORD") { pty = "u32" }
+    else if bytes_eq(base, "int64_t") or bytes_eq(base, "intptr_t") or bytes_eq(base, "ssize_t") { pty = "i64" }
+    else if bytes_eq(base, "uint64_t") or bytes_eq(base, "uintptr_t") { pty = "u64" }
+    else if bytes_eq(base, "size_t") { pty = "usize" }
+    else {
+        // Check typedef table
+        var found = false
+        var ti: usize = 0
+        while ti < td_names.len {
+            if bytes_eq(td_names.ptr[ti], base) {
+                pty = td_types.ptr[ti]
+                found = true
+                break
+            }
+            ti += 1
+        }
+        if not found { pty = base }
+    }
+
+    var pi: i32 = 0
+    while pi < ptrs {
+        if is_const and pi == 0 { bytebuf_append(inout out, "*") }
+        else { bytebuf_append(inout out, "*mut ") }
+        pi += 1
+    }
+    bytebuf_append(inout out, pty)
+    return true
+}
+
+fn cimp_parse_int(s: [u8]) -> i64 {
+    if s.len == 0 { return 0 }
+    var neg = false
+    var i: usize = 0
+    if s[0] == b'-' { neg = true; i = 1 }
+    var v: i64 = 0
+    if i + 2 <= s.len and s[i] == b'0' and (s[i + 1] == b'x' or s[i + 1] == b'X') {
+        i += 2
+        while i < s.len {
+            let c = s[i]
+            if c >= b'0' and c <= b'9' { v = v * 16 + i64(c - b'0') }
+            else if c >= b'a' and c <= b'f' { v = v * 16 + i64(c - b'a' + 10) }
+            else if c >= b'A' and c <= b'F' { v = v * 16 + i64(c - b'A' + 10) }
+            else { break }
+            i += 1
+        }
+    } else {
+        while i < s.len and s[i] >= b'0' and s[i] <= b'9' {
+            v = v * 10 + i64(s[i] - b'0')
+            i += 1
+        }
+    }
+    if neg { return -v }
+    return v
+}
+
+fn cimp_emit_struct_body(
+    src: [u8],
+    tb: let CTokBuf,
+    pos: inout usize,
+    td_names: let ArgList,
+    td_types: let ArgList,
+    out: inout ByteBuf,
+) {
+    // Expects `{` already consumed; reads `T field;` until `}`
+    var first = true
+    while pos < tb.len and not cimp_is_punct(src, tb, pos, b'}') {
+        var fty = bytebuf_new(32)
+        if not cimp_parse_type(src, tb, inout pos, td_names, td_types, inout fty) {
+            mem_free(fty.ptr)
+            pos += 1
+            continue
+        }
+        if pos < tb.len and tb.ptr[pos].kind == 1 {
+            let fname = ctok_str(src, tb.ptr[pos])
+            pos += 1
+            if not first { bytebuf_append(inout out, ", ") }
+            bytebuf_append(inout out, fname)
+            bytebuf_append(inout out, ": ")
+            bytebuf_append(inout out, bytebuf_slice(fty))
+            first = false
+        }
+        mem_free(fty.ptr)
+        while pos < tb.len and not cimp_is_punct(src, tb, pos, b';') and not cimp_is_punct(src, tb, pos, b'}') {
+            pos += 1
+        }
+        if cimp_is_punct(src, tb, pos, b';') { pos += 1 }
+    }
+    if cimp_is_punct(src, tb, pos, b'}') { pos += 1 }
+}
+
+// Translate C99 header source `c_src` into Pill declarations.
+pub fn c_header_to_pill(c_src: [u8], dll_name: [u8]) -> ByteBuf {
+    var out = bytebuf_new(c_src.len + 256)
+    let tb = cimp_lex(c_src)
+    var td_names = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+    var td_types = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+
+    var pos: usize = 0
+    while pos < tb.len {
+        if cimp_is_punct(c_src, tb, pos, b';') { pos += 1; continue }
+
+        // Skip `extern "C" {` wrapper
+        if cimp_is_kw(c_src, tb, pos, "extern") {
+            pos += 1
+            if pos < tb.len and tb.ptr[pos].kind == 3 and c_src[usize(tb.ptr[pos].start)] == b'"' {
+                pos += 1
+                if cimp_is_punct(c_src, tb, pos, b'{') { pos += 1 }
+                continue
+            }
+        }
+        if cimp_is_punct(c_src, tb, pos, b'}') { pos += 1; continue }
+
+        // `typedef ...`
+        if cimp_is_kw(c_src, tb, pos, "typedef") {
+            pos += 1
+            if cimp_is_kw(c_src, tb, pos, "struct") {
+                pos += 1
+                var tag: [u8] = make_slice(0 as *mut u8, 0)
+                if pos < tb.len and tb.ptr[pos].kind == 1 {
+                    tag = ctok_str(c_src, tb.ptr[pos])
+                    pos += 1
+                }
+                if cimp_is_punct(c_src, tb, pos, b'{') {
+                    pos += 1
+                    var body = bytebuf_new(128)
+                    cimp_emit_struct_body(c_src, tb, inout pos, td_names, td_types, inout body)
+                    var alias = tag
+                    if pos < tb.len and tb.ptr[pos].kind == 1 {
+                        alias = ctok_str(c_src, tb.ptr[pos])
+                        pos += 1
+                    }
+                    if cimp_is_punct(c_src, tb, pos, b';') { pos += 1 }
+                    if alias.len > 0 {
+                        bytebuf_append(inout out, "pub struct ")
+                        bytebuf_append(inout out, alias)
+                        bytebuf_append(inout out, " { ")
+                        bytebuf_append(inout out, bytebuf_slice(body))
+                        bytebuf_append(inout out, " }\n")
+                    }
+                    mem_free(body.ptr)
+                    continue
+                }
+            }
+            var tbuf = bytebuf_new(32)
+            if cimp_parse_type(c_src, tb, inout pos, td_names, td_types, inout tbuf) {
+                if pos < tb.len and tb.ptr[pos].kind == 1 {
+                    let alias = ctok_str(c_src, tb.ptr[pos])
+                    pos += 1
+                    arglist_push(inout td_names, alias)
+                    arglist_push(inout td_types, bytebuf_slice(tbuf))
+                } else {
+                    mem_free(tbuf.ptr)
+                }
+            } else {
+                mem_free(tbuf.ptr)
+            }
+            while pos < tb.len and not cimp_is_punct(c_src, tb, pos, b';') { pos += 1 }
+            if cimp_is_punct(c_src, tb, pos, b';') { pos += 1 }
+            continue
+        }
+
+        // `struct Name { ... };`
+        if cimp_is_kw(c_src, tb, pos, "struct") and pos + 2 < tb.len and tb.ptr[pos + 1].kind == 1 and cimp_is_punct(c_src, tb, pos + 2, b'{') {
+            let sname = ctok_str(c_src, tb.ptr[pos + 1])
+            pos += 3
+            var body = bytebuf_new(128)
+            cimp_emit_struct_body(c_src, tb, inout pos, td_names, td_types, inout body)
+            if cimp_is_punct(c_src, tb, pos, b';') { pos += 1 }
+            bytebuf_append(inout out, "pub struct ")
+            bytebuf_append(inout out, sname)
+            bytebuf_append(inout out, " { ")
+            bytebuf_append(inout out, bytebuf_slice(body))
+            bytebuf_append(inout out, " }\n")
+            mem_free(body.ptr)
+            continue
+        }
+
+        // `enum [Name] { A = 0, B, ... };`
+        if cimp_is_kw(c_src, tb, pos, "enum") {
+            pos += 1
+            if pos < tb.len and tb.ptr[pos].kind == 1 { pos += 1 }
+            if cimp_is_punct(c_src, tb, pos, b'{') {
+                pos += 1
+                var next_val: i64 = 0
+                while pos < tb.len and not cimp_is_punct(c_src, tb, pos, b'}') {
+                    if tb.ptr[pos].kind == 1 {
+                        let ename = ctok_str(c_src, tb.ptr[pos])
+                        pos += 1
+                        if cimp_is_punct(c_src, tb, pos, b'=') {
+                            pos += 1
+                            var neg = false
+                            if cimp_is_punct(c_src, tb, pos, b'-') { neg = true; pos += 1 }
+                            if pos < tb.len and tb.ptr[pos].kind == 2 {
+                                next_val = cimp_parse_int(ctok_str(c_src, tb.ptr[pos]))
+                                if neg { next_val = -next_val }
+                                pos += 1
+                            }
+                        }
+                        bytebuf_append(inout out, "pub fn ")
+                        bytebuf_append(inout out, ename)
+                        bytebuf_append(inout out, "() -> i32 { return ")
+                        bytebuf_append_i64(inout out, next_val)
+                        bytebuf_append(inout out, " }\n")
+                        next_val += 1
+                    } else {
+                        pos += 1
+                    }
+                    if cimp_is_punct(c_src, tb, pos, b',') { pos += 1 }
+                }
+                if cimp_is_punct(c_src, tb, pos, b'}') { pos += 1 }
+            }
+            if cimp_is_punct(c_src, tb, pos, b';') { pos += 1 }
+            continue
+        }
+
+        // Function prototype: `RetTy name(T1 a1, T2 a2, ...);`
+        var rty = bytebuf_new(32)
+        if not cimp_parse_type(c_src, tb, inout pos, td_names, td_types, inout rty) {
+            mem_free(rty.ptr)
+            pos += 1
+            continue
+        }
+        if pos + 1 < tb.len and tb.ptr[pos].kind == 1 and cimp_is_punct(c_src, tb, pos + 1, b'(') {
+            let fname = ctok_str(c_src, tb.ptr[pos])
+            pos += 2
+            var pbuf = bytebuf_new(128)
+            var pidx: i64 = 0
+            while pos < tb.len and not cimp_is_punct(c_src, tb, pos, b')') {
+                // Handle single `void` parameter list
+                if pidx == 0 and cimp_is_kw(c_src, tb, pos, "void") and cimp_is_punct(c_src, tb, pos + 1, b')') {
+                    pos += 1
+                    break
+                }
+                var pty = bytebuf_new(32)
+                if not cimp_parse_type(c_src, tb, inout pos, td_names, td_types, inout pty) {
+                    mem_free(pty.ptr)
+                    pos += 1
+                    continue
+                }
+                var pname: [u8] = make_slice(0 as *mut u8, 0)
+                if pos < tb.len and tb.ptr[pos].kind == 1 {
+                    pname = ctok_str(c_src, tb.ptr[pos])
+                    pos += 1
+                }
+                if pidx > 0 { bytebuf_append(inout pbuf, ", ") }
+                if pname.len > 0 {
+                    bytebuf_append(inout pbuf, pname)
+                } else {
+                    bytebuf_append(inout pbuf, "_p")
+                    bytebuf_append_i64(inout pbuf, pidx)
+                }
+                bytebuf_append(inout pbuf, ": ")
+                bytebuf_append(inout pbuf, bytebuf_slice(pty))
+                mem_free(pty.ptr)
+                pidx += 1
+                if cimp_is_punct(c_src, tb, pos, b',') { pos += 1 }
+            }
+            if cimp_is_punct(c_src, tb, pos, b')') { pos += 1 }
+            if cimp_is_punct(c_src, tb, pos, b';') { pos += 1 }
+
+            bytebuf_append(inout out, "extern \"C\" ")
+            if dll_name.len > 0 {
+                bytebuf_append(inout out, "from \"")
+                bytebuf_append(inout out, dll_name)
+                bytebuf_append(inout out, "\" ")
+            }
+            bytebuf_append(inout out, "fn ")
+            bytebuf_append(inout out, fname)
+            bytebuf_append(inout out, "(")
+            bytebuf_append(inout out, bytebuf_slice(pbuf))
+            bytebuf_append(inout out, ")")
+            let rts = bytebuf_slice(rty)
+            if not bytes_eq(rts, "void") {
+                bytebuf_append(inout out, " -> ")
+                bytebuf_append(inout out, rts)
+            }
+            bytebuf_push(inout out, b'\n')
+            mem_free(pbuf.ptr)
+        } else {
+            while pos < tb.len and not cimp_is_punct(c_src, tb, pos, b';') { pos += 1 }
+            if cimp_is_punct(c_src, tb, pos, b';') { pos += 1 }
+        }
+        mem_free(rty.ptr)
+    }
+
+    mem_free(tb.ptr as *mut u8)
+    mem_free(td_names.ptr as *mut u8)
+    mem_free(td_types.ptr as *mut u8)
+    return out
+}

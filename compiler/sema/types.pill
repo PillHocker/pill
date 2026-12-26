@@ -1760,9 +1760,26 @@ fn check_stmt(env: inout TypeEnv, ar: inout AstArena, sid: i32, diag: inout Diag
         let iter_n = ar.ptr[usize(s.a)]
         var elem_ty = TID_USIZE()
         if iter_n.kind == NK_RANGE() {
-            let st = check_expr(inout env, inout ar, iter_n.a, TID_USIZE(), inout diag)
-            let _et = check_expr(inout env, inout ar, iter_n.b, st, inout diag)
-            elem_ty = st
+            let a_is_lit = ar.ptr[usize(iter_n.a)].kind == NK_INT()
+            let b_is_lit = ar.ptr[usize(iter_n.b)].kind == NK_INT()
+            if a_is_lit and not b_is_lit {
+                let et = check_expr(inout env, inout ar, iter_n.b, -1, inout diag)
+                let _st = check_expr(inout env, inout ar, iter_n.a, et, inout diag)
+                elem_ty = et
+            } else if a_is_lit and b_is_lit {
+                let st = check_expr(inout env, inout ar, iter_n.a, TID_USIZE(), inout diag)
+                let _et = check_expr(inout env, inout ar, iter_n.b, st, inout diag)
+                elem_ty = st
+            } else {
+                let st = check_expr(inout env, inout ar, iter_n.a, -1, inout diag)
+                let _et = check_expr(inout env, inout ar, iter_n.b, st, inout diag)
+                elem_ty = st
+            }
+            if elem_ty != TID_ERROR() and env.types[usize(elem_ty)].kind != TY_INT() {
+                diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "for-in range bounds must be integers")
+                elem_ty = TID_ERROR()
+            }
+            ar.ptr[usize(s.a)].ty_id = elem_ty
         } else {
             let it = check_expr(inout env, inout ar, s.a, -1, inout diag)
             if it != TID_ERROR() and env.types[usize(it)].kind != TY_SLICE() {

@@ -1,0 +1,25 @@
+// stdlib/net/tcp.pill — Zero-dependency Winsock2 TCP helpers for Windows PE32+
+// Automatically swapped for stdlib/net/tcp_linux.pill when building with --target=linux.
+
+extern "C" from "ws2_32.dll" fn WSAStartup(wVersionRequested: u16, lpWSAData: *mut u8) -> i32
+extern "C" from "ws2_32.dll" fn WSACleanup() -> i32
+extern "C" from "ws2_32.dll" fn socket(af: i32, sock_type: i32, protocol: i32) -> i64
+extern "C" from "ws2_32.dll" fn closesocket(s: i64) -> i32
+
+pub fn net_htons(v: u16) -> u16 {
+    let x = u32(v)
+    return u16(((x & 0xFF) << 8) | ((x >> 8) & 0xFF))
+}
+
+pub fn net_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    return u32(a) | (u32(b) << 8) | (u32(c) << 16) | (u32(d) << 24)
+}
+
+pub fn tcp_socket_open() -> i64 {
+    // AF_INET = 2, SOCK_STREAM = 1, IPPROTO_TCP = 6
+    return socket(2, 1, 6)
+}
+
+pub fn tcp_socket_close(s: i64) -> i32 {
+    return closesocket(s)
+}

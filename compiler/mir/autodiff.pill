@@ -1,0 +1,191 @@
+// compiler/mir/autodiff.pill — Compile-time Reverse-Mode Automatic Differentiation on SSA MIR
+// Synthesizes exact reverse-mode adjoint functions (`grad_<fn>`) for pure `f64` functions marked `@grad`.
+// Zero dynamic tape; output is standard SSA MIR optimized by SROA, LICM, FMA3, and XMM regalloc.
+
+// Synthesize `grad_<name>(p0: f64, ..., pn: f64, out_grad: *mut f64)` for every `@grad` function
+// in `m` that has a single-block straight-line `f64` body.
+// Called right after MIR lowering (before backend emission) when `@grad` functions exist.
+pub fn mir_synthesize_autodiff(m: inout MirModule, env: let TypeEnv, ar: let AstArena) {
+    let orig_n = m.funcs_len
+    var fi: usize = 0
+    while fi < orig_n {
+        let fname = m.funcs[fi].name
+        let fidx = ty_find_fn(env, fname)
+        var is_grad = false
+        if fidx >= 0 and env.funcs[usize(fidx)].decl_id > 0 {
+            if (ar.ptr[usize(env.funcs[usize(fidx)].decl_id)].pad & 8192) != 0 {
+                is_grad = true
+            }
+        }
+        if not is_grad or m.funcs[fi].ret_ty != TID_F64() or m.funcs[fi].blocks_count != 1 {
+            fi += 1
+            continue
+        }
+
+        // Look up target `grad_<fname>` declaration in TypeEnv (if user declared `extern` or stub, or emit new MIR fn)
+        var gname_buf = bytebuf_new(fname.len + 6)
+        bytebuf_append(inout gname_buf, "grad_")
+        bytebuf_append(inout gname_buf, fname)
+        let gname = bytebuf_slice(gname_buf)
+
+        // Collect all live instructions in bb0 of primal function
+        let fe = m.funcs[fi]
+        let nv = fe.next_val
+        if nv <= 0 or nv > 1024 { fi += 1; continue }
+
+        var inst_list = intpool_new(64)
+        var n_params: i32 = 0
+        var ret_val: i32 = -1
+        var cur = m.blocks[usize(fe.blocks_start)].insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            if ins.dead == 0 {
+                intpool_push(inout inst_list, cur)
+                if ins.op == MOP_BLOCK_PARAM() and ins.a + 1 > n_params { n_params = ins.a + 1 }
+                if ins.op == MOP_RET() { ret_val = ins.a }
+            }
+            cur = ins.pad
+        }
+        if ret_val < 0 or n_params <= 0 {
+            mem_free(inst_list.ptr as *mut u8)
+            fi += 1
+            continue
+        }
+
+        // Create new MIR function `grad_<fname>(p0..p{n-1}: f64, out_grad: *mut f64) -> void`
+        let gfi = mir_add_func(inout m, gname, TID_VOID(), n_params + 1)
+        let gblk = mir_add_block(inout m, gfi)
+
+        // Map primal vreg -> forward vreg in gfi, and primal vreg -> adjoint vreg in gfi
+        let fwd = mem_alloc(usize(nv) * 4) as *mut i32
+        let adj = mem_alloc(usize(nv) * 4) as *mut i32
+        var z: usize = 0
+        while z < usize(nv) { fwd[z] = -1; adj[z] = -1; z += 1 }
+
+        // Forward pass: clone primal params & pure f64 instructions
+        var param_v = intpool_new(usize(n_params))
+        var pi: i32 = 0
+        while pi < n_params { intpool_push(inout param_v, -1); pi += 1 }
+
+        var ii: usize = 0
+        while ii < inst_list.len {
+            let ins = m.insts[usize(inst_list.ptr[ii])]
+            let op = ins.op
+            if op == MOP_BLOCK_PARAM() {
+                let d = mir_fresh_val(inout m, gfi)
+                let _e = mir_emit(inout m, gblk, MirInst {
+                    op: MOP_BLOCK_PARAM(), dst: d, ty_id: ins.ty_id, a: ins.a, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                })
+                fwd[usize(ins.dst)] = d
+                if ins.a >= 0 and ins.a < n_params { param_v.ptr[usize(ins.a)] = ins.dst }
+            } else if op == MOP_CONST() {
+                let d = mir_emit_const(inout m, gfi, gblk, ins.ty_id, ins.int_val)
+                fwd[usize(ins.dst)] = d
+            } else if op == MOP_COPY() {
+                let d = mir_fresh_val(inout m, gfi)
+                let _e = mir_emit(inout m, gblk, MirInst {
+                    op: MOP_COPY(), dst: d, ty_id: ins.ty_id, a: fwd[usize(ins.a)], b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                })
+                fwd[usize(ins.dst)] = d
+            } else if op == MOP_NEG() {
+                let d = mir_fresh_val(inout m, gfi)
+                let _e = mir_emit(inout m, gblk, MirInst {
+                    op: MOP_NEG(), dst: d, ty_id: ins.ty_id, a: fwd[usize(ins.a)], b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                })
+                fwd[usize(ins.dst)] = d
+            } else if op == MOP_ADD() or op == MOP_SUB() or op == MOP_MUL() or op == MOP_DIV() {
+                let d = mir_emit_bin(inout m, gfi, gblk, op, ins.ty_id, fwd[usize(ins.a)], fwd[usize(ins.b)])
+                fwd[usize(ins.dst)] = d
+            }
+            ii += 1
+        }
+        // Extra parameter `out_grad: *mut f64` at index `n_params`
+        let out_ptr = mir_fresh_val(inout m, gfi)
+        let _ep = mir_emit(inout m, gblk, MirInst {
+            op: MOP_BLOCK_PARAM(), dst: out_ptr, ty_id: TID_USIZE(), a: n_params, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+        })
+
+        // Seed output adjoint: adj[ret_val] = 1.0 (IEEE-754 f64 1.0 = 0x3FF0000000000000)
+        let one_f64 = mir_emit_const(inout m, gfi, gblk, TID_F64(), 0x3FF0000000000000)
+        let zero_f64 = mir_emit_const(inout m, gfi, gblk, TID_F64(), 0)
+        adj[usize(ret_val)] = one_f64
+
+        // Reverse pass: walk instructions backwards and accumulate adjoints
+        var ri: isize = isize(inst_list.len) - 1
+        while ri >= 0 {
+            let ins = m.insts[usize(inst_list.ptr[usize(ri)])]
+            let op = ins.op
+            if ins.dst >= 0 and adj[usize(ins.dst)] >= 0 {
+                let da = adj[usize(ins.dst)]
+                if op == MOP_COPY() {
+                    if adj[usize(ins.a)] < 0 { adj[usize(ins.a)] = da }
+                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.a)], da) }
+                } else if op == MOP_NEG() {
+                    let nd = mir_fresh_val(inout m, gfi)
+                    let _en = mir_emit(inout m, gblk, MirInst {
+                        op: MOP_NEG(), dst: nd, ty_id: TID_F64(), a: da, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                    })
+                    if adj[usize(ins.a)] < 0 { adj[usize(ins.a)] = nd }
+                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.a)], nd) }
+                } else if op == MOP_ADD() {
+                    // d(a+b): adj[a] += da, adj[b] += da
+                    if adj[usize(ins.a)] < 0 { adj[usize(ins.a)] = da }
+                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.a)], da) }
+                    if adj[usize(ins.b)] < 0 { adj[usize(ins.b)] = da }
+                    else { adj[usize(ins.b)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.b)], da) }
+                } else if op == MOP_SUB() {
+                    // d(a-b): adj[a] += da, adj[b] -= da
+                    if adj[usize(ins.a)] < 0 { adj[usize(ins.a)] = da }
+                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.a)], da) }
+                    let nd = mir_fresh_val(inout m, gfi)
+                    let _en = mir_emit(inout m, gblk, MirInst {
+                        op: MOP_NEG(), dst: nd, ty_id: TID_F64(), a: da, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                    })
+                    if adj[usize(ins.b)] < 0 { adj[usize(ins.b)] = nd }
+                    else { adj[usize(ins.b)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.b)], nd) }
+                } else if op == MOP_MUL() {
+                    // d(a*b): adj[a] += da * b, adj[b] += da * a
+                    let ca = mir_emit_bin(inout m, gfi, gblk, MOP_MUL(), TID_F64(), da, fwd[usize(ins.b)])
+                    if adj[usize(ins.a)] < 0 { adj[usize(ins.a)] = ca }
+                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.a)], ca) }
+                    let cb = mir_emit_bin(inout m, gfi, gblk, MOP_MUL(), TID_F64(), da, fwd[usize(ins.a)])
+                    if adj[usize(ins.b)] < 0 { adj[usize(ins.b)] = cb }
+                    else { adj[usize(ins.b)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.b)], cb) }
+                } else if op == MOP_DIV() {
+                    // d(a/b): adj[a] += da / b, adj[b] -= da * a / (b * b)
+                    let ca = mir_emit_bin(inout m, gfi, gblk, MOP_DIV(), TID_F64(), da, fwd[usize(ins.b)])
+                    if adj[usize(ins.a)] < 0 { adj[usize(ins.a)] = ca }
+                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.a)], ca) }
+                    let bb = mir_emit_bin(inout m, gfi, gblk, MOP_MUL(), TID_F64(), fwd[usize(ins.b)], fwd[usize(ins.b)])
+                    let num = mir_emit_bin(inout m, gfi, gblk, MOP_MUL(), TID_F64(), da, fwd[usize(ins.a)])
+                    let q = mir_emit_bin(inout m, gfi, gblk, MOP_DIV(), TID_F64(), num, bb)
+                    let neg_q = mir_fresh_val(inout m, gfi)
+                    let _en = mir_emit(inout m, gblk, MirInst {
+                        op: MOP_NEG(), dst: neg_q, ty_id: TID_F64(), a: q, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                    })
+                    if adj[usize(ins.b)] < 0 { adj[usize(ins.b)] = neg_q }
+                    else { adj[usize(ins.b)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.b)], neg_q) }
+                }
+            }
+            ri -= 1
+        }
+
+        // Store gradients out_grad[pi] = adj[param_v[pi]]
+        pi = 0
+        while pi < n_params {
+            var gv = zero_f64
+            let pv = param_v.ptr[usize(pi)]
+            if pv >= 0 and adj[usize(pv)] >= 0 { gv = adj[usize(pv)] }
+            let slot_p = mir_emit_gep_const(inout m, gfi, gblk, out_ptr, pi * 8, TID_USIZE())
+            mir_emit_store(inout m, gblk, slot_p, gv, TID_F64())
+            pi += 1
+        }
+        mir_emit_ret(inout m, gblk, -1, TID_VOID())
+
+        mem_free(param_v.ptr as *mut u8)
+        mem_free(fwd as *mut u8)
+        mem_free(adj as *mut u8)
+        mem_free(inst_list.ptr as *mut u8)
+        fi += 1
+    }
+}

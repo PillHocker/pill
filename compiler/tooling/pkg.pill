@@ -1,0 +1,337 @@
+// compiler/tooling/pkg.pill — Pure-Pill SHA-256 and deterministic `pillc pkg` manager
+// Supports: `pillc pkg init [name]`, `pillc pkg lock [pill.toml]`, `pillc pkg check [pill.toml]`
+
+// ---------- Pure-Pill SHA-256 (FIPS 180-4) ----------
+// Used by both `pillc pkg` lockfile hashing and Mach-O LC_CODE_SIGNATURE page hashes.
+
+fn sha256_rotr(x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32 - n))
+}
+
+fn sha256_k(i: i32) -> u32 {
+    if i == 0 { return 0x428a2f98 } if i == 1 { return 0x71374491 } if i == 2 { return 0xb5c0fbcf } if i == 3 { return 0xe9b5dba5 }
+    if i == 4 { return 0x3956c25b } if i == 5 { return 0x59f111f1 } if i == 6 { return 0x923f82a4 } if i == 7 { return 0xab1c5ed5 }
+    if i == 8 { return 0xd807aa98 } if i == 9 { return 0x12835b01 } if i == 10 { return 0x243185be } if i == 11 { return 0x550c7dc3 }
+    if i == 12 { return 0x72be5d74 } if i == 13 { return 0x80deb1fe } if i == 14 { return 0x9bdc06a7 } if i == 15 { return 0xc19bf174 }
+    if i == 16 { return 0xe49b69c1 } if i == 17 { return 0xefbe4786 } if i == 18 { return 0x0fc19dc6 } if i == 19 { return 0x240ca1cc }
+    if i == 20 { return 0x2de92c6f } if i == 21 { return 0x4a7484aa } if i == 22 { return 0x5cb0a9dc } if i == 23 { return 0x76f988da }
+    if i == 24 { return 0x983e5152 } if i == 25 { return 0xa831c66d } if i == 26 { return 0xb00327c8 } if i == 27 { return 0xbf597fc7 }
+    if i == 28 { return 0xc6e00bf3 } if i == 29 { return 0xd5a79147 } if i == 30 { return 0x06ca6351 } if i == 31 { return 0x14292967 }
+    if i == 32 { return 0x27b70a85 } if i == 33 { return 0x2e1b2138 } if i == 34 { return 0x4d2c6dfc } if i == 35 { return 0x53380d13 }
+    if i == 36 { return 0x650a7354 } if i == 37 { return 0x766a0abb } if i == 38 { return 0x81c2c92e } if i == 39 { return 0x92722c85 }
+    if i == 40 { return 0xa2bfe8a1 } if i == 41 { return 0xa81a664b } if i == 42 { return 0xc24b8b70 } if i == 43 { return 0xc76c51a3 }
+    if i == 44 { return 0xd192e819 } if i == 45 { return 0xd6990624 } if i == 46 { return 0xf40e3585 } if i == 47 { return 0x106aa070 }
+    if i == 48 { return 0x19a4c116 } if i == 49 { return 0x1e376c08 } if i == 50 { return 0x2748774c } if i == 51 { return 0x34b0bcb5 }
+    if i == 52 { return 0x391c0cb3 } if i == 53 { return 0x4ed8aa4a } if i == 54 { return 0x5b9cca4f } if i == 55 { return 0x682e6ff3 }
+    if i == 56 { return 0x748f82ee } if i == 57 { return 0x78a5636f } if i == 58 { return 0x84c87814 } if i == 59 { return 0x8cc70208 }
+    if i == 60 { return 0x90befffa } if i == 61 { return 0xa4506ceb } if i == 62 { return 0xbef9a3f7 }
+    return 0xc67178f2
+}
+
+// Compute SHA-256 digest of `data` into 32-byte `out`.
+pub fn sha256_raw(data: [u8], out: *mut u8) {
+    var h0: u32 = 0x6a09e667
+    var h1: u32 = 0xbb67ae85
+    var h2: u32 = 0x3c6ef372
+    var h3: u32 = 0xa54ff53a
+    var h4: u32 = 0x510e527f
+    var h5: u32 = 0x9b05688c
+    var h6: u32 = 0x1f83d9ab
+    var h7: u32 = 0x5be0cd19
+
+    // Pad message: data + 0x80 + zeros + 64-bit big-endian bit length -> multiple of 64 bytes
+    let n = data.len
+    let rem = (n + 9) % 64
+    var pad_len = n + 9
+    if rem != 0 { pad_len = pad_len + (64 - rem) }
+    let buf = mem_alloc(pad_len)
+    if n > 0 { mem_copy(buf, data.ptr, n) }
+    buf[n] = 0x80
+    let bit_len = u64(n) * 8
+    var bi: usize = 0
+    while bi < 8 {
+        buf[pad_len - 1 - bi] = u8((bit_len >> u64(bi * 8)) & 0xFF)
+        bi += 1
+    }
+
+    let w = mem_alloc(256) as *mut u32
+    var off: usize = 0
+    while off < pad_len {
+        var i: i32 = 0
+        while i < 16 {
+            let p = off + usize(i) * 4
+            w[usize(i)] = (u32(buf[p]) << 24) | (u32(buf[p + 1]) << 16) | (u32(buf[p + 2]) << 8) | u32(buf[p + 3])
+            i += 1
+        }
+        while i < 64 {
+            let w15 = w[usize(i - 15)]
+            let w2 = w[usize(i - 2)]
+            let s0 = sha256_rotr(w15, 7) ^ sha256_rotr(w15, 18) ^ (w15 >> 3)
+            let s1 = sha256_rotr(w2, 17) ^ sha256_rotr(w2, 19) ^ (w2 >> 10)
+            w[usize(i)] = w[usize(i - 16)] + s0 + w[usize(i - 7)] + s1
+            i += 1
+        }
+
+        var a = h0
+        var b = h1
+        var c = h2
+        var d = h3
+        var e = h4
+        var f = h5
+        var g = h6
+        var hh = h7
+        i = 0
+        while i < 64 {
+            let S1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25)
+            let ch = (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
+            let t1 = hh + S1 + ch + sha256_k(i) + w[usize(i)]
+            let S0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = S0 + maj
+            hh = g
+            g = f
+            f = e
+            e = d + t1
+            d = c
+            c = b
+            b = a
+            a = t1 + t2
+            i += 1
+        }
+        h0 = h0 + a
+        h1 = h1 + b
+        h2 = h2 + c
+        h3 = h3 + d
+        h4 = h4 + e
+        h5 = h5 + f
+        h6 = h6 + g
+        h7 = h7 + hh
+        off += 64
+    }
+    mem_free(w as *mut u8)
+    mem_free(buf)
+
+    let hs = mem_alloc(32) as *mut u32
+    hs[0] = h0; hs[1] = h1; hs[2] = h2; hs[3] = h3
+    hs[4] = h4; hs[5] = h5; hs[6] = h6; hs[7] = h7
+    var hi: usize = 0
+    while hi < 8 {
+        let v = hs[hi]
+        out[hi * 4 + 0] = u8((v >> 24) & 0xFF)
+        out[hi * 4 + 1] = u8((v >> 16) & 0xFF)
+        out[hi * 4 + 2] = u8((v >> 8) & 0xFF)
+        out[hi * 4 + 3] = u8(v & 0xFF)
+        hi += 1
+    }
+    mem_free(hs as *mut u8)
+}
+
+pub fn sha256_hex(data: [u8]) -> ByteBuf {
+    let raw = mem_alloc(32)
+    sha256_raw(data, raw)
+    var hex = bytebuf_new(65)
+    var i: usize = 0
+    while i < 32 {
+        let b = raw[i]
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        if hi < 10 { bytebuf_push(inout hex, b'0' + hi) } else { bytebuf_push(inout hex, b'a' + (hi - 10)) }
+        if lo < 10 { bytebuf_push(inout hex, b'0' + lo) } else { bytebuf_push(inout hex, b'a' + (lo - 10)) }
+        i += 1
+    }
+    mem_free(raw)
+    return hex
+}
+
+// ---------- Minimal `pill.toml` / `pill.lock` package manager ----------
+
+fn pkg_trim(s: [u8]) -> [u8] {
+    var a: usize = 0
+    var b = s.len
+    while a < b and (s[a] == b' ' or s[a] == b'\t' or s[a] == b'\r' or s[a] == b'\n') { a += 1 }
+    while b > a and (s[b - 1] == b' ' or s[b - 1] == b'\t' or s[b - 1] == b'\r' or s[b - 1] == b'\n') { b -= 1 }
+    return s[a..b]
+}
+
+fn pkg_unquote(s: [u8]) -> [u8] {
+    let t = pkg_trim(s)
+    if t.len >= 2 and t[0] == b'"' and t[t.len - 1] == b'"' {
+        return t[1..(t.len - 1)]
+    }
+    return t
+}
+
+fn pkg_build_lock_content(manifest_path: [u8], manifest_data: [u8], out_ok: inout bool) -> ByteBuf {
+    var lock = bytebuf_new(512)
+    let dir = path_dirname(manifest_path)
+    var mhex = sha256_hex(manifest_data)
+    bytebuf_append(inout lock, "# pill.lock — generated by pillc pkg\n")
+    bytebuf_append(inout lock, "manifest_sha256 = \"")
+    bytebuf_append(inout lock, bytebuf_slice(mhex))
+    bytebuf_append(inout lock, "\"\n")
+    mem_free(mhex.ptr)
+
+    var sec: i32 = 0 // 0=root, 1=package, 2=dependencies
+    var pos: usize = 0
+    out_ok = true
+    while pos < manifest_data.len {
+        let line_start = pos
+        while pos < manifest_data.len and manifest_data[pos] != b'\n' { pos += 1 }
+        let line = pkg_trim(manifest_data[line_start..pos])
+        if pos < manifest_data.len { pos += 1 }
+        if line.len == 0 or line[0] == b'#' { continue }
+        if line[0] == b'[' and line[line.len - 1] == b']' {
+            let sname = pkg_trim(line[1..(line.len - 1)])
+            if bytes_eq(sname, "package") { sec = 1 }
+            else if bytes_eq(sname, "dependencies") { sec = 2 }
+            else { sec = 0 }
+            continue
+        }
+        // Find '='
+        var eq: isize = -1
+        var ei: usize = 0
+        while ei < line.len {
+            if line[ei] == b'=' { eq = isize(ei); break }
+            ei += 1
+        }
+        if eq <= 0 { continue }
+        let key = pkg_trim(line[0..usize(eq)])
+        let val = pkg_trim(line[(usize(eq) + 1)..line.len])
+        if sec == 1 and (bytes_eq(key, "name") or bytes_eq(key, "version")) {
+            bytebuf_append(inout lock, key)
+            bytebuf_append(inout lock, " = \"")
+            bytebuf_append(inout lock, pkg_unquote(val))
+            bytebuf_append(inout lock, "\"\n")
+        } else if sec == 2 {
+            // Dependency entry: `foo = "path/to/foo.pill"` or `foo = { path = "..." }`
+            var dep_path = pkg_unquote(val)
+            if val.len >= 2 and val[0] == b'{' {
+                // Extract `path = "..."` inside inline table
+                var kpos: isize = -1
+                var wi: usize = 0
+                while wi + 4 < val.len {
+                    if bytes_eq(val[wi..(wi + 4)], "path") {
+                        var p2 = wi + 4
+                        while p2 < val.len and (val[p2] == b' ' or val[p2] == b'=') { p2 += 1 }
+                        if p2 < val.len and val[p2] == b'"' {
+                            p2 += 1
+                            let s0 = p2
+                            while p2 < val.len and val[p2] != b'"' { p2 += 1 }
+                            dep_path = val[s0..p2]
+                            kpos = isize(s0)
+                            break
+                        }
+                    }
+                    wi += 1
+                }
+                if kpos < 0 { dep_path = val }
+            }
+            var full_p = bytebuf_new(dir.len + dep_path.len + 4)
+            bytebuf_append(inout full_p, dir)
+            bytebuf_push(inout full_p, b'/')
+            bytebuf_append(inout full_p, dep_path)
+            let dfd = read_file_all(bytebuf_slice(full_p))
+            bytebuf_append(inout lock, "\n[[dependency]]\nname = \"")
+            bytebuf_append(inout lock, key)
+            bytebuf_append(inout lock, "\"\nsource = \"")
+            bytebuf_append(inout lock, dep_path)
+            bytebuf_append(inout lock, "\"\n")
+            if dfd.ok {
+                var dhex = sha256_hex(dfd.data)
+                bytebuf_append(inout lock, "sha256 = \"")
+                bytebuf_append(inout lock, bytebuf_slice(dhex))
+                bytebuf_append(inout lock, "\"\n")
+                mem_free(dhex.ptr)
+                mem_free(dfd.data.ptr)
+            } else {
+                bytebuf_append(inout lock, "sha256 = \"unfetched\"\n")
+            }
+            mem_free(full_p.ptr)
+        }
+    }
+    return lock
+}
+
+pub fn run_pkg_cli(args: ArgList) -> i32 {
+    if args.len < 3 {
+        err_str("usage: pillc pkg <init|lock|check> [path]\n")
+        return 2
+    }
+    let sub = args.ptr[2]
+    if bytes_eq(sub, "init") {
+        var pkg_name = "my-app"
+        if args.len >= 4 { pkg_name = args.ptr[3] }
+        var toml = bytebuf_new(256)
+        bytebuf_append(inout toml, "[package]\nname = \"")
+        bytebuf_append(inout toml, pkg_name)
+        bytebuf_append(inout toml, "\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\n[build]\ndefault_target = \"native\"\n")
+        let s = bytebuf_slice(toml)
+        if not write_file_all("pill.toml", s.ptr, s.len) {
+            mem_free(toml.ptr)
+            err_str("error: failed to write pill.toml\n")
+            return 1
+        }
+        mem_free(toml.ptr)
+        out_str("created pill.toml\n")
+        return 0
+    }
+    var mpath = "pill.toml"
+    if args.len >= 4 { mpath = args.ptr[3] }
+    let mfd = read_file_all(mpath)
+    if not mfd.ok {
+        err_str("error: failed to read ")
+        err_str(mpath)
+        err_str("\n")
+        return 1
+    }
+    let dir = path_dirname(mpath)
+    var lpath_buf = bytebuf_new(dir.len + 16)
+    bytebuf_append(inout lpath_buf, dir)
+    bytebuf_append(inout lpath_buf, "/pill.lock")
+    let lpath = bytebuf_slice(lpath_buf)
+
+    var ok = true
+    var lock = pkg_build_lock_content(mpath, mfd.data, inout ok)
+    mem_free(mfd.data.ptr)
+
+    if bytes_eq(sub, "lock") {
+        let ls = bytebuf_slice(lock)
+        if not write_file_all(lpath, ls.ptr, ls.len) {
+            mem_free(lock.ptr)
+            mem_free(lpath_buf.ptr)
+            err_str("error: failed to write pill.lock\n")
+            return 1
+        }
+        out_str("wrote ")
+        out_str(lpath)
+        out_str("\n")
+        mem_free(lock.ptr)
+        mem_free(lpath_buf.ptr)
+        return 0
+    }
+    if bytes_eq(sub, "check") {
+        let cur_fd = read_file_all(lpath)
+        if not cur_fd.ok {
+            err_str("error: missing ")
+            err_str(lpath)
+            err_str(" (run `pillc pkg lock`)\n")
+            mem_free(lock.ptr)
+            mem_free(lpath_buf.ptr)
+            return 1
+        }
+        let matches = bytes_eq(cur_fd.data, bytebuf_slice(lock))
+        mem_free(cur_fd.data.ptr)
+        mem_free(lock.ptr)
+        mem_free(lpath_buf.ptr)
+        if not matches {
+            err_str("error: pill.lock is out of date\n")
+            return 1
+        }
+        out_str("pill.lock ok\n")
+        return 0
+    }
+    mem_free(lock.ptr)
+    mem_free(lpath_buf.ptr)
+    err_str("unknown pkg subcommand\n")
+    return 2
+}

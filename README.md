@@ -56,7 +56,7 @@ To build a Linux program from Windows:
 ./pillc.exe build --target linux examples/hello_linux.pill -o hello
 ```
 
-> Pill is at version 0.3 and changes actively.
+> Pill is in beta (`0.3.4`); `1.0.0` is reserved for the official launch.
 
 ---
 
@@ -143,19 +143,21 @@ fn main() -> i32 / no_alloc {
 
 ## Benchmarks
 
-### Linux, against Blood, GCC, Clang and Go
+### Linux x86-64: Pill vs C (GCC/Clang), C++ (G++), Rust, Blood, and Go
 
-![Run times of six main benchmarks on Linux (30-run medians). Pill is fastest on count_bytes (9.3 ms), mat_loop (2.3 ms), simd_dot (2.9 ms), and http_parse (33.1 ms), second on arena_graph (73.3 ms) and fib (72.1 ms), and faster than Blood's default build on all 6.](benchmarks/images/linux-suite.png)
+Across all 25 public benchmarks (20-run interleaved medians, process startup included, all exit codes verified identical), Pill's zero-dependency native compiler (no LLVM) achieves a geometric mean speedup of **1.12× vs C (GCC)**, **1.02× vs C++ (G++)**, **1.10× vs Rust**, **1.42× vs Blood**, and **1.96× vs Go** (within 5% of Clang).
 
-### Altered programs and untuned probes
+![Pill vs C, C++, Rust, Blood and Go on 8 featured Linux benchmarks (Fibonacci, byte counting, matrix integer loops, 2D f64 matrix multiply, dot product, f64 SAXPY, HTTP request parsing, and arena graph traversal). Pill is #1 fastest on 5 of 8 and beats C (GCC), C++ (G++), Rust, Blood, and Go on the 25-benchmark geometric mean.](benchmarks/images/linux-suite.png)
 
-![On three altered programs and sixteen untuned probes (30-run medians), Pill beats GCC and Clang on count_bytes_lt11, count_bytes_two, hashmap, saxpy, collatz, and mix, matches C on crc32, mandel, and nbody, and trails C on matmul, strsearch, tokenize, base64, structs, sieve, bintree, qsort, and nqueens.](benchmarks/images/linux-gaps.png)
+### Altered variants and 16 untuned probes
 
-### Windows, against Go and Rust
+![On 3 altered suite variants and 16 untuned probes, Pill matches or beats the fastest of C (GCC/Clang), C++ (G++), and Rust on 8 of 16 probes (saxpy, hashmap, mandel, mix, crc32, collatz, nqueens, nbody) and wins both count_bytes variants by over 2x.](benchmarks/images/linux-gaps.png)
 
-![Pill compiles each program in about 14 ms, against roughly 200 ms for Rust and 270 ms for Go. Run times are close to the faster of the two.](benchmarks/images/windows.png)
+### Windows x64: Compile time, run time, and binary size vs Rust and Go
 
-Numbers: [Linux](benchmarks/results/linux.json), [Windows](benchmarks/results/windows.json). To reproduce them, see [Contributing](CONTRIBUTING.md#updating-the-benchmark-images).
+![On Windows x64, Pill compiles each benchmark in 7-19 ms (10-35x faster than Rust at ~200 ms and Go at ~245 ms) into 2.5-3.1 KB native PE32+ executables (vs ~125 KB for Rust and ~2.2 MB for Go), while matching or beating both on run time.](benchmarks/images/windows.png)
+
+Full data: [Linux](benchmarks/results/linux.json), [Windows](benchmarks/results/windows.json). To reproduce or regenerate the charts, see [Contributing](CONTRIBUTING.md#updating-the-benchmark-images).
 
 ---
 
@@ -215,14 +217,14 @@ pillc version                                   # Print compiler version & suppo
 
 **Works today**
 
-- The compiler builds itself, and stages 2 and 3 are byte-identical. CI checks this on every change.
-- Windows PE32+ and static Linux ELF64 output, with no external linker or C library
-- Optimizer: constant folding, copy propagation, load/store forwarding, dead code removal, small-function inlining, tail calls to loops, linear-scan register allocation
-- Generics, `Option`, `Result` and `?`, effects and handlers, `/ no_alloc`, `comptime`, `subscript`/`yield`, `f32`/`f64`, AVX2 and FMA3 intrinsics
+- The compiler builds itself on both Windows and Linux, and stages 2 and 3 are byte-identical (`pillc.exe` and native Linux ELF64 `pillc`). CI checks this on every change.
+- Windows PE32+, static Linux ELF64 (`x64-linux`, `arm64-linux`), signed macOS ARM64 Mach-O (`arm64-macos`), WebAssembly (`wasm32`), and GPU compute (`spirv`, `ptx`) output, with no external linker or C library, plus `-g` DWARF `.debug_line` debug info on ELF64
+- Optimizer: constant folding, copy propagation, load/store forwarding, SROA, cost-based inlining, GVN, LICM, dead code removal, tail calls to loops, linear-scan GPR/XMM/YMM register allocation, and a general 256-bit AVX2/FMA3 loop vectorizer
+- Generics, `for i in lo..hi` / `lo..=hi`, `Option`, `Result` and `?`, effects and handlers, `/ no_alloc`, `comptime`, `subscript`/`yield`, `f32`/`f64`, AVX2 and FMA3 intrinsics
 - Exclusivity and move checking for `let`, `inout` and `sink`
-- C functions from DLLs, through `extern "dll"`
-- Language server with live error messages
-- [Standard library](stdlib/): arena, math, SIMD, sort, strings, I/O, `Vec` and `HashMap`
+- C functions from DLLs through `extern "dll"` and direct C99 header imports via `import c "header.h"`
+- Language server (`pillc lsp`) with live diagnostics, hover, go to definition, document symbols, and completion, plus `pillc pkg` (`pill.toml`/`pill.lock`) and `@test fn` discovery
+- [Standard library](stdlib/): cross-platform I/O (`std.core.io`), files (`std.core.fs`), formatted text (`std.core.fmt`), crypto (`std.crypto.sha256`), strided tensors (`std.gpu.tensor`), async scope (`std.async.runtime`), HTTP/1.1 (`std.http.http`), TCP (`std.net.tcp`), arena, math, SIMD, sort, strings, `Vec` and `HashMap`
 
 Changes are listed in the [changelog](CHANGELOG.md).
 

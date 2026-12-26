@@ -669,6 +669,20 @@ pub fn lex_source(file_name: [u8], file_id: i32, src: [u8], out: inout TokenVec,
         col += 1
         if pos < src.len {
             let c2 = src[pos]
+            if ch == b'.' and c2 == b'.' and pos + 1 < src.len and src[pos + 1] == b'=' {
+                pos += 2
+                col += 2
+                tokvec_push(inout out, Token {
+                    kind: TK_DOTDOTEQ(),
+                    line: tline,
+                    col: tcol,
+                    file_id: file_id,
+                    start: i32(start),
+                    len: 3,
+                    int_val: 0,
+                })
+                continue
+            }
             var k2: i32 = -1
             if ch == b'.' and c2 == b'.' { k2 = TK_DOTDOT() }
             else if ch == b'-' and c2 == b'>' { k2 = TK_ARROW() }

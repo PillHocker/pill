@@ -16,15 +16,27 @@ import sema.mvs
 import mir.ir
 import mir.loops
 import mir.vectorize
+import mir.autodiff
 import vm.bytecode
 import effects.lower
 import backend.x64
 import backend.pe
 import backend.elf
+import backend.dwarf
+import backend.arm64
+import backend.macho
+import backend.mir_arm64
+import backend.wasm32
+import backend.spirv
+import backend.ptx
+import backend.hot_patch
+import cert.trace_matrix
 import backend.regalloc
 import backend.codegen
 import backend.mir_x64
 import tooling.lsp
+import tooling.pkg
+import interop.c_import
 
 fn has_visited(visited: let ArgList, path: [u8]) -> bool {
     var i: usize = 0
@@ -37,13 +49,14 @@ fn has_visited(visited: let ArgList, path: [u8]) -> bool {
     return false
 }
 
-fn load_and_parse(
+fn load_and_parse_target(
     path: [u8],
     ar: inout AstArena,
     decls: inout IntPool,
     visited: inout ArgList,
     total_toks: inout i64,
     diag: inout DiagBuf,
+    target_linux: bool,
 ) {
     if has_visited(visited, path) {
         return
@@ -69,6 +82,43 @@ fn load_and_parse(
     var i: usize = 0
     while i < imports.len {
         let imp_id = imports.ptr[i]
+        let imp_n = ar.ptr[usize(imp_id)]
+        if imp_n.c == 1 {
+            // C header import: `import c "header.h" [from "lib.dll"]`
+            let hrel = ast_name(ar, imp_id)
+            var hpath_buf = bytebuf_new(dir.len + hrel.len + 4)
+            bytebuf_append(inout hpath_buf, dir)
+            bytebuf_push(inout hpath_buf, b'/')
+            bytebuf_append(inout hpath_buf, hrel)
+            let hpath = bytebuf_slice(hpath_buf)
+            if not has_visited(visited, hpath) {
+                arglist_push(inout visited, hpath)
+                let hfd = read_file_all(hpath)
+                if not hfd.ok {
+                    diag_error(inout diag, hpath, 1, 1, "failed to read C header file")
+                } else {
+                    var dll_name: [u8] = make_slice(0 as *mut u8, 0)
+                    if imp_n.b > 0 {
+                        let fsrc = ar.sources.ptr[usize(imp_n.file_id)].src
+                        dll_name = fsrc[usize(imp_n.a)..usize(imp_n.a + imp_n.b)]
+                    }
+                    let gen = c_header_to_pill(hfd.data, dll_name)
+                    let gen_src = bytebuf_slice(gen)
+                    let cfid = srctab_add(inout ar.sources, hpath, gen_src)
+                    var ctoks = tokvec_new(128)
+                    lex_source(hpath, cfid, gen_src, inout ctoks, inout diag)
+                    total_toks += i64(ctoks.len)
+                    var cimps = intpool_new(4)
+                    var cp = parser_new(ctoks, cfid, hpath)
+                    parse_file(inout cp, inout ar, inout decls, inout cimps, inout diag)
+                    mem_free(cimps.ptr as *mut u8)
+                    mem_free(ctoks.ptr as *mut u8)
+                    mem_free(hfd.data.ptr)
+                }
+            }
+            i += 1
+            continue
+        }
         let mod_name = ast_name(ar, imp_id)
         var imp_path = join_import_path(dir, mod_name)
         if mod_name.len > 4 and bytes_eq(mod_name[0..4], "std.") {
@@ -79,11 +129,35 @@ fn load_and_parse(
                 mem_free(test_fd.data.ptr)
             }
         }
-        load_and_parse(imp_path, inout ar, inout decls, inout visited, inout total_toks, inout diag)
+        if target_linux and imp_path.len > 5 and bytes_eq(imp_path[(imp_path.len - 5)..imp_path.len], ".pill") {
+            var lbuf = bytebuf_new(imp_path.len + 8)
+            bytebuf_append(inout lbuf, imp_path[0..(imp_path.len - 5)])
+            bytebuf_append(inout lbuf, "_linux.pill")
+            let lpath = bytebuf_slice(lbuf)
+            let ltest = read_file_all(lpath)
+            if ltest.ok {
+                mem_free(ltest.data.ptr)
+                imp_path = lpath
+            } else {
+                mem_free(lbuf.ptr)
+            }
+        }
+        load_and_parse_target(imp_path, inout ar, inout decls, inout visited, inout total_toks, inout diag, target_linux)
         i += 1
     }
     mem_free(imports.ptr as *mut u8)
     mem_free(toks.ptr as *mut u8)
+}
+
+fn load_and_parse(
+    path: [u8],
+    ar: inout AstArena,
+    decls: inout IntPool,
+    visited: inout ArgList,
+    total_toks: inout i64,
+    diag: inout DiagBuf,
+) {
+    load_and_parse_target(path, inout ar, inout decls, inout visited, inout total_toks, inout diag, false)
 }
 
 fn run_phase2_demo() -> i32 {
@@ -273,8 +347,11 @@ fn main() -> i32 {
     if args.len >= 2 and bytes_eq(args.ptr[1], "lsp") {
         return run_lsp_server()
     }
+    if args.len >= 2 and bytes_eq(args.ptr[1], "pkg") {
+        return run_pkg_cli(args)
+    }
     if args.len >= 2 and (bytes_eq(args.ptr[1], "version") or bytes_eq(args.ptr[1], "--version") or bytes_eq(args.ptr[1], "-v")) {
-        out_str("pillc 0.3.0 (self-hosted SSA MIR + x86-64/AVX2/FMA3, targets: windows pe32+, linux elf64)\n")
+        out_str("pillc 0.3.4 (self-hosted SSA MIR + x86-64/AVX2/FMA3 + ARM64 + WASM32 + SPIR-V/PTX, targets: windows pe32+, linux elf64, arm64-linux, arm64-macos, wasm32, spirv, ptx)\n")
         return 0
     }
     if args.len < 3 {
@@ -318,7 +395,11 @@ fn main() -> i32 {
 
     var out_path = "a.exe"
     var use_mir_backend = true
-    var target_linux = false
+    var target_linux = host_is_linux()
+    var target_arch: i32 = 0 // 0=x64, 1=arm64-linux, 2=arm64-macos
+    var emit_debug = false
+    var emit_hot = false
+    var emit_cert = false
     var show_loops = false
     var explain_vec = false
     var disabled_passes: u64 = 0
@@ -351,17 +432,52 @@ fn main() -> i32 {
                 use_mir_backend = false
                 ai += 1
             } else if do_build and bytes_eq(a, "--target") and ai + 1 < args.len {
-                if bytes_eq(args.ptr[ai + 1], "linux") {
-                    target_linux = true
+                let tv = args.ptr[ai + 1]
+                if bytes_eq(tv, "linux") or bytes_eq(tv, "x64-linux") {
+                    target_linux = true; target_arch = 0
+                } else if bytes_eq(tv, "arm64-linux") {
+                    target_linux = true; target_arch = 1
+                } else if bytes_eq(tv, "arm64-macos") {
+                    target_linux = false; target_arch = 2
+                } else if bytes_eq(tv, "wasm32") {
+                    target_linux = false; target_arch = 3
+                } else if bytes_eq(tv, "spirv") {
+                    target_linux = false; target_arch = 4
+                } else if bytes_eq(tv, "ptx") {
+                    target_linux = false; target_arch = 5
                 } else {
-                    target_linux = false
+                    target_linux = false; target_arch = 0
                 }
                 ai += 2
-            } else if do_build and bytes_eq(a, "--target=linux") {
-                target_linux = true
+            } else if do_build and (bytes_eq(a, "--target=linux") or bytes_eq(a, "--target=x64-linux")) {
+                target_linux = true; target_arch = 0
                 ai += 1
-            } else if do_build and bytes_eq(a, "--target=windows") {
-                target_linux = false
+            } else if do_build and bytes_eq(a, "--target=arm64-linux") {
+                target_linux = true; target_arch = 1
+                ai += 1
+            } else if do_build and bytes_eq(a, "--target=arm64-macos") {
+                target_linux = false; target_arch = 2
+                ai += 1
+            } else if do_build and bytes_eq(a, "--target=wasm32") {
+                target_linux = false; target_arch = 3
+                ai += 1
+            } else if do_build and bytes_eq(a, "--target=spirv") {
+                target_linux = false; target_arch = 4
+                ai += 1
+            } else if do_build and bytes_eq(a, "--target=ptx") {
+                target_linux = false; target_arch = 5
+                ai += 1
+            } else if do_build and (bytes_eq(a, "-g") or bytes_eq(a, "--debug")) {
+                emit_debug = true
+                ai += 1
+            } else if do_build and bytes_eq(a, "--hot") {
+                emit_hot = true
+                ai += 1
+            } else if (do_build or show_mir) and bytes_eq(a, "--cert") {
+                emit_cert = true
+                ai += 1
+            } else if do_build and (bytes_eq(a, "--target=windows") or bytes_eq(a, "--target=x64-windows")) {
+                target_linux = false; target_arch = 0
                 ai += 1
             } else if do_build and bytes_eq(a, "-o") and ai + 1 < args.len {
                 out_path = args.ptr[ai + 1]
@@ -386,7 +502,7 @@ fn main() -> i32 {
     var visited = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
     var total_toks: i64 = 0
 
-    load_and_parse(entry, inout ar, inout decls, inout visited, inout total_toks, inout diag)
+    load_and_parse_target(entry, inout ar, inout decls, inout visited, inout total_toks, inout diag, target_linux)
 
     var env = ty_env_new()
     var mvs_state = mvs_new()
@@ -410,23 +526,46 @@ fn main() -> i32 {
         if diag.err_count > 0 {
             return 1
         }
-        if use_mir_backend or target_linux {
+        if use_mir_backend or target_linux or target_arch != 0 {
             var mod = mir_new()
             mod.disabled_passes = disabled_passes
+            if target_arch != 0 {
+                // Disable x86-64 AVX2 vectorizer when emitting ARM64 scalar code
+                mod.disabled_passes = mod.disabled_passes | PASS_VEC()
+            }
             mir_lower_program(inout mod, env, ar)
+            mir_synthesize_autodiff(inout mod, env, ar)
             mir_optimize(inout mod)
+            if emit_cert {
+                if not cert_check_and_emit(mod, env, ar, inout diag) {
+                    return 1
+                }
+            }
             let verrs = mir_verify(inout mod)
             if verrs > 0 {
                 return 1
             }
             var ok = false
-            if target_linux {
-                ok = backend_compile_mir_elf(mod, env, out_path, inout diag)
+            if target_arch == 1 {
+                ok = backend_compile_mir_arm64(mod, env, out_path, false, inout diag)
+            } else if target_arch == 2 {
+                ok = backend_compile_mir_arm64(mod, env, out_path, true, inout diag)
+            } else if target_arch == 3 {
+                ok = backend_compile_mir_wasm32(mod, env, out_path, inout diag)
+            } else if target_arch == 4 {
+                ok = backend_compile_mir_spirv(mod, env, ar, out_path, inout diag)
+            } else if target_arch == 5 {
+                ok = backend_compile_mir_ptx(mod, env, ar, out_path, inout diag)
+            } else if target_linux {
+                ok = backend_compile_mir_elf_debug(mod, env, ar, entry, out_path, emit_debug, inout diag)
             } else {
                 ok = backend_compile_mir_pe(mod, env, out_path, inout diag)
             }
             if not ok {
                 return 1
+            }
+            if emit_hot {
+                hot_emit_manifest(mod, out_path)
             }
             return 0
         }
@@ -441,16 +580,29 @@ fn main() -> i32 {
         if diag.err_count > 0 {
             return 1
         }
-        let tmp_exe = ".\\__pill_run_tmp.exe"
+        var tmp_exe = ".\\__pill_run_tmp.exe"
+        if host_is_linux() { tmp_exe = "./__pill_run_tmp" }
         var mod = mir_new()
         mod.disabled_passes = disabled_passes
         mir_lower_program(inout mod, env, ar)
+        mir_synthesize_autodiff(inout mod, env, ar)
         mir_optimize(inout mod)
+        if emit_cert {
+            if not cert_check_and_emit(mod, env, ar, inout diag) {
+                return 1
+            }
+        }
         let verrs = mir_verify(inout mod)
         if verrs > 0 {
             return 1
         }
-        if not backend_compile_mir_pe(mod, env, tmp_exe, inout diag) {
+        var ok = false
+        if host_is_linux() {
+            ok = backend_compile_mir_elf(mod, env, tmp_exe, inout diag)
+        } else {
+            ok = backend_compile_mir_pe(mod, env, tmp_exe, inout diag)
+        }
+        if not ok {
             return 1
         }
         return run_exe_wait(tmp_exe)
@@ -463,15 +615,69 @@ fn main() -> i32 {
             err_str(" (compile error)\n")
             return 1
         }
-        let tmp_exe = ".\\__pill_test_tmp.exe"
+        var tmp_exe = ".\\__pill_test_tmp.exe"
+        if host_is_linux() { tmp_exe = "./__pill_test_tmp" }
         var mod = mir_new()
         mod.disabled_passes = disabled_passes
         mir_lower_program(inout mod, env, ar)
+
+        // Discover `@test fn` declarations (pad & 2048 != 0) and synthesize a test harness `main`
+        var test_fns = intpool_new(8)
+        var dti: usize = 0
+        while dti < decls.len {
+            let did = decls.ptr[dti]
+            let dn = ar.ptr[usize(did)]
+            if dn.kind == NK_FN() and (dn.pad & 2048) != 0 {
+                let fidx = ty_find_fn(env, ast_name(ar, did))
+                if fidx >= 0 {
+                    intpool_push(inout test_fns, fidx)
+                }
+            }
+            dti += 1
+        }
+        if test_fns.len > 0 {
+            var mfi: usize = 0
+            while mfi < mod.funcs_len {
+                if bytes_eq(mod.funcs[mfi].name, "main") {
+                    mod.funcs[mfi].name = "__user_main_unused"
+                }
+                mfi += 1
+            }
+            let main_fi = mir_add_func(inout mod, "main", TID_I32(), 0)
+            var cur_blk = mir_add_block(inout mod, main_fi)
+            let zero_v = mir_emit_const(inout mod, main_fi, cur_blk, TID_I32(), 0)
+            var ti: usize = 0
+            while ti < test_fns.len {
+                let tf = env.funcs[usize(test_fns.ptr[ti])]
+                let call_dst = mir_fresh_val(inout mod, main_fi)
+                let _ci = mir_emit(inout mod, cur_blk, MirInst {
+                    op: MOP_CALL(), dst: call_dst, ty_id: tf.ret_ty_id, a: 0, b: 0, c: test_fns.ptr[ti], dead: 0, pad: -1, sym: tf.name, int_val: 0,
+                })
+                if tf.ret_ty_id != TID_VOID() {
+                    let cmp_v = mir_emit_bin(inout mod, main_fi, cur_blk, MOP_NE(), TID_BOOL(), call_dst, zero_v)
+                    mod.insts[usize(mod.blocks[usize(cur_blk)].preds_start)].c = tf.ret_ty_id
+                    let fail_blk = mir_add_block(inout mod, main_fi)
+                    let next_blk = mir_add_block(inout mod, main_fi)
+                    mir_emit_br_cond(inout mod, cur_blk, cmp_v, fail_blk, next_blk)
+                    let fail_code = mir_emit_const(inout mod, main_fi, fail_blk, TID_I32(), u64(ti + 1))
+                    mir_emit_ret(inout mod, fail_blk, fail_code, TID_I32())
+                    cur_blk = next_blk
+                }
+                ti += 1
+            }
+            mir_emit_ret(inout mod, cur_blk, zero_v, TID_I32())
+        }
+        mem_free(test_fns.ptr as *mut u8)
+
         mir_optimize(inout mod)
         let verrs = mir_verify(inout mod)
         var ok = false
         if verrs == 0 {
-            ok = backend_compile_mir_pe(mod, env, tmp_exe, inout diag)
+            if host_is_linux() {
+                ok = backend_compile_mir_elf(mod, env, tmp_exe, inout diag)
+            } else {
+                ok = backend_compile_mir_pe(mod, env, tmp_exe, inout diag)
+            }
         }
         if not ok {
             err_str("FAIL ")
@@ -499,7 +705,13 @@ fn main() -> i32 {
         mod.disabled_passes = disabled_passes
         if explain_vec { mod.explain_vec = 1 }
         mir_lower_program(inout mod, env, ar)
+        mir_synthesize_autodiff(inout mod, env, ar)
         mir_optimize(inout mod)
+        if emit_cert {
+            if not cert_check_and_emit(mod, env, ar, inout diag) {
+                return 1
+            }
+        }
         let verrs = mir_verify(inout mod)
         if show_mir {
             if show_loops {

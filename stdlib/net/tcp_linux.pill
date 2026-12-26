@@ -1,0 +1,23 @@
+// stdlib/net/tcp_linux.pill — Zero-libc Linux TCP socket helpers
+// Automatically selected for `import std.net.tcp` when building with --target=linux.
+
+extern "C" fn syscall(num: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64
+extern "C" fn close(fd: i32) -> i32
+
+pub fn net_htons(v: u16) -> u16 {
+    let x = u32(v)
+    return u16(((x & 0xFF) << 8) | ((x >> 8) & 0xFF))
+}
+
+pub fn net_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    return u32(a) | (u32(b) << 8) | (u32(c) << 16) | (u32(d) << 24)
+}
+
+pub fn tcp_socket_open() -> i64 {
+    // Linux x86-64 SYS_socket = 41, AF_INET = 2, SOCK_STREAM = 1, IPPROTO_TCP = 6
+    return syscall(41, 2, 1, 6, 0, 0, 0)
+}
+
+pub fn tcp_socket_close(s: i64) -> i32 {
+    return close(i32(s))
+}

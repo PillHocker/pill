@@ -83,10 +83,40 @@ jobs:
             }
           }
 
+      - name: Cross-compile ARM64 macOS smoke binary
+        run: |
+          $pillc = "$env:RUNNER_TEMP/pillc.exe"
+          New-Item -ItemType Directory -Force "macos_smoke" | Out-Null
+          $lines = @(
+            'fn fib(n: i64) -> i64 {'
+            '    if n <= 1 { return n }'
+            '    return fib(n - 1) + fib(n - 2)'
+            '}'
+            'fn sum_range(n: i64) -> i64 {'
+            '    mut acc: i64 = 0'
+            '    for i in 1..=n { acc = acc + i }'
+            '    return acc'
+            '}'
+            'fn main() -> i32 {'
+            '    let a = fib(10)'
+            '    let b = sum_range(10)'
+            '    return i32(a + b)'
+            '}'
+          )
+          Set-Content -Path "$env:RUNNER_TEMP/macos_smoke.pill" -Value ($lines -join "`n") -NoNewline
+          & $pillc build --target=arm64-macos "$env:RUNNER_TEMP/macos_smoke.pill" -o "macos_smoke/smoke_arm64"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - uses: actions/upload-artifact@v7
         with:
           name: linux-binaries
           path: elf
+          retention-days: 3
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64-smoke
+          path: macos_smoke
           retention-days: 3
 
   linux:
@@ -104,3 +134,26 @@ jobs:
 
       - name: Compare Pill programs with GCC
         run: bash .github/scripts/same_answers.sh elf
+
+  macos:
+    name: Native ARM64 Mach-O smoke test (Apple Silicon)
+    needs: windows
+    runs-on: macos-14
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-arm64-smoke
+          path: macos_smoke
+
+      - name: Verify signature and execute native ARM64 Mach-O
+        run: |
+          chmod +x macos_smoke/smoke_arm64
+          file macos_smoke/smoke_arm64
+          codesign -dvv macos_smoke/smoke_arm64 || true
+          set +e
+          ./macos_smoke/smoke_arm64
+          rc=$?
+          set -e
+          echo "smoke_arm64 exit code: $rc (expected 110)"
+          test "$rc" -eq 110

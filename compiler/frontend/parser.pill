@@ -86,6 +86,27 @@ pub fn parse_file(
         }
         if p_match(inout p, TK_IMPORT()) {
             let t = p_expect(inout p, TK_IDENT(), "expected module name", inout diag)
+            // C header import: `import c "header.h" [from "lib.dll"]`
+            if bytes_eq(tok_text(ar, t), "c") and p_peek(p).kind == TK_STRING() {
+                let ht = p_advance(inout p)
+                var dll_s: i32 = 0
+                var dll_l: i32 = 0
+                if p_peek(p).kind == TK_IDENT() and bytes_eq(tok_text(ar, p_peek(p)), "from") {
+                    p_advance(inout p)
+                    let dt = p_expect(inout p, TK_STRING(), "expected DLL name after 'from'", inout diag)
+                    dll_s = dt.start + 1
+                    if dt.len >= 2 { dll_l = dt.len - 2 }
+                }
+                p_match(inout p, TK_SEMI())
+                let id = ast_alloc(inout ar, NK_IMPORT(), p.file_id, t.line, t.col)
+                ar.ptr[usize(id)].name_start = ht.start + 1
+                if ht.len >= 2 { ar.ptr[usize(id)].name_len = ht.len - 2 } else { ar.ptr[usize(id)].name_len = 0 }
+                ar.ptr[usize(id)].a = dll_s
+                ar.ptr[usize(id)].b = dll_l
+                ar.ptr[usize(id)].c = 1 // mark as C header import
+                intpool_push(inout imports, id)
+                continue
+            }
             let start = t.start
             var end_pos = t.start + t.len
             while p_match(inout p, TK_DOT()) {
@@ -106,6 +127,9 @@ pub fn parse_file(
             if bytes_eq(aname, "inline") { fn_attrs = fn_attrs | 256 }
             else if bytes_eq(aname, "noinline") { fn_attrs = fn_attrs | 512 }
             else if bytes_eq(aname, "fast_math") { fn_attrs = fn_attrs | 1024 }
+            else if bytes_eq(aname, "test") { fn_attrs = fn_attrs | 2048 }
+            else if bytes_eq(aname, "kernel") { fn_attrs = fn_attrs | 4096 }
+            else if bytes_eq(aname, "grad") { fn_attrs = fn_attrs | 8192 }
             else { diag_error(inout diag, p.file_name, at.line, at.col, "unknown function attribute") }
         }
         var is_pub: i32 = 0
@@ -118,6 +142,9 @@ pub fn parse_file(
             if bytes_eq(aname, "inline") { fn_attrs = fn_attrs | 256 }
             else if bytes_eq(aname, "noinline") { fn_attrs = fn_attrs | 512 }
             else if bytes_eq(aname, "fast_math") { fn_attrs = fn_attrs | 1024 }
+            else if bytes_eq(aname, "test") { fn_attrs = fn_attrs | 2048 }
+            else if bytes_eq(aname, "kernel") { fn_attrs = fn_attrs | 4096 }
+            else if bytes_eq(aname, "grad") { fn_attrs = fn_attrs | 8192 }
             else { diag_error(inout diag, p.file_name, at.line, at.col, "unknown function attribute") }
         }
         let k = p_peek(p).kind
@@ -711,12 +738,16 @@ fn parse_stmt(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i32 {
 
 fn parse_expr(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i32 {
     let left = parse_binary(inout p, inout ar, 1, inout diag)
-    if p_match(inout p, TK_DOTDOT()) {
+    let is_excl = p_match(inout p, TK_DOTDOT())
+    var is_incl = false
+    if not is_excl { is_incl = p_match(inout p, TK_DOTDOTEQ()) }
+    if is_excl or is_incl {
         let right = parse_binary(inout p, inout ar, 1, inout diag)
         let n = ar.ptr[usize(left)]
         let id = ast_alloc(inout ar, NK_RANGE(), p.file_id, n.line, n.col)
         ar.ptr[usize(id)].a = left
         ar.ptr[usize(id)].b = right
+        if is_incl { ar.ptr[usize(id)].c = 1 } else { ar.ptr[usize(id)].c = 0 }
         return id
     }
     return left

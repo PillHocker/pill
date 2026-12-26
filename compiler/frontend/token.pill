@@ -58,6 +58,7 @@ pub fn TK_ARROW() -> i32     { return 61 }
 pub fn TK_FATARROW() -> i32  { return 62 }
 pub fn TK_AT() -> i32        { return 63 }
 pub fn TK_QUESTION() -> i32  { return 64 }
+pub fn TK_DOTDOTEQ() -> i32  { return 65 }
 
 // Operators (70..99)
 pub fn TK_EQ() -> i32        { return 70 }

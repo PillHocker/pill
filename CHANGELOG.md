@@ -2,6 +2,43 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.4] - 2026-12-26 (beta)
+
+### Added
+
+- Compiler-native reverse-mode automatic differentiation on SSA MIR (`compiler/mir/autodiff.pill`, `@grad` attribute synthesizing `grad_<fn>`) and `/ no_alloc` forward-mode `Dual64` autodiff in `stdlib/ml/autodiff.pill`.
+- Zero-copy distributed wire framing & typed RPC effects (`stdlib/cluster/wire.pill`, `stdlib/cluster/rpc.pill`) with FNV-1a checksum verification and `/ no_alloc` decoding.
+- Live hot-reload function manifest emitter (`compiler/backend/hot_patch.pill`, `pillc build --hot` writing `.hot.json` with per-function SHA-256 fingerprints).
+- Safety-critical `pill-safe` subset checker & source-to-MIR traceability matrix emitter (`compiler/cert/trace_matrix.pill`, `--cert`) plus `spec/qualification_kit.md`.
+
+## [0.3.3] - 2026-12-26 (beta)
+
+### Added
+
+- Pure-Pill WebAssembly 1.0 binary backend (`compiler/backend/wasm32.pill`, `--target=wasm32`) emitting compact `< 8 KB` `.wasm` modules directly from SSA MIR, verified end-to-end in V8/Node.js (including recursive functions and loops).
+- GPU compute `@kernel` attribute (`compiler/frontend/parser.pill`) with pure-Pill SPIR-V 1.5 binary emitter (`compiler/backend/spirv.pill`, `--target=spirv`) and NVIDIA PTX 8.0 ISA emitter (`compiler/backend/ptx.pill`, `--target=ptx`).
+- Zero-allocation stdlib cryptography (`stdlib/crypto/sha256.pill`, verified against NIST FIPS 180-4 vectors) and strided tensor views (`stdlib/gpu/tensor.pill`, zero-copy transpose and matmul).
+- Draft memory and concurrency model specification in `spec/memory_model.md`.
+
+## [0.3.2] - 2026-12-26 (beta)
+
+### Added
+
+- Multi-architecture ARM64 (AArch64) machine-code encoder (`compiler/backend/arm64.pill`), AAPCS64 MIR backend (`compiler/backend/mir_arm64.pill`), Linux ARM64 ELF64 (`--target=arm64-linux`), and signed macOS ARM64 Mach-O 64-bit emitter (`compiler/backend/macho.pill`, `--target=arm64-macos`) with pure-Pill SHA-256 `LC_CODE_SIGNATURE` 4 KB page hashes.
+- Native DWARF v4 `.debug_line` and `.symtab` emitter (`compiler/backend/dwarf.pill`, `-g` / `--debug` on Linux ELF64) verified with `readelf --debug-dump=decodedline` and `readelf -s`.
+- Built-in C99 header importer (`compiler/interop/c_import.pill`): `import c "header.h" [from "lib.dll"]` translating C structs, typedefs, enums, and function prototypes directly into Pill bindings.
+- Integrated tooling: `pillc pkg init|lock|check` (`compiler/tooling/pkg.pill` with FIPS 180-4 SHA-256 `pill.lock`), `@test fn` discovery & harness synthesis in `pillc test`, and LSP `textDocument/completion` in `compiler/tooling/lsp.pill`.
+- Stdlib networking, HTTP/1.1, and structured concurrency foundations: `stdlib/async/runtime.pill`, `stdlib/http/http.pill`, `stdlib/net/tcp.pill`, and `stdlib/net/tcp_linux.pill`.
+
+## [0.3.1] - 2026-12-26 (beta)
+
+### Added
+
+- `for i in lo..hi` and inclusive `for i in lo..=hi` loops with inferred signed/unsigned integer types, `break`/`continue`, automatic AVX2 vectorization of straight-line `for i in 0..n` loops, and fixed `for x in slice` lowering in the MIR backend.
+- LSP editor support in `compiler/tooling/lsp.pill`: `textDocument/hover`, `textDocument/definition` (functions, structs, enums, fields, variants, parameters, and locals), `textDocument/documentSymbol`, and in-memory open document tracking (`didOpen`/`didChange`/`didSave`/`didClose`).
+- Cross-platform stdlib file I/O and formatting: `stdlib/core/fmt.pill` (`FmtBuf`, `fmt_str`, `fmt_i64`, `fmt_u64`, `fmt_hex`, `fmt_bool`, `fmt_f64`), `stdlib/core/fs.pill` (Windows), and `stdlib/core/fs_linux.pill` (Linux), with automatic `_linux.pill` module resolution when building for Linux so identical `import std.core.io` / `std.core.fs` / `std.core.fmt` programs run on both Windows and Linux.
+- Native Linux `pillc` (`compiler/support/core_linux.pill` + `fork`/`execve`/`wait4`/`chmod` syscall stubs in `compiler/backend/elf.pill`): `pillc` now runs natively on Linux x86-64 (`build`, `run`, `test`, `lsp`, `mir`) and self-hosts bit-for-bit identically across Windows cross-compile, Linux Stage 2, and Linux Stage 3.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

@@ -1,0 +1,122 @@
+// stdlib/core/fmt.pill — Zero-dependency formatted text builder (Windows & Linux)
+// Usage:
+//   import std.core.fmt
+//   var raw: [u8] = ... // or heap buffer
+//   var f = fmt_from_raw(ptr, cap)
+//   fmt_str(inout f, "x=")
+//   fmt_i64(inout f, -42)
+//   fmt_str(inout f, " pi=")
+//   fmt_f64(inout f, 3.14159, 3)
+
+pub struct FmtBuf {
+    ptr: *mut u8,
+    len: usize,
+    cap: usize,
+}
+
+pub fn fmt_from_raw(ptr: *mut u8, cap: usize) -> FmtBuf {
+    return FmtBuf { ptr: ptr, len: 0, cap: cap }
+}
+
+pub fn fmt_clear(f: inout FmtBuf) {
+    f.len = 0
+}
+
+pub fn fmt_slice(f: let FmtBuf) -> [u8] {
+    return f.ptr[0..f.len]
+}
+
+pub fn fmt_byte(f: inout FmtBuf, b: u8) {
+    if f.len < f.cap {
+        f.ptr[f.len] = b
+        f.len += 1
+    }
+}
+
+pub fn fmt_str(f: inout FmtBuf, s: [u8]) {
+    var i: usize = 0
+    while i < s.len and f.len < f.cap {
+        f.ptr[f.len] = s[i]
+        f.len += 1
+        i += 1
+    }
+}
+
+pub fn fmt_bool(f: inout FmtBuf, b: bool) {
+    if b { fmt_str(inout f, "true") } else { fmt_str(inout f, "false") }
+}
+
+pub fn fmt_u64(f: inout FmtBuf, v: u64) {
+    if v >= 10 {
+        fmt_u64(inout f, v / 10)
+    }
+    fmt_byte(inout f, b'0' + u8(v % 10))
+}
+
+pub fn fmt_i64(f: inout FmtBuf, n: i64) {
+    if n < 0 {
+        fmt_byte(inout f, b'-')
+        let mag = u64(0) - u64(n)
+        fmt_u64(inout f, mag)
+        return
+    }
+    fmt_u64(inout f, u64(n))
+}
+
+pub fn fmt_hex_u64(f: inout FmtBuf, v: u64) {
+    if v >= 16 {
+        fmt_hex_u64(inout f, v >> 4)
+    }
+    let d = u8(v & 15)
+    if d < 10 { fmt_byte(inout f, b'0' + d) }
+    else { fmt_byte(inout f, b'a' + (d - 10)) }
+}
+
+pub fn fmt_hex(f: inout FmtBuf, v: u64) {
+    fmt_str(inout f, "0x")
+    fmt_hex_u64(inout f, v)
+}
+
+pub fn fmt_f64(f: inout FmtBuf, x: f64, decimals: i32) {
+    if x != x {
+        fmt_str(inout f, "NaN")
+        return
+    }
+    var v = x
+    if v < 0.0 {
+        fmt_byte(inout f, b'-')
+        v = -v
+    }
+    if v > 1.0e18 {
+        fmt_str(inout f, "Inf")
+        return
+    }
+    var dec = decimals
+    if dec < 0 { dec = 0 }
+    if dec > 9 { dec = 9 }
+    var scale: f64 = 1.0
+    var di: i32 = 0
+    while di < dec {
+        scale = scale * 10.0
+        di += 1
+    }
+    let scaled = i64(v * scale + 0.5)
+    var int_scale: i64 = 1
+    di = 0
+    while di < dec {
+        int_scale = int_scale * 10
+        di += 1
+    }
+    let whole = scaled / int_scale
+    let frac = scaled % int_scale
+    fmt_i64(inout f, whole)
+    if dec > 0 {
+        fmt_byte(inout f, b'.')
+        var div = int_scale / 10
+        while div > 0 {
+            let dig = (frac / div) % 10
+            fmt_byte(inout f, b'0' + u8(dig))
+            div = div / 10
+        }
+    }
+}

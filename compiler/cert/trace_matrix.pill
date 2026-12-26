@@ -1,0 +1,63 @@
+// compiler/cert/trace_matrix.pill — Safety-critical `pill-safe` subset checker & traceability emitter (`--cert`)
+// Verifies zero heap allocations across all user functions and emits an auditable
+// source-to-MIR traceability report for DO-178C / ISO 26262 qualification workflows.
+
+pub fn cert_check_and_emit(
+    m: let MirModule,
+    env: let TypeEnv,
+    ar: let AstArena,
+    diag: inout DiagBuf,
+) -> bool {
+    var ok = true
+    var rep = bytebuf_new(512)
+    bytebuf_append(inout rep, "{\"profile\":\"pill-safe-v1\",\"functions\":[")
+    var fi: usize = 0
+    while fi < m.funcs_len {
+        let fe = m.funcs[fi]
+        let fidx = ty_find_fn(env, fe.name)
+        var file_s: [u8] = "<generated>"
+        var line: i32 = 0
+        var has_alloc = false
+        if fidx >= 0 and env.funcs[usize(fidx)].decl_id > 0 {
+            let did = env.funcs[usize(fidx)].decl_id
+            file_s = ast_file(ar, did)
+            line = ar.ptr[usize(did)].line
+            let body_id = ar.ptr[usize(did)].d
+            if body_id > 0 and node_calls_alloc(env, ar, body_id) {
+                has_alloc = true
+                ok = false
+                diag_error(inout diag, file_s, line, 1, "pill-cert violation: function performs heap allocation in pill-safe mode")
+            }
+        }
+        var icnt: i64 = 0
+        var bi: i32 = 0
+        while bi < fe.blocks_count {
+            var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+            while cur >= 0 {
+                let ins = m.insts[usize(cur)]
+                cur = ins.pad
+                if ins.dead == 0 { icnt += 1 }
+            }
+            bi += 1
+        }
+        if fi > 0 { bytebuf_push(inout rep, b',') }
+        bytebuf_append(inout rep, "{\"name\":\"")
+        bytebuf_append_json_escaped(inout rep, fe.name)
+        bytebuf_append(inout rep, "\",\"file\":\"")
+        bytebuf_append_json_escaped(inout rep, file_s)
+        bytebuf_append(inout rep, "\",\"line\":")
+        bytebuf_append_i64(inout rep, i64(line))
+        bytebuf_append(inout rep, ",\"no_alloc\":")
+        if has_alloc { bytebuf_append(inout rep, "false") } else { bytebuf_append(inout rep, "true") }
+        bytebuf_append(inout rep, ",\"mir_blocks\":")
+        bytebuf_append_i64(inout rep, i64(fe.blocks_count))
+        bytebuf_append(inout rep, ",\"mir_insts\":")
+        bytebuf_append_i64(inout rep, icnt)
+        bytebuf_push(inout rep, b'}')
+        fi += 1
+    }
+    bytebuf_append(inout rep, "]}\n")
+    out_str(bytebuf_slice(rep))
+    mem_free(rep.ptr)
+    return ok
+}

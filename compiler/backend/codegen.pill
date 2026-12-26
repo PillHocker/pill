@@ -1035,7 +1035,11 @@ fn cg_emit_stmt(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, sid: i32,
             cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -var_off, esz, esig)
             cb_load(inout cg.cb, REG_RCX(), REG_RBP(), -end_tmp, 8, esig)
             cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX())
-            if esig { cb_jcc(inout cg.cb, CC_GE(), lbl_end) } else { cb_jcc(inout cg.cb, CC_AE(), lbl_end) }
+            if iter_n.c != 0 {
+                if esig { cb_jcc(inout cg.cb, CC_G(), lbl_end) } else { cb_jcc(inout cg.cb, CC_A(), lbl_end) }
+            } else {
+                if esig { cb_jcc(inout cg.cb, CC_GE(), lbl_end) } else { cb_jcc(inout cg.cb, CC_AE(), lbl_end) }
+            }
             cg_emit_block(inout cg, env, ar, s.b, 0, inout diag)
             cb_bind_label(inout cg.cb, lbl_step)
             cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -var_off, esz, esig)

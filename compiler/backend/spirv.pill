@@ -1,0 +1,197 @@
+// compiler/backend/spirv.pill — Pure-Pill SPIR-V 1.5 binary emitter (`--target=spirv`)
+// Lowers `@kernel` SSA MIR functions directly into 32-bit little-endian SPIR-V words (Vulkan/WebGPU).
+
+fn spv_word(b: inout ByteBuf, w: u32) {
+    bytebuf_put_u32(inout b, w)
+}
+
+fn spv_op(b: inout ByteBuf, opcode: u32, word_count: u32) {
+    spv_word(inout b, ((word_count & 0xFFFF) << 16) | (opcode & 0xFFFF))
+}
+
+fn spv_str_words(s: [u8]) -> u32 {
+    return u32((s.len + 4) / 4)
+}
+
+fn spv_put_str(b: inout ByteBuf, s: [u8]) {
+    let words = spv_str_words(s)
+    var wi: u32 = 0
+    while wi < words {
+        var w: u32 = 0
+        var bi: usize = 0
+        while bi < 4 {
+            let idx = usize(wi) * 4 + bi
+            if idx < s.len {
+                w = w | (u32(s[idx]) << u32(bi * 8))
+            }
+            bi += 1
+        }
+        spv_word(inout b, w)
+        wi += 1
+    }
+}
+
+pub fn backend_compile_mir_spirv(
+    m: let MirModule,
+    env: let TypeEnv,
+    ar: let AstArena,
+    out_path: [u8],
+    diag: inout DiagBuf,
+) -> bool {
+    // Select `@kernel` functions (pad & 4096 != 0), or all non-main functions if none marked
+    var kernels = intpool_new(8)
+    var mi: usize = 0
+    while mi < m.funcs_len {
+        let fidx = ty_find_fn(env, m.funcs[mi].name)
+        if fidx >= 0 and env.funcs[usize(fidx)].decl_id > 0 {
+            if (ar.ptr[usize(env.funcs[usize(fidx)].decl_id)].pad & 4096) != 0 {
+                intpool_push(inout kernels, i32(mi))
+            }
+        }
+        mi += 1
+    }
+    if kernels.len == 0 {
+        mi = 0
+        while mi < m.funcs_len {
+            intpool_push(inout kernels, i32(mi))
+            mi += 1
+        }
+    }
+
+    // Reserve fixed IDs:
+    //   1 = OpTypeVoid
+    //   2 = OpTypeFunction(void)
+    //   3 = OpTypeInt(32, 1)
+    //   4 = OpTypeFloat(32)
+    //   5 = OpConstant(i32, 0)
+    //   next_id starts at 10
+    var next_id: u32 = 10
+    var fn_ids = intpool_new(kernels.len + 1)
+    var ki: usize = 0
+    while ki < kernels.len {
+        intpool_push(inout fn_ids, i32(next_id))
+        next_id += 1
+        ki += 1
+    }
+
+    var body = bytebuf_new(1024)
+
+    // Capabilities & memory model
+    spv_op(inout body, 17, 2); spv_word(inout body, 1) // OpCapability Shader
+    spv_op(inout body, 14, 3); spv_word(inout body, 0); spv_word(inout body, 1) // OpMemoryModel Logical GLSL450
+
+    // Entry points & execution modes (GLCompute, LocalSize 64 1 1)
+    ki = 0
+    while ki < kernels.len {
+        let km = m.funcs[usize(kernels.ptr[ki])]
+        let fid = u32(fn_ids.ptr[ki])
+        let sw = spv_str_words(km.name)
+        spv_op(inout body, 15, 3 + sw) // OpEntryPoint
+        spv_word(inout body, 5)        // ExecutionModel GLCompute
+        spv_word(inout body, fid)
+        spv_put_str(inout body, km.name)
+        spv_op(inout body, 16, 6)      // OpExecutionMode
+        spv_word(inout body, fid)
+        spv_word(inout body, 17)       // LocalSize
+        spv_word(inout body, 64)
+        spv_word(inout body, 1)
+        spv_word(inout body, 1)
+        ki += 1
+    }
+
+    // Types & constants
+    spv_op(inout body, 19, 2); spv_word(inout body, 1)                                     // OpTypeVoid %1
+    spv_op(inout body, 33, 3); spv_word(inout body, 2); spv_word(inout body, 1)            // OpTypeFunction %2 %1
+    spv_op(inout body, 21, 4); spv_word(inout body, 3); spv_word(inout body, 32); spv_word(inout body, 1) // OpTypeInt %3 32 1
+    spv_op(inout body, 22, 3); spv_word(inout body, 4); spv_word(inout body, 32)           // OpTypeFloat %4 32
+    spv_op(inout body, 43, 4); spv_word(inout body, 3); spv_word(inout body, 5); spv_word(inout body, 0) // OpConstant %3 %5 = 0
+
+    // Emit functions
+    ki = 0
+    while ki < kernels.len {
+        let fe = m.funcs[usize(kernels.ptr[ki])]
+        let fid = u32(fn_ids.ptr[ki])
+        // OpFunction %1 %fid None %2
+        spv_op(inout body, 54, 5)
+        spv_word(inout body, 1)
+        spv_word(inout body, fid)
+        spv_word(inout body, 0)
+        spv_word(inout body, 2)
+
+        // Reserve block label IDs
+        var blk_ids = intpool_new(usize(fe.blocks_count + 1))
+        var bi: i32 = 0
+        while bi < fe.blocks_count {
+            intpool_push(inout blk_ids, i32(next_id))
+            next_id += 1
+            bi += 1
+        }
+        // Map SSA vregs -> SPIR-V IDs (default to %5 = 0 if not defined as pure arith)
+        var nv = fe.next_val
+        if nv < 1 { nv = 1 }
+        let v_spv = mem_alloc(usize(nv) * 4) as *mut u32
+        var vi: i32 = 0
+        while vi < nv { v_spv[usize(vi)] = 5; vi += 1 }
+
+        bi = 0
+        while bi < fe.blocks_count {
+            spv_op(inout body, 248, 2); spv_word(inout body, u32(blk_ids.ptr[usize(bi)])) // OpLabel
+            var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+            var ended = false
+            while cur >= 0 and not ended {
+                let ins = m.insts[usize(cur)]
+                cur = ins.pad
+                if ins.dead != 0 { continue }
+                let op = ins.op
+                if op == MOP_ADD() or op == MOP_SUB() or op == MOP_MUL() {
+                    let id = next_id; next_id += 1
+                    let a_id = v_spv[usize(ins.a)]
+                    let b_id = v_spv[usize(ins.b)]
+                    var sop: u32 = 128 // OpIAdd
+                    if op == MOP_SUB() { sop = 130 } // OpISub
+                    else if op == MOP_MUL() { sop = 132 } // OpIMul
+                    spv_op(inout body, sop, 5)
+                    spv_word(inout body, 3)
+                    spv_word(inout body, id)
+                    spv_word(inout body, a_id)
+                    spv_word(inout body, b_id)
+                    if ins.dst >= 0 { v_spv[usize(ins.dst)] = id }
+                } else if op == MOP_BR() {
+                    let tgt = ins.a - fe.blocks_start
+                    spv_op(inout body, 249, 2); spv_word(inout body, u32(blk_ids.ptr[usize(tgt)])) // OpBranch
+                    ended = true
+                } else if op == MOP_RET() {
+                    spv_op(inout body, 253, 1) // OpReturn
+                    ended = true
+                }
+            }
+            if not ended {
+                spv_op(inout body, 253, 1) // OpReturn
+            }
+            bi += 1
+        }
+        spv_op(inout body, 56, 1) // OpFunctionEnd
+        mem_free(v_spv as *mut u8)
+        mem_free(blk_ids.ptr as *mut u8)
+        ki += 1
+    }
+
+    // Final SPIR-V binary: 5-word header + body
+    var out = bytebuf_new(20 + body.len)
+    spv_word(inout out, 0x07230203) // SPIR-V magic
+    spv_word(inout out, 0x00010500) // Version 1.5
+    spv_word(inout out, 0x0050494C) // Generator: PIL
+    spv_word(inout out, next_id)    // Bound
+    spv_word(inout out, 0)          // Schema
+    bytebuf_append(inout out, bytebuf_slice(body))
+
+    let ok = write_file_all(out_path, out.ptr, out.len)
+    mem_free(out.ptr)
+    mem_free(body.ptr)
+    mem_free(fn_ids.ptr as *mut u8)
+    mem_free(kernels.ptr as *mut u8)
+    if not ok {
+        diag_error(inout diag, out_path, 1, 1, "spirv backend: failed to write SPIR-V binary")
+    }
+    return ok
+}

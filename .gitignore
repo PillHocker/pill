@@ -16,9 +16,15 @@ CLAUDE.md
 *.lib
 *.out
 *.elf
+*.wasm
+*.spv
+*.ptx
+*.macho
 *.vsix
 __pill_*_tmp*
 pillc
+macos_smoke/
+elf/
 
 # Test, profiling & log artifacts
 *.prof
@@ -26,6 +32,8 @@ coverage.out
 *.log
 __pycache__/
 *.pyc
+
+commitmsg.txt
 
 # Environment & secrets
 .env

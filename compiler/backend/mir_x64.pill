@@ -6356,11 +6356,14 @@ pub fn backend_compile_mir_pe(
     return ok
 }
 
-// Compile SSA MIR to a standalone static Linux x86-64 ELF64 executable (SysV AMD64 ABI + raw syscalls).
-pub fn backend_compile_mir_elf(
+// Compile SSA MIR to a standalone static Linux x86-64 ELF64 executable with optional DWARF .debug_line + .symtab.
+pub fn backend_compile_mir_elf_debug(
     m: let MirModule,
     env: let TypeEnv,
+    ar: let AstArena,
+    entry_file: [u8],
     out_path: [u8],
+    emit_debug: bool,
     diag: inout DiagBuf,
 ) -> bool {
     var cb = cb_new()
@@ -6426,8 +6429,24 @@ pub fn backend_compile_mir_elf(
         fi += 1
     }
 
+    var dbg_pcs = intpool_new(32)
+    var dbg_lines = intpool_new(32)
+    var dbg_names = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+
     mi = 0
     while mi < m.funcs_len {
+        let fn_pc = i32(cb.bytes.len)
+        if emit_debug {
+            let fn_name = m.funcs[mi].name
+            let fidx = ty_find_fn(env, fn_name)
+            var ln: i32 = 1
+            if fidx >= 0 and env.funcs[usize(fidx)].decl_id > 0 {
+                ln = ar.ptr[usize(env.funcs[usize(fidx)].decl_id)].line
+            }
+            arglist_push(inout dbg_names, fn_name)
+            intpool_push(inout dbg_pcs, fn_pc)
+            intpool_push(inout dbg_lines, ln)
+        }
         mx_emit_func(inout cb, m, env, i32(mi), fn_lbls, mir_fn_lbls, -1, inout imp, inout cp, inout rdata, true)
         mi += 1
     }
@@ -6436,11 +6455,31 @@ pub fn backend_compile_mir_elf(
     mem_free(fn_lbls.ptr as *mut u8)
     mem_free(mir_fn_lbls.ptr as *mut u8)
 
-    let ok = elf_write_exe(out_path, inout cb, rdata)
+    var ok = false
+    if emit_debug {
+        let dbg_line = dwarf_encode_debug_line(entry_file, 0x400000, 0x1000, u64(cb.bytes.len), dbg_pcs, dbg_lines)
+        ok = elf_write_exe_ex(out_path, inout cb, rdata, 0x3E, dbg_line, dbg_names, dbg_pcs)
+        mem_free(dbg_line.ptr)
+    } else {
+        ok = elf_write_exe(out_path, inout cb, rdata)
+    }
+    mem_free(dbg_pcs.ptr as *mut u8)
+    mem_free(dbg_lines.ptr as *mut u8)
+    mem_free(dbg_names.ptr as *mut u8)
     mx_cp_free(inout cp)
     mem_free(rdata.ptr)
     if not ok {
         diag_error(inout diag, out_path, 1, 1, "elf backend: failed to write ELF64 executable")
     }
     return ok
+}
+
+pub fn backend_compile_mir_elf(
+    m: let MirModule,
+    env: let TypeEnv,
+    out_path: [u8],
+    diag: inout DiagBuf,
+) -> bool {
+    let dummy_ar = ast_new(4)
+    return backend_compile_mir_elf_debug(m, env, dummy_ar, "", out_path, false, inout diag)
 }
