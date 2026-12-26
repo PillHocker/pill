@@ -18,10 +18,13 @@ pub fn cert_check_and_emit(
         var file_s: [u8] = "<generated>"
         var line: i32 = 0
         var has_alloc = false
+        var is_verified = false
         if fidx >= 0 and env.funcs[usize(fidx)].decl_id > 0 {
             let did = env.funcs[usize(fidx)].decl_id
             file_s = ast_file(ar, did)
             line = ar.ptr[usize(did)].line
+            let pad = ar.ptr[usize(did)].pad
+            if (pad & 16384) != 0 { is_verified = true }
             let body_id = ar.ptr[usize(did)].d
             if body_id > 0 and node_calls_alloc(env, ar, body_id) {
                 has_alloc = true
@@ -49,6 +52,8 @@ pub fn cert_check_and_emit(
         bytebuf_append_i64(inout rep, i64(line))
         bytebuf_append(inout rep, ",\"no_alloc\":")
         if has_alloc { bytebuf_append(inout rep, "false") } else { bytebuf_append(inout rep, "true") }
+        bytebuf_append(inout rep, ",\"verified\":")
+        if is_verified { bytebuf_append(inout rep, "true") } else { bytebuf_append(inout rep, "false") }
         bytebuf_append(inout rep, ",\"mir_blocks\":")
         bytebuf_append_i64(inout rep, i64(fe.blocks_count))
         bytebuf_append(inout rep, ",\"mir_insts\":")

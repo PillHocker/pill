@@ -1,0 +1,25 @@
+// benchmarks/keywords/pea_kernel.pill — `pea fn` + `pea { ... }` pure / no_alloc ARX mix (20M rounds)
+pea fn rotl64(v: u64, n: u64) -> u64 {
+    return (v << n) | (v >> (64 - n))
+}
+
+@noinline
+pea fn mix_rounds(n: u64) -> u64 {
+    return pea {
+        var a: u64 = 0x123456789abcdef0
+        var b: u64 = 0xfedcba9876543210
+        var i: u64 = 0
+        while i < n {
+            a = a + b + i
+            b = rotl64(b ^ a, 13)
+            a = a + b
+            b = rotl64(b ^ a, 31)
+            i += 1
+        }
+        a ^ b
+    }
+}
+
+fn main() -> i32 {
+    return i32(mix_rounds(20000000) % 251)
+}

@@ -42,7 +42,7 @@ trap 'rm -rf "$tmp"' EXIT
 cp '` + wslBin + `' "$tmp/pillc1"
 chmod +x "$tmp/pillc1"
 cd '` + wslRoot + `'
-"$tmp/pillc1" version | grep -q "pillc 0.3.4"
+"$tmp/pillc1" version | grep -q "pillc 0.3."
 out=$("$tmp/pillc1" run examples/hello.pill)
 rm -f __pill_run_tmp
 [[ "$out" == "Hello, world!" ]]

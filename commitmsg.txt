@@ -1,7 +1,7 @@
-Beta v0.3.4: multi-arch/GPU/WASM backends, Linux self-host, DWARF, tooling, and 6-language benchmarks
+Beta v0.3.8: RISC-V64 backend, PTX/SPIR-V GPU upgrades, @verify, ply/plow/pea keywords, and Stage 5-7 stdlib
 
-- Add native Linux self-hosting (3-stage bit-for-bit verified), `for i in lo..hi` / `lo..=hi`, LSP hover/definition/symbols/completion, `pillc pkg`, `@test fn`, and `import c`
-- Add ARM64 Linux ELF64 & signed ARM64 macOS Mach-O (`--target=arm64-linux`, `--target=arm64-macos`), WebAssembly (`--target=wasm32`), GPU SPIR-V (`--target=spirv`), NVIDIA PTX sm_75 (`--target=ptx`), and ELF64 DWARF `-g` debug info
-- Add stdlib modules (`fmt`, `fs`, `sha256`, `tensor`, `async`, `http`, `tcp`, `cluster`, `ml/autodiff`), `@grad`, `--hot`, and `--cert`
-- Vectorize affine-offset 2D loops (5.3x speedup on matmul), tune self-recursion inlining, and add macOS Apple Silicon smoke test to CI
-- Refresh Linux & Windows benchmarks across Pill, C (GCC/Clang), C++ (G++), Rust, Blood, and Go with redesigned README charts and official language logos
+- Upgrade NVIDIA PTX 7.5 (sm_75) backend with f32/f64, 2D thread intrinsics, and scalar-alloca register promotion (verified on T4 GPU vs NVCC CUDA), plus SPIR-V float/barrier ops and std.gpu.device
+- Add native RISC-V 64-bit (RV64IM) ELF64 backend (--target=riscv64-linux, verified on qemu-riscv64) and opt-in @verify static interval verifier
+- Add signature keywords `ply` (lexical effect handlers), `plow` (data-parallel loops), and `pea` (/ no_alloc capsules) with editor grammar updates, examples, and cross-language benchmarks
+- Optimize algebraic effect dispatch with frameless leaf handlers and entry-block vtable hoisting (-32% on ply_dispatch)
+- Add std.crypto.chacha20, std.sim.engine, std.embedded.mmio, std.ml.kernels, std.cluster.mesh, f32/f64 @grad synthesis, --cert @verify traceability, conformance suite, and fix macOS CI smoke test

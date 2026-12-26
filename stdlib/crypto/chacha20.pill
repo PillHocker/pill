@@ -1,0 +1,104 @@
+// stdlib/crypto/chacha20.pill — Constant-time RFC 8439 ChaCha20 stream cipher (zero-dependency)
+
+fn chacha_rotl32(v: u32, n: u32) -> u32 / no_alloc {
+    return (v << n) | (v >> (32 - n))
+}
+
+fn chacha_load_le32(p: *u8, off: usize) -> u32 / no_alloc {
+    return u32(p[off]) | (u32(p[off + 1]) << 8) | (u32(p[off + 2]) << 16) | (u32(p[off + 3]) << 24)
+}
+
+fn chacha_store_le32(p: *mut u8, off: usize, v: u32) / no_alloc {
+    p[off] = u8(v & 255)
+    p[off + 1] = u8((v >> 8) & 255)
+    p[off + 2] = u8((v >> 16) & 255)
+    p[off + 3] = u8((v >> 24) & 255)
+}
+
+fn chacha_qr(st: *mut u32, ai: usize, bi: usize, ci: usize, di: usize) / no_alloc {
+    var a = st[ai]
+    var b = st[bi]
+    var c = st[ci]
+    var d = st[di]
+    a = a + b; d = chacha_rotl32(d ^ a, 16)
+    c = c + d; b = chacha_rotl32(b ^ c, 12)
+    a = a + b; d = chacha_rotl32(d ^ a, 8)
+    c = c + d; b = chacha_rotl32(b ^ c, 7)
+    st[ai] = a
+    st[bi] = b
+    st[ci] = c
+    st[di] = d
+}
+
+// Compute a single 64-byte RFC 8439 ChaCha20 keystream block into `out64`
+// using 32-byte `key`, 32-bit `counter`, 12-byte `nonce`, and a 128-byte caller scratch buffer (`st` = 32 u32s).
+pub fn chacha20_block(key: *u8, counter: u32, nonce: *u8, out64: *mut u8, scratch32: *mut u32) / no_alloc {
+    // Initial state in scratch32[0..16], working state in scratch32[16..32]
+    scratch32[0] = 0x61707865
+    scratch32[1] = 0x3320646e
+    scratch32[2] = 0x79622d32
+    scratch32[3] = 0x6b206574
+    var i: usize = 0
+    while i < 8 {
+        scratch32[4 + i] = chacha_load_le32(key, i * 4)
+        i += 1
+    }
+    scratch32[12] = counter
+    scratch32[13] = chacha_load_le32(nonce, 0)
+    scratch32[14] = chacha_load_le32(nonce, 4)
+    scratch32[15] = chacha_load_le32(nonce, 8)
+
+    i = 0
+    while i < 16 {
+        scratch32[16 + i] = scratch32[i]
+        i += 1
+    }
+
+    // 10 double-rounds (20 rounds total)
+    var r: i32 = 0
+    while r < 10 {
+        // Column rounds
+        chacha_qr(scratch32, 16, 20, 24, 28)
+        chacha_qr(scratch32, 17, 21, 25, 29)
+        chacha_qr(scratch32, 18, 22, 26, 30)
+        chacha_qr(scratch32, 19, 23, 27, 31)
+        // Diagonal rounds
+        chacha_qr(scratch32, 16, 21, 26, 31)
+        chacha_qr(scratch32, 17, 22, 27, 28)
+        chacha_qr(scratch32, 18, 23, 24, 29)
+        chacha_qr(scratch32, 19, 20, 25, 30)
+        r += 1
+    }
+
+    i = 0
+    while i < 16 {
+        let w = scratch32[16 + i] + scratch32[i]
+        chacha_store_le32(out64, i * 4, w)
+        i += 1
+    }
+}
+
+// XOR `src[0..n]` with the ChaCha20 keystream into `dst[0..n]`.
+pub fn chacha20_xor(
+    key: *u8,
+    counter: u32,
+    nonce: *u8,
+    src: *u8,
+    dst: *mut u8,
+    n: usize,
+    block64: *mut u8,
+    scratch32: *mut u32,
+) / no_alloc {
+    var off: usize = 0
+    var ctr = counter
+    while off < n {
+        chacha20_block(key, ctr, nonce, block64, scratch32)
+        var j: usize = 0
+        while j < 64 and off + j < n {
+            dst[off + j] = src[off + j] ^ block64[j]
+            j += 1
+        }
+        off += 64
+        ctr += 1
+    }
+}

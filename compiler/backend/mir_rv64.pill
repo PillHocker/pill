@@ -1,0 +1,325 @@
+// compiler/backend/mir_rv64.pill — SSA MIR -> RISC-V 64-bit (RV64IM) Linux ELF64 backend (`--target=riscv64-linux`)
+
+fn rv_load_val(b: inout RvBuf, rd: i32, vid: i32, val_off: *mut i32) {
+    let off = val_off[usize(vid)]
+    if off <= 2000 {
+        rv_ld(inout b, rd, RV_FP(), -off)
+    } else {
+        rv_li64(inout b, RV_T2(), u64(off))
+        rv_sub(inout b, RV_T2(), RV_FP(), RV_T2())
+        rv_ld(inout b, rd, RV_T2(), 0)
+    }
+}
+
+fn rv_store_val(b: inout RvBuf, rs: i32, vid: i32, val_off: *mut i32) {
+    if vid < 0 { return }
+    let off = val_off[usize(vid)]
+    if off <= 2000 {
+        rv_sd(inout b, rs, RV_FP(), -off)
+    } else {
+        rv_li64(inout b, RV_T2(), u64(off))
+        rv_sub(inout b, RV_T2(), RV_FP(), RV_T2())
+        rv_sd(inout b, rs, RV_T2(), 0)
+    }
+}
+
+fn rv_emit_func(
+    b: inout RvBuf,
+    m: let MirModule,
+    env: let TypeEnv,
+    mi: usize,
+    mir_fn_lbls: let IntPool,
+) {
+    let fe = m.funcs[mi]
+    rv_bind_label(inout b, mir_fn_lbls.ptr[mi])
+
+    // Prologue: save ra and fp, set fp = old_sp - 16
+    rv_addi(inout b, RV_SP(), RV_SP(), -16)
+    rv_sd(inout b, RV_RA(), RV_SP(), 8)
+    rv_sd(inout b, RV_FP(), RV_SP(), 0)
+    rv_addi(inout b, RV_FP(), RV_SP(), 0)
+
+    var nv = fe.next_val
+    if nv < 1 { nv = 1 }
+    let val_off = mem_alloc(usize(nv) * 4) as *mut i32
+    let alloca_off = mem_alloc(usize(nv) * 4) as *mut i32
+    var cur_off: i32 = 0
+    var vi: i32 = 0
+    while vi < nv {
+        cur_off += 8
+        val_off[usize(vi)] = cur_off
+        alloca_off[usize(vi)] = 0
+        vi += 1
+    }
+    var bi: i32 = 0
+    while bi < fe.blocks_count {
+        var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead == 0 and ins.op == MOP_ALLOCA() and ins.dst >= 0 {
+                var sz = ins.a
+                if sz < 8 { sz = 8 }
+                sz = (sz + 7) & (-8)
+                cur_off += sz
+                alloca_off[usize(ins.dst)] = cur_off
+            }
+        }
+        bi += 1
+    }
+
+    let frame_sz = (cur_off + 15) & (-16)
+    if frame_sz > 0 {
+        if frame_sz <= 2000 {
+            rv_addi(inout b, RV_SP(), RV_SP(), -frame_sz)
+        } else {
+            rv_li64(inout b, RV_T0(), u64(frame_sz))
+            rv_sub(inout b, RV_SP(), RV_SP(), RV_T0())
+        }
+    }
+
+    var blk_lbls = intpool_new(usize(fe.blocks_count + 1))
+    bi = 0
+    while bi < fe.blocks_count {
+        intpool_push(inout blk_lbls, rv_new_label(inout b))
+        bi += 1
+    }
+
+    bi = 0
+    while bi < fe.blocks_count {
+        rv_bind_label(inout b, blk_lbls.ptr[usize(bi)])
+        var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+        while cur >= 0 {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead != 0 { continue }
+            let op = ins.op
+
+            if op == MOP_BLOCK_PARAM() {
+                if ins.a < 8 {
+                    rv_store_val(inout b, RV_A0() + ins.a, ins.dst, val_off)
+                }
+            } else if op == MOP_CONST() {
+                rv_li64(inout b, RV_T0(), ins.int_val)
+                rv_store_val(inout b, RV_T0(), ins.dst, val_off)
+            } else if op == MOP_COPY() or op == MOP_CAST() {
+                rv_load_val(inout b, RV_T0(), ins.a, val_off)
+                rv_store_val(inout b, RV_T0(), ins.dst, val_off)
+            } else if op == MOP_ALLOCA() {
+                let ao = alloca_off[usize(ins.dst)]
+                rv_li64(inout b, RV_T0(), u64(ao))
+                rv_sub(inout b, RV_T0(), RV_FP(), RV_T0())
+                rv_store_val(inout b, RV_T0(), ins.dst, val_off)
+            } else if op == MOP_LOAD() {
+                rv_load_val(inout b, RV_T0(), ins.a, val_off)
+                let sz = mir_ty_size(env, ins.ty_id)
+                if sz == 1 { rv_lbu(inout b, RV_T1(), RV_T0(), 0) }
+                else if sz == 4 { rv_lw(inout b, RV_T1(), RV_T0(), 0) }
+                else { rv_ld(inout b, RV_T1(), RV_T0(), 0) }
+                rv_store_val(inout b, RV_T1(), ins.dst, val_off)
+            } else if op == MOP_STORE() {
+                rv_load_val(inout b, RV_T0(), ins.a, val_off)
+                rv_load_val(inout b, RV_T1(), ins.b, val_off)
+                let sz = mir_ty_size(env, ins.ty_id)
+                if sz == 1 { rv_sb(inout b, RV_T1(), RV_T0(), 0) }
+                else if sz == 4 { rv_sw(inout b, RV_T1(), RV_T0(), 0) }
+                else { rv_sd(inout b, RV_T1(), RV_T0(), 0) }
+            } else if op == MOP_GEP() {
+                rv_load_val(inout b, RV_T0(), ins.a, val_off)
+                if ins.b >= 0 {
+                    rv_load_val(inout b, RV_T1(), ins.b, val_off)
+                } else {
+                    rv_li64(inout b, RV_T1(), ins.int_val)
+                }
+                rv_add(inout b, RV_T0(), RV_T0(), RV_T1())
+                rv_store_val(inout b, RV_T0(), ins.dst, val_off)
+            } else if op == MOP_NEG() {
+                rv_load_val(inout b, RV_T0(), ins.a, val_off)
+                rv_sub(inout b, RV_T0(), RV_ZERO(), RV_T0())
+                rv_store_val(inout b, RV_T0(), ins.dst, val_off)
+            } else if op == MOP_NOT() {
+                rv_load_val(inout b, RV_T0(), ins.a, val_off)
+                rv_sltiu(inout b, RV_T0(), RV_T0(), 1)
+                rv_store_val(inout b, RV_T0(), ins.dst, val_off)
+            } else if op >= MOP_ADD() and op <= MOP_SHR() {
+                rv_load_val(inout b, RV_T0(), ins.a, val_off)
+                rv_load_val(inout b, RV_T1(), ins.b, val_off)
+                if op == MOP_ADD() { rv_add(inout b, RV_T0(), RV_T0(), RV_T1()) }
+                else if op == MOP_SUB() { rv_sub(inout b, RV_T0(), RV_T0(), RV_T1()) }
+                else if op == MOP_MUL() { rv_mul(inout b, RV_T0(), RV_T0(), RV_T1()) }
+                else if op == MOP_DIV() { rv_div(inout b, RV_T0(), RV_T0(), RV_T1()) }
+                else if op == MOP_MOD() { rv_rem(inout b, RV_T0(), RV_T0(), RV_T1()) }
+                else if op == MOP_AND() { rv_and(inout b, RV_T0(), RV_T0(), RV_T1()) }
+                else if op == MOP_OR()  { rv_or(inout b, RV_T0(), RV_T0(), RV_T1()) }
+                else if op == MOP_XOR() { rv_xor(inout b, RV_T0(), RV_T0(), RV_T1()) }
+                else if op == MOP_SHL() { rv_sll(inout b, RV_T0(), RV_T0(), RV_T1()) }
+                else { rv_sra(inout b, RV_T0(), RV_T0(), RV_T1()) }
+                rv_store_val(inout b, RV_T0(), ins.dst, val_off)
+            } else if op >= MOP_EQ() and op <= MOP_GE() {
+                rv_load_val(inout b, RV_T0(), ins.a, val_off)
+                rv_load_val(inout b, RV_T1(), ins.b, val_off)
+                if op == MOP_EQ() {
+                    rv_xor(inout b, RV_T0(), RV_T0(), RV_T1())
+                    rv_sltiu(inout b, RV_T0(), RV_T0(), 1)
+                } else if op == MOP_NE() {
+                    rv_xor(inout b, RV_T0(), RV_T0(), RV_T1())
+                    rv_sltu(inout b, RV_T0(), RV_ZERO(), RV_T0())
+                } else if op == MOP_LT() {
+                    rv_slt(inout b, RV_T0(), RV_T0(), RV_T1())
+                } else if op == MOP_GT() {
+                    rv_slt(inout b, RV_T0(), RV_T1(), RV_T0())
+                } else if op == MOP_LE() {
+                    rv_slt(inout b, RV_T0(), RV_T1(), RV_T0())
+                    rv_xori(inout b, RV_T0(), RV_T0(), 1)
+                } else {
+                    // GE: !(a < b)
+                    rv_slt(inout b, RV_T0(), RV_T0(), RV_T1())
+                    rv_xori(inout b, RV_T0(), RV_T0(), 1)
+                }
+                rv_store_val(inout b, RV_T0(), ins.dst, val_off)
+            } else if op == MOP_CALL() {
+                let argc = ins.b
+                var ai: i32 = 0
+                while ai < argc and ai < 8 {
+                    let av = m.args.ptr[usize(ins.a + ai)]
+                    rv_load_val(inout b, RV_A0() + ai, av, val_off)
+                    ai += 1
+                }
+                var target_mi: i32 = -1
+                var fi2: usize = 0
+                while fi2 < m.funcs_len {
+                    if bytes_eq(m.funcs[fi2].name, ins.sym) {
+                        target_mi = i32(fi2)
+                        break
+                    }
+                    fi2 += 1
+                }
+                if target_mi >= 0 {
+                    rv_call_lbl(inout b, mir_fn_lbls.ptr[usize(target_mi)])
+                }
+                if ins.dst >= 0 {
+                    rv_store_val(inout b, RV_A0(), ins.dst, val_off)
+                }
+            } else if op == MOP_BR() {
+                rv_j_lbl(inout b, blk_lbls.ptr[usize(ins.a - fe.blocks_start)])
+            } else if op == MOP_BR_COND() {
+                rv_load_val(inout b, RV_T0(), ins.a, val_off)
+                rv_bnz_t0_lbl(inout b, blk_lbls.ptr[usize(ins.b - fe.blocks_start)])
+                rv_j_lbl(inout b, blk_lbls.ptr[usize(ins.c - fe.blocks_start)])
+            } else if op == MOP_RET() {
+                if ins.a >= 0 {
+                    rv_load_val(inout b, RV_A0(), ins.a, val_off)
+                } else {
+                    rv_addi(inout b, RV_A0(), RV_ZERO(), 0)
+                }
+                rv_addi(inout b, RV_SP(), RV_FP(), 0)
+                rv_ld(inout b, RV_RA(), RV_SP(), 8)
+                rv_ld(inout b, RV_FP(), RV_SP(), 0)
+                rv_addi(inout b, RV_SP(), RV_SP(), 16)
+                rv_ret(inout b)
+            }
+        }
+        bi += 1
+    }
+
+    mem_free(blk_lbls.ptr as *mut u8)
+    mem_free(alloca_off as *mut u8)
+    mem_free(val_off as *mut u8)
+}
+
+fn rv_write_elf64(code: *u8, code_len: usize, out_path: [u8]) -> bool {
+    let hdr_sz: u64 = 120
+    let vaddr: u64 = 0x00400000
+    let entry: u64 = vaddr + hdr_sz
+    let filesz: u64 = hdr_sz + u64(code_len)
+
+    var out = bytebuf_new(usize(filesz) + 16)
+    // ELF64 header (64 bytes), e_machine = 243 (EM_RISCV)
+    bytebuf_push(inout out, 0x7F); bytebuf_push(inout out, b'E'); bytebuf_push(inout out, b'L'); bytebuf_push(inout out, b'F')
+    bytebuf_push(inout out, 2) // ELFCLASS64
+    bytebuf_push(inout out, 1) // ELFDATA2LSB
+    bytebuf_push(inout out, 1) // EV_CURRENT
+    var zi: i32 = 0
+    while zi < 9 { bytebuf_push(inout out, 0); zi += 1 }
+    bytebuf_put_u16(inout out, 2)       // ET_EXEC
+    bytebuf_put_u16(inout out, 243)     // EM_RISCV
+    bytebuf_put_u32(inout out, 1)       // EV_CURRENT
+    bytebuf_put_u64(inout out, entry)   // e_entry
+    bytebuf_put_u64(inout out, 64)      // e_phoff
+    bytebuf_put_u64(inout out, 0)       // e_shoff
+    bytebuf_put_u32(inout out, 0)       // e_flags
+    bytebuf_put_u16(inout out, 64)      // e_ehsize
+    bytebuf_put_u16(inout out, 56)      // e_phentsize
+    bytebuf_put_u16(inout out, 1)       // e_phnum
+    bytebuf_put_u16(inout out, 64)      // e_shentsize
+    bytebuf_put_u16(inout out, 0)       // e_shnum
+    bytebuf_put_u16(inout out, 0)       // e_shstrndx
+
+    // PT_LOAD (56 bytes)
+    bytebuf_put_u32(inout out, 1)       // PT_LOAD
+    bytebuf_put_u32(inout out, 7)       // PF_R | PF_W | PF_X
+    bytebuf_put_u64(inout out, 0)       // p_offset
+    bytebuf_put_u64(inout out, vaddr)   // p_vaddr
+    bytebuf_put_u64(inout out, vaddr)   // p_paddr
+    bytebuf_put_u64(inout out, filesz)  // p_filesz
+    bytebuf_put_u64(inout out, filesz)  // p_memsz
+    bytebuf_put_u64(inout out, 0x1000)  // p_align
+
+    var ci: usize = 0
+    while ci < code_len {
+        bytebuf_push(inout out, code[ci])
+        ci += 1
+    }
+    let ok = write_file_all(out_path, out.ptr, out.len)
+    mem_free(out.ptr)
+    return ok
+}
+
+pub fn backend_compile_mir_rv64(
+    m: let MirModule,
+    env: let TypeEnv,
+    out_path: [u8],
+    diag: inout DiagBuf,
+) -> bool {
+    var b = rv_new()
+    var mir_fn_lbls = intpool_new(m.funcs_len + 1)
+    var main_idx: i32 = -1
+    var mi: usize = 0
+    while mi < m.funcs_len {
+        intpool_push(inout mir_fn_lbls, rv_new_label(inout b))
+        if bytes_eq(m.funcs[mi].name, "main") { main_idx = i32(mi) }
+        mi += 1
+    }
+    if main_idx < 0 {
+        diag_error(inout diag, out_path, 1, 1, "riscv64 backend: missing main() function")
+        mem_free(mir_fn_lbls.ptr as *mut u8)
+        rv_free(inout b)
+        return false
+    }
+
+    // _start: call main(); Linux riscv64 exit_group(a0) via a7=94, ecall
+    rv_call_lbl(inout b, mir_fn_lbls.ptr[usize(main_idx)])
+    rv_addi(inout b, RV_A7(), RV_ZERO(), 94)
+    rv_ecall(inout b)
+
+    mi = 0
+    while mi < m.funcs_len {
+        rv_emit_func(inout b, m, env, mi, mir_fn_lbls)
+        mi += 1
+    }
+
+    if not rv_patch(inout b) {
+        diag_error(inout diag, out_path, 1, 1, "riscv64 backend: unresolved branch/call label")
+        mem_free(mir_fn_lbls.ptr as *mut u8)
+        rv_free(inout b)
+        return false
+    }
+
+    let ok = rv_write_elf64(b.code.ptr as *u8, b.code.len, out_path)
+    mem_free(mir_fn_lbls.ptr as *mut u8)
+    rv_free(inout b)
+    if not ok {
+        diag_error(inout diag, out_path, 1, 1, "riscv64 backend: failed to write ELF64 binary")
+    }
+    return ok
+}

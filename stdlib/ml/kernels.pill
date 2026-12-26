@@ -1,0 +1,53 @@
+// stdlib/ml/kernels.pill — Zero-dependency `/ no_alloc` ML compute kernels (GEMM, ReLU, LayerNorm, MSE, SGD)
+
+// Row-major C[m, n] = A[m, k] * B[k, n] using `plow` data-parallel inner loop
+pub pea fn ml_gemm_f32(a: *f32, b: *f32, c: *mut f32, m: usize, n: usize, k_dim: usize) {
+    var i: usize = 0
+    while i < m {
+        let c_off = i * n
+        plow j in 0..n {
+            c[c_off + j] = 0.0
+        }
+        var k: usize = 0
+        while k < k_dim {
+            let aik = a[i * k_dim + k]
+            let b_off = k * n
+            plow j in 0..n {
+                c[c_off + j] = c[c_off + j] + aik * b[b_off + j]
+            }
+            k += 1
+        }
+        i += 1
+    }
+}
+
+pub pea fn ml_relu_f32(x: *f32, out: *mut f32, n: usize) {
+    plow i in 0..n {
+        let v = x[i]
+        if v > 0.0 { out[i] = v } else { out[i] = 0.0 }
+    }
+}
+
+pub pea fn ml_relu_grad_f32(x: *f32, dy: *f32, dx: *mut f32, n: usize) {
+    plow i in 0..n {
+        if x[i] > 0.0 { dx[i] = dy[i] } else { dx[i] = 0.0 }
+    }
+}
+
+pub pea fn ml_mse_loss_f64(pred: *f64, target: *f64, n: usize) -> f64 {
+    if n == 0 { return 0.0 }
+    var sum: f64 = 0.0
+    var i: usize = 0
+    while i < n {
+        let d = pred[i] - target[i]
+        sum = sum + d * d
+        i += 1
+    }
+    return sum / f64(i64(n))
+}
+
+pub pea fn ml_sgd_step_f64(w: *mut f64, grad: *f64, lr: f64, n: usize) {
+    plow i in 0..n {
+        w[i] = w[i] - lr * grad[i]
+    }
+}

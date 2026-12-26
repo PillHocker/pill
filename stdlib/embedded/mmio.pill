@@ -1,0 +1,41 @@
+// stdlib/embedded/mmio.pill — Bare-metal typed MMIO register primitives (`/ no_alloc`)
+
+pub struct MmioReg32 {
+    addr: *mut u32,
+}
+
+pub struct MmioReg64 {
+    addr: *mut u64,
+}
+
+pub fn mmio32_at(ptr: *mut u32) -> MmioReg32 / no_alloc {
+    return MmioReg32 { addr: ptr }
+}
+
+pub fn mmio64_at(ptr: *mut u64) -> MmioReg64 / no_alloc {
+    return MmioReg64 { addr: ptr }
+}
+
+pub fn mmio_read32(reg: MmioReg32) -> u32 / no_alloc {
+    return reg.addr[0]
+}
+
+pub fn mmio_write32(reg: inout MmioReg32, val: u32) / no_alloc {
+    reg.addr[0] = val
+}
+
+pub fn mmio_set_bits32(reg: inout MmioReg32, mask: u32) / no_alloc {
+    reg.addr[0] = reg.addr[0] | mask
+}
+
+pub fn mmio_clear_bits32(reg: inout MmioReg32, mask: u32) / no_alloc {
+    reg.addr[0] = reg.addr[0] & (mask ^ 0xFFFFFFFF)
+}
+
+pub fn mmio_read64(reg: MmioReg64) -> u64 / no_alloc {
+    return reg.addr[0]
+}
+
+pub fn mmio_write64(reg: inout MmioReg64, val: u64) / no_alloc {
+    reg.addr[0] = val
+}

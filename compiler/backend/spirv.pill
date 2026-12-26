@@ -64,6 +64,10 @@ pub fn backend_compile_mir_spirv(
     //   3 = OpTypeInt(32, 1)
     //   4 = OpTypeFloat(32)
     //   5 = OpConstant(i32, 0)
+    //   6 = OpConstant(f32, 0.0)
+    //   7 = OpConstant(u32, 2)  (Scope Workgroup)
+    //   8 = OpConstant(u32, 264) (MemorySemantics WorkgroupMemory | AcquireRelease)
+    //   9 = OpTypeInt(32, 0)
     //   next_id starts at 10
     var next_id: u32 = 10
     var fn_ids = intpool_new(kernels.len + 1)
@@ -104,7 +108,11 @@ pub fn backend_compile_mir_spirv(
     spv_op(inout body, 33, 3); spv_word(inout body, 2); spv_word(inout body, 1)            // OpTypeFunction %2 %1
     spv_op(inout body, 21, 4); spv_word(inout body, 3); spv_word(inout body, 32); spv_word(inout body, 1) // OpTypeInt %3 32 1
     spv_op(inout body, 22, 3); spv_word(inout body, 4); spv_word(inout body, 32)           // OpTypeFloat %4 32
+    spv_op(inout body, 21, 4); spv_word(inout body, 9); spv_word(inout body, 32); spv_word(inout body, 0) // OpTypeInt %9 32 0
     spv_op(inout body, 43, 4); spv_word(inout body, 3); spv_word(inout body, 5); spv_word(inout body, 0) // OpConstant %3 %5 = 0
+    spv_op(inout body, 43, 4); spv_word(inout body, 4); spv_word(inout body, 6); spv_word(inout body, 0) // OpConstant %4 %6 = 0.0
+    spv_op(inout body, 43, 4); spv_word(inout body, 9); spv_word(inout body, 7); spv_word(inout body, 2) // OpConstant %9 %7 = Workgroup(2)
+    spv_op(inout body, 43, 4); spv_word(inout body, 9); spv_word(inout body, 8); spv_word(inout body, 264) // OpConstant %9 %8 = WorkgroupMemory|AcqRel
 
     // Emit functions
     ki = 0
@@ -126,12 +134,13 @@ pub fn backend_compile_mir_spirv(
             next_id += 1
             bi += 1
         }
-        // Map SSA vregs -> SPIR-V IDs (default to %5 = 0 if not defined as pure arith)
+        // Map SSA vregs -> SPIR-V IDs (track int vs float type for strict SPIR-V validation)
         var nv = fe.next_val
         if nv < 1 { nv = 1 }
         let v_spv = mem_alloc(usize(nv) * 4) as *mut u32
+        let v_fp = mem_alloc(usize(nv))
         var vi: i32 = 0
-        while vi < nv { v_spv[usize(vi)] = 5; vi += 1 }
+        while vi < nv { v_spv[usize(vi)] = 5; v_fp[usize(vi)] = 0; vi += 1 }
 
         bi = 0
         while bi < fe.blocks_count {
@@ -143,19 +152,43 @@ pub fn backend_compile_mir_spirv(
                 cur = ins.pad
                 if ins.dead != 0 { continue }
                 let op = ins.op
-                if op == MOP_ADD() or op == MOP_SUB() or op == MOP_MUL() {
+                if op == MOP_ADD() or op == MOP_SUB() or op == MOP_MUL() or op == MOP_DIV() {
+                    let is_fp = ins.ty_id == TID_F32() or ins.ty_id == TID_F64()
                     let id = next_id; next_id += 1
-                    let a_id = v_spv[usize(ins.a)]
-                    let b_id = v_spv[usize(ins.b)]
-                    var sop: u32 = 128 // OpIAdd
-                    if op == MOP_SUB() { sop = 130 } // OpISub
-                    else if op == MOP_MUL() { sop = 132 } // OpIMul
-                    spv_op(inout body, sop, 5)
-                    spv_word(inout body, 3)
-                    spv_word(inout body, id)
-                    spv_word(inout body, a_id)
-                    spv_word(inout body, b_id)
-                    if ins.dst >= 0 { v_spv[usize(ins.dst)] = id }
+                    var a_id: u32 = 5
+                    var b_id: u32 = 5
+                    if is_fp {
+                        a_id = 6; b_id = 6
+                        if ins.a >= 0 and ins.a < nv and v_fp[usize(ins.a)] != 0 { a_id = v_spv[usize(ins.a)] }
+                        if ins.b >= 0 and ins.b < nv and v_fp[usize(ins.b)] != 0 { b_id = v_spv[usize(ins.b)] }
+                        var sop: u32 = 129 // OpFAdd
+                        if op == MOP_SUB() { sop = 131 } // OpFSub
+                        else if op == MOP_MUL() { sop = 133 } // OpFMul
+                        else if op == MOP_DIV() { sop = 136 } // OpFDiv
+                        spv_op(inout body, sop, 5)
+                        spv_word(inout body, 4)
+                        spv_word(inout body, id)
+                        spv_word(inout body, a_id)
+                        spv_word(inout body, b_id)
+                        if ins.dst >= 0 { v_spv[usize(ins.dst)] = id; v_fp[usize(ins.dst)] = 1 }
+                    } else if op != MOP_DIV() {
+                        if ins.a >= 0 and ins.a < nv and v_fp[usize(ins.a)] == 0 { a_id = v_spv[usize(ins.a)] }
+                        if ins.b >= 0 and ins.b < nv and v_fp[usize(ins.b)] == 0 { b_id = v_spv[usize(ins.b)] }
+                        var sop: u32 = 128 // OpIAdd
+                        if op == MOP_SUB() { sop = 130 } // OpISub
+                        else if op == MOP_MUL() { sop = 132 } // OpIMul
+                        spv_op(inout body, sop, 5)
+                        spv_word(inout body, 3)
+                        spv_word(inout body, id)
+                        spv_word(inout body, a_id)
+                        spv_word(inout body, b_id)
+                        if ins.dst >= 0 { v_spv[usize(ins.dst)] = id; v_fp[usize(ins.dst)] = 0 }
+                    }
+                } else if op == MOP_CALL() and bytes_eq(ins.sym, "gpu_barrier") {
+                    spv_op(inout body, 224, 4) // OpControlBarrier
+                    spv_word(inout body, 7)    // Execution: Workgroup
+                    spv_word(inout body, 7)    // Memory: Workgroup
+                    spv_word(inout body, 8)    // Semantics: WorkgroupMemory | AcquireRelease
                 } else if op == MOP_BR() {
                     let tgt = ins.a - fe.blocks_start
                     spv_op(inout body, 249, 2); spv_word(inout body, u32(blk_ids.ptr[usize(tgt)])) // OpBranch
@@ -171,6 +204,7 @@ pub fn backend_compile_mir_spirv(
             bi += 1
         }
         spv_op(inout body, 56, 1) // OpFunctionEnd
+        mem_free(v_fp)
         mem_free(v_spv as *mut u8)
         mem_free(blk_ids.ptr as *mut u8)
         ki += 1

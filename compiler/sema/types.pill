@@ -1673,7 +1673,8 @@ fn check_effects_and_no_alloc(env: inout TypeEnv, ar: let AstArena, diag: inout 
     var fi: usize = 0
     while fi < env.funcs_len {
         let fe = env.funcs[fi]
-        if fe.is_extern == 0 and (fe.pad & 64) != 0 {
+        let is_pea = fe.decl_id > 0 and (ar.ptr[usize(fe.decl_id)].pad & 32768) != 0
+        if fe.is_extern == 0 and ((fe.pad & 64) != 0 or is_pea) {
             let fn_node = ar.ptr[usize(fe.decl_id)]
             if (fe.pad & 4) != 0 {
                 diag_error(inout diag, ast_file(ar, fe.decl_id), fn_node.line, fn_node.col, "/ no_alloc function cannot also declare Alloc effect")

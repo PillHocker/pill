@@ -86,6 +86,9 @@ pub fn TK_PERCENTEQ() -> i32 { return 91 }
 pub fn TK_AMPEQ() -> i32     { return 92 }
 pub fn TK_PIPEEQ() -> i32    { return 93 }
 pub fn TK_CARETEQ() -> i32   { return 94 }
+pub fn TK_PLY() -> i32       { return 95 }
+pub fn TK_PLOW() -> i32      { return 96 }
+pub fn TK_PEA() -> i32       { return 97 }
 
 pub struct Token {
     kind: i32,
@@ -161,5 +164,8 @@ pub fn lookup_keyword(lex: [u8]) -> i32 {
     if bytes_eq(lex, "comptime") { return TK_COMPTIME() }
     if bytes_eq(lex, "subscript") { return TK_SUBSCRIPT() }
     if bytes_eq(lex, "yield") { return TK_YIELD() }
+    if bytes_eq(lex, "ply") { return TK_PLY() }
+    if bytes_eq(lex, "plow") { return TK_PLOW() }
+    if bytes_eq(lex, "pea") { return TK_PEA() }
     return TK_IDENT()
 }

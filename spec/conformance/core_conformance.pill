@@ -1,0 +1,102 @@
+// spec/conformance/core_conformance.pill — Core language conformance suite (Dev & Release parity)
+// Verifies arithmetic, floats, ranges, generics, Option/Result/?, algebraic effects, comptime, and / no_alloc.
+
+enum EvalErr {
+    Zero,
+    TooLarge(val: i64),
+}
+
+struct Pair[T] {
+    a: T,
+    b: T,
+}
+
+fn swap_sum[T](p: Pair[T]) -> Pair[T] / no_alloc {
+    return Pair[T] { a: p.b, b: p.a }
+}
+
+effect Scale {
+    fn mul(x: i64) -> i64
+}
+
+fn by2(x: i64) -> i64 { return x * 2 }
+fn by3(x: i64) -> i64 { return x * 3 }
+
+fn apply_scale(x: i64) -> i64 / Scale {
+    return Scale.mul(x)
+}
+
+fn checked_div100(x: i64) -> Result[i64, EvalErr] / no_alloc {
+    if x == 0 { return Err(Zero) }
+    if x > 50 { return Err(TooLarge(val: x)) }
+    return Ok(100 / x)
+}
+
+fn chain_div(a: i64, b: i64) -> Result[i64, EvalErr] / no_alloc {
+    let x = checked_div100(a)?
+    let y = checked_div100(b)?
+    return Ok(x + y)
+}
+
+fn fib(n: i64) -> i64 / no_alloc {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() -> i32 {
+    // 1. Comptime folding
+    let ct = comptime {
+        var s: i64 = 0
+        var k: i64 = 1
+        while k <= 10 { s += k; k += 1 }
+        s
+    }
+    if ct != 55 { return 1 }
+
+    // 2. Exclusive & inclusive ranges
+    var r1: i64 = 0
+    for i in 0..10 { r1 += i64(i) }
+    var r2: i64 = 0
+    for i in 1..=10 { r2 += i64(i) }
+    if r1 != 45 or r2 != 55 { return 2 }
+
+    // 3. Generics
+    let p = swap_sum[i64](Pair[i64] { a: 7, b: 13 })
+    if p.a != 13 or p.b != 7 { return 3 }
+
+    // 4. Algebraic effects + lexical restore
+    var eff_ok = false
+    with Scale(by2) {
+        let a = apply_scale(5)
+        var b: i64 = 0
+        with Scale(by3) {
+            b = apply_scale(5)
+        }
+        let c = apply_scale(5)
+        if a == 10 and b == 15 and c == 10 { eff_ok = true }
+    }
+    if not eff_ok { return 4 }
+
+    // 5. Result & ? propagation
+    let ok_r = chain_div(10, 20)
+    let err_r = chain_div(0, 20)
+    var r_ok = false
+    match ok_r {
+        Ok(v) => { if v == 15 { r_ok = true } }
+        Err(_) => {}
+    }
+    var r_err = false
+    match err_r {
+        Ok(_) => {}
+        Err(Zero) => { r_err = true }
+        Err(_) => {}
+    }
+    if not r_ok or not r_err { return 5 }
+
+    // 6. Recursion & float math
+    if fib(10) != 55 { return 6 }
+    let f: f64 = 2.5 * 4.0 + 1.5
+    if i64(f) != 11 { return 7 }
+
+    return 0
+}

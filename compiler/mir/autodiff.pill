@@ -17,10 +17,12 @@ pub fn mir_synthesize_autodiff(m: inout MirModule, env: let TypeEnv, ar: let Ast
                 is_grad = true
             }
         }
-        if not is_grad or m.funcs[fi].ret_ty != TID_F64() or m.funcs[fi].blocks_count != 1 {
+        if not is_grad or (m.funcs[fi].ret_ty != TID_F64() and m.funcs[fi].ret_ty != TID_F32()) or m.funcs[fi].blocks_count != 1 {
             fi += 1
             continue
         }
+        let fty = m.funcs[fi].ret_ty
+        let fsz: i32 = if fty == TID_F32() { 4 } else { 8 }
 
         // Look up target `grad_<fname>` declaration in TypeEnv (if user declared `extern` or stub, or emit new MIR fn)
         var gname_buf = bytebuf_new(fname.len + 6)
@@ -105,10 +107,12 @@ pub fn mir_synthesize_autodiff(m: inout MirModule, env: let TypeEnv, ar: let Ast
             op: MOP_BLOCK_PARAM(), dst: out_ptr, ty_id: TID_USIZE(), a: n_params, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
         })
 
-        // Seed output adjoint: adj[ret_val] = 1.0 (IEEE-754 f64 1.0 = 0x3FF0000000000000)
-        let one_f64 = mir_emit_const(inout m, gfi, gblk, TID_F64(), 0x3FF0000000000000)
-        let zero_f64 = mir_emit_const(inout m, gfi, gblk, TID_F64(), 0)
-        adj[usize(ret_val)] = one_f64
+        // Seed output adjoint: adj[ret_val] = 1.0 (IEEE-754 f64 1.0 or f32 1.0)
+        var one_bits: u64 = 0x3FF0000000000000
+        if fty == TID_F32() { one_bits = 0x3F800000 }
+        let one_f = mir_emit_const(inout m, gfi, gblk, fty, one_bits)
+        let zero_f = mir_emit_const(inout m, gfi, gblk, fty, 0)
+        adj[usize(ret_val)] = one_f
 
         // Reverse pass: walk instructions backwards and accumulate adjoints
         var ri: isize = isize(inst_list.len) - 1
@@ -119,52 +123,52 @@ pub fn mir_synthesize_autodiff(m: inout MirModule, env: let TypeEnv, ar: let Ast
                 let da = adj[usize(ins.dst)]
                 if op == MOP_COPY() {
                     if adj[usize(ins.a)] < 0 { adj[usize(ins.a)] = da }
-                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.a)], da) }
+                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), fty, adj[usize(ins.a)], da) }
                 } else if op == MOP_NEG() {
                     let nd = mir_fresh_val(inout m, gfi)
                     let _en = mir_emit(inout m, gblk, MirInst {
-                        op: MOP_NEG(), dst: nd, ty_id: TID_F64(), a: da, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                        op: MOP_NEG(), dst: nd, ty_id: fty, a: da, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
                     })
                     if adj[usize(ins.a)] < 0 { adj[usize(ins.a)] = nd }
-                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.a)], nd) }
+                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), fty, adj[usize(ins.a)], nd) }
                 } else if op == MOP_ADD() {
                     // d(a+b): adj[a] += da, adj[b] += da
                     if adj[usize(ins.a)] < 0 { adj[usize(ins.a)] = da }
-                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.a)], da) }
+                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), fty, adj[usize(ins.a)], da) }
                     if adj[usize(ins.b)] < 0 { adj[usize(ins.b)] = da }
-                    else { adj[usize(ins.b)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.b)], da) }
+                    else { adj[usize(ins.b)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), fty, adj[usize(ins.b)], da) }
                 } else if op == MOP_SUB() {
                     // d(a-b): adj[a] += da, adj[b] -= da
                     if adj[usize(ins.a)] < 0 { adj[usize(ins.a)] = da }
-                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.a)], da) }
+                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), fty, adj[usize(ins.a)], da) }
                     let nd = mir_fresh_val(inout m, gfi)
                     let _en = mir_emit(inout m, gblk, MirInst {
-                        op: MOP_NEG(), dst: nd, ty_id: TID_F64(), a: da, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                        op: MOP_NEG(), dst: nd, ty_id: fty, a: da, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
                     })
                     if adj[usize(ins.b)] < 0 { adj[usize(ins.b)] = nd }
-                    else { adj[usize(ins.b)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.b)], nd) }
+                    else { adj[usize(ins.b)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), fty, adj[usize(ins.b)], nd) }
                 } else if op == MOP_MUL() {
                     // d(a*b): adj[a] += da * b, adj[b] += da * a
-                    let ca = mir_emit_bin(inout m, gfi, gblk, MOP_MUL(), TID_F64(), da, fwd[usize(ins.b)])
+                    let ca = mir_emit_bin(inout m, gfi, gblk, MOP_MUL(), fty, da, fwd[usize(ins.b)])
                     if adj[usize(ins.a)] < 0 { adj[usize(ins.a)] = ca }
-                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.a)], ca) }
-                    let cb = mir_emit_bin(inout m, gfi, gblk, MOP_MUL(), TID_F64(), da, fwd[usize(ins.a)])
+                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), fty, adj[usize(ins.a)], ca) }
+                    let cb = mir_emit_bin(inout m, gfi, gblk, MOP_MUL(), fty, da, fwd[usize(ins.a)])
                     if adj[usize(ins.b)] < 0 { adj[usize(ins.b)] = cb }
-                    else { adj[usize(ins.b)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.b)], cb) }
+                    else { adj[usize(ins.b)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), fty, adj[usize(ins.b)], cb) }
                 } else if op == MOP_DIV() {
                     // d(a/b): adj[a] += da / b, adj[b] -= da * a / (b * b)
-                    let ca = mir_emit_bin(inout m, gfi, gblk, MOP_DIV(), TID_F64(), da, fwd[usize(ins.b)])
+                    let ca = mir_emit_bin(inout m, gfi, gblk, MOP_DIV(), fty, da, fwd[usize(ins.b)])
                     if adj[usize(ins.a)] < 0 { adj[usize(ins.a)] = ca }
-                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.a)], ca) }
-                    let bb = mir_emit_bin(inout m, gfi, gblk, MOP_MUL(), TID_F64(), fwd[usize(ins.b)], fwd[usize(ins.b)])
-                    let num = mir_emit_bin(inout m, gfi, gblk, MOP_MUL(), TID_F64(), da, fwd[usize(ins.a)])
-                    let q = mir_emit_bin(inout m, gfi, gblk, MOP_DIV(), TID_F64(), num, bb)
+                    else { adj[usize(ins.a)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), fty, adj[usize(ins.a)], ca) }
+                    let bb = mir_emit_bin(inout m, gfi, gblk, MOP_MUL(), fty, fwd[usize(ins.b)], fwd[usize(ins.b)])
+                    let num = mir_emit_bin(inout m, gfi, gblk, MOP_MUL(), fty, da, fwd[usize(ins.a)])
+                    let q = mir_emit_bin(inout m, gfi, gblk, MOP_DIV(), fty, num, bb)
                     let neg_q = mir_fresh_val(inout m, gfi)
                     let _en = mir_emit(inout m, gblk, MirInst {
-                        op: MOP_NEG(), dst: neg_q, ty_id: TID_F64(), a: q, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+                        op: MOP_NEG(), dst: neg_q, ty_id: fty, a: q, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
                     })
                     if adj[usize(ins.b)] < 0 { adj[usize(ins.b)] = neg_q }
-                    else { adj[usize(ins.b)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), TID_F64(), adj[usize(ins.b)], neg_q) }
+                    else { adj[usize(ins.b)] = mir_emit_bin(inout m, gfi, gblk, MOP_ADD(), fty, adj[usize(ins.b)], neg_q) }
                 }
             }
             ri -= 1
@@ -173,11 +177,11 @@ pub fn mir_synthesize_autodiff(m: inout MirModule, env: let TypeEnv, ar: let Ast
         // Store gradients out_grad[pi] = adj[param_v[pi]]
         pi = 0
         while pi < n_params {
-            var gv = zero_f64
+            var gv = zero_f
             let pv = param_v.ptr[usize(pi)]
             if pv >= 0 and adj[usize(pv)] >= 0 { gv = adj[usize(pv)] }
-            let slot_p = mir_emit_gep_const(inout m, gfi, gblk, out_ptr, pi * 8, TID_USIZE())
-            mir_emit_store(inout m, gblk, slot_p, gv, TID_F64())
+            let slot_p = mir_emit_gep_const(inout m, gfi, gblk, out_ptr, pi * fsz, TID_USIZE())
+            mir_emit_store(inout m, gblk, slot_p, gv, fty)
             pi += 1
         }
         mir_emit_ret(inout m, gblk, -1, TID_VOID())

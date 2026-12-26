@@ -130,6 +130,7 @@ pub fn parse_file(
             else if bytes_eq(aname, "test") { fn_attrs = fn_attrs | 2048 }
             else if bytes_eq(aname, "kernel") { fn_attrs = fn_attrs | 4096 }
             else if bytes_eq(aname, "grad") { fn_attrs = fn_attrs | 8192 }
+            else if bytes_eq(aname, "verify") { fn_attrs = fn_attrs | 16384 }
             else { diag_error(inout diag, p.file_name, at.line, at.col, "unknown function attribute") }
         }
         var is_pub: i32 = 0
@@ -145,6 +146,7 @@ pub fn parse_file(
             else if bytes_eq(aname, "test") { fn_attrs = fn_attrs | 2048 }
             else if bytes_eq(aname, "kernel") { fn_attrs = fn_attrs | 4096 }
             else if bytes_eq(aname, "grad") { fn_attrs = fn_attrs | 8192 }
+            else if bytes_eq(aname, "verify") { fn_attrs = fn_attrs | 16384 }
             else { diag_error(inout diag, p.file_name, at.line, at.col, "unknown function attribute") }
         }
         let k = p_peek(p).kind
@@ -155,6 +157,11 @@ pub fn parse_file(
         } else if k == TK_FN() {
             let id = parse_fn(inout p, inout ar, is_pub, 0, inout diag)
             ar.ptr[usize(id)].pad = ar.ptr[usize(id)].pad | fn_attrs
+            intpool_push(inout decls, id)
+        } else if k == TK_PEA() {
+            p_advance(inout p) // pea
+            let id = parse_fn(inout p, inout ar, is_pub, 0, inout diag)
+            ar.ptr[usize(id)].pad = ar.ptr[usize(id)].pad | fn_attrs | 32768
             intpool_push(inout decls, id)
         } else if k == TK_STRUCT() {
             let id = parse_struct(inout p, inout ar, is_pub, inout diag)
@@ -614,7 +621,7 @@ fn parse_block(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i32 
 }
 
 fn is_stmt_starter(k: i32) -> bool {
-    return k == TK_LET() or k == TK_VAR() or k == TK_RETURN() or k == TK_BREAK() or k == TK_CONTINUE() or k == TK_WHILE() or k == TK_FOR()
+    return k == TK_LET() or k == TK_VAR() or k == TK_RETURN() or k == TK_BREAK() or k == TK_CONTINUE() or k == TK_WHILE() or k == TK_FOR() or k == TK_PLOW() or k == TK_PLY() or k == TK_PEA()
 }
 
 fn parse_stmt(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i32 {
@@ -641,9 +648,9 @@ fn parse_stmt(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i32 {
         ar.ptr[usize(id)].c = init_id
         return id
     }
-    if t.kind == TK_WITH() {
+    if t.kind == TK_WITH() or t.kind == TK_PLY() {
         p_advance(inout p)
-        let en = p_expect(inout p, TK_IDENT(), "expected effect name after 'with'", inout diag)
+        let en = p_expect(inout p, TK_IDENT(), "expected effect name after 'with'/'ply'", inout diag)
         p_expect(inout p, TK_LPAREN(), "expected '('", inout diag)
         var handlers = intpool_new(4)
         if not p_check(p, TK_RPAREN()) {
@@ -702,7 +709,8 @@ fn parse_stmt(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i32 {
         ar.ptr[usize(id)].b = body
         return id
     }
-    if t.kind == TK_FOR() {
+    if t.kind == TK_FOR() or t.kind == TK_PLOW() {
+        let is_plow = t.kind == TK_PLOW()
         p_advance(inout p)
         let vt = p_expect(inout p, TK_IDENT(), "expected loop variable", inout diag)
         p_expect(inout p, TK_IN(), "expected 'in'", inout diag)
@@ -716,6 +724,7 @@ fn parse_stmt(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i32 {
         ar.ptr[usize(id)].name_len = vt.len
         ar.ptr[usize(id)].a = iter
         ar.ptr[usize(id)].b = body
+        if is_plow { ar.ptr[usize(id)].pad = 1 }
         return id
     }
 
@@ -917,6 +926,10 @@ fn parse_primary(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i3
         return parse_match(inout p, inout ar, inout diag)
     }
     if t.kind == TK_LBRACE() {
+        return parse_block(inout p, inout ar, inout diag)
+    }
+    if t.kind == TK_PEA() {
+        p_advance(inout p)
         return parse_block(inout p, inout ar, inout diag)
     }
     if t.kind == TK_COMPTIME() {

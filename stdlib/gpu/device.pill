@@ -1,0 +1,57 @@
+// stdlib/gpu/device.pill — Unified GPU device, buffer, and dispatch descriptor API
+// Provides a zero-dependency host-side representation of GPU buffers, 3D launch grids,
+// and CPU-fallback dispatch for portable testing alongside native PTX/SPIR-V kernels.
+
+pub struct Dim3 {
+    x: u32,
+    y: u32,
+    z: u32,
+}
+
+pub struct GpuBufferF32 {
+    host_ptr: *mut f32,
+    len: usize,
+    device_id: u32,
+}
+
+pub struct GpuBufferF64 {
+    host_ptr: *mut f64,
+    len: usize,
+    device_id: u32,
+}
+
+pub struct GpuLaunchConfig {
+    grid: Dim3,
+    block: Dim3,
+    shared_bytes: u32,
+}
+
+pub fn dim3(x: u32, y: u32, z: u32) -> Dim3 / no_alloc {
+    return Dim3 { x: x, y: y, z: z }
+}
+
+pub fn gpu_grid_1d(total: u32, block_x: u32) -> GpuLaunchConfig / no_alloc {
+    let gx = (total + block_x - 1) / block_x
+    return GpuLaunchConfig {
+        grid: Dim3 { x: gx, y: 1, z: 1 },
+        block: Dim3 { x: block_x, y: 1, z: 1 },
+        shared_bytes: 0,
+    }
+}
+
+pub fn gpu_grid_2d(width: u32, height: u32, bx: u32, by: u32) -> GpuLaunchConfig / no_alloc {
+    let gx = (width + bx - 1) / bx
+    let gy = (height + by - 1) / by
+    return GpuLaunchConfig {
+        grid: Dim3 { x: gx, y: gy, z: 1 },
+        block: Dim3 { x: bx, y: by, z: 1 },
+        shared_bytes: 0,
+    }
+}
+
+pub fn gpu_total_threads(cfg: GpuLaunchConfig) -> u64 / no_alloc {
+    let gx = u64(cfg.grid.x) * u64(cfg.block.x)
+    let gy = u64(cfg.grid.y) * u64(cfg.block.y)
+    let gz = u64(cfg.grid.z) * u64(cfg.block.z)
+    return gx * gy * gz
+}

@@ -1,0 +1,66 @@
+// stdlib/cluster/mesh.pill — Zero-allocation service mesh routing, health bitmaps, and backpressure
+
+pub struct ClusterMesh {
+    node_count: u32,
+    healthy_mask: u64,
+    rr_cursor: u32,
+    inflight: u32,
+    max_inflight: u32,
+    routed_ok: u64,
+    rejected_backpressure: u64,
+}
+
+pub pea fn mesh_new(node_count: u32, max_inflight: u32) -> ClusterMesh {
+    var mask: u64 = 0
+    var i: u32 = 0
+    while i < node_count and i < 64 {
+        mask = mask | (1 << u64(i))
+        i += 1
+    }
+    return ClusterMesh {
+        node_count: node_count,
+        healthy_mask: mask,
+        rr_cursor: 0,
+        inflight: 0,
+        max_inflight: max_inflight,
+        routed_ok: 0,
+        rejected_backpressure: 0,
+    }
+}
+
+pub pea fn mesh_mark_down(m: inout ClusterMesh, node_id: u32) {
+    if node_id < 64 {
+        m.healthy_mask = m.healthy_mask & ((1 << u64(node_id)) ^ 0xFFFFFFFFFFFFFFFF)
+    }
+}
+
+pub pea fn mesh_mark_up(m: inout ClusterMesh, node_id: u32) {
+    if node_id < 64 {
+        m.healthy_mask = m.healthy_mask | (1 << u64(node_id))
+    }
+}
+
+// Select next healthy node via round-robin with backpressure check.
+// Returns node_id >= 0 on success, or -1 if overloaded or no healthy nodes exist.
+pub pea fn mesh_acquire_node(m: inout ClusterMesh) -> i32 {
+    if m.inflight >= m.max_inflight {
+        m.rejected_backpressure += 1
+        return -1
+    }
+    var tried: u32 = 0
+    while tried < m.node_count {
+        let cand = (m.rr_cursor + tried) % m.node_count
+        if ((m.healthy_mask >> u64(cand)) & 1) != 0 {
+            m.rr_cursor = (cand + 1) % m.node_count
+            m.inflight += 1
+            m.routed_ok += 1
+            return i32(cand)
+        }
+        tried += 1
+    }
+    return -1
+}
+
+pub pea fn mesh_release_node(m: inout ClusterMesh) {
+    if m.inflight > 0 { m.inflight -= 1 }
+}

@@ -216,7 +216,7 @@ module.exports = grammar({
     ),
 
     for_statement: $ => seq(
-      'for',
+      choice('for', 'plow'),
       field('pattern', $.identifier),
       'in',
       field('value', $._expression),

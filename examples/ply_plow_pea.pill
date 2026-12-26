@@ -1,0 +1,45 @@
+// examples/ply_plow_pea.pill — Pill signature keywords: `ply`, `plow`, and `pea`
+// Run with: pillc run examples/ply_plow_pea.pill
+
+effect Math {
+    fn combine(a: i64, b: i64) -> i64
+    fn scale(x: i64) -> i64
+}
+
+pea fn add_op(a: i64, b: i64) -> i64 { return a + b }
+pea fn mul_op(a: i64, b: i64) -> i64 { return a * b }
+pea fn dbl(x: i64) -> i64 { return x * 2 }
+pea fn tri(x: i64) -> i64 { return x * 3 }
+
+fn compute(a: i64, b: i64) -> i64 / Math {
+    return Math.scale(Math.combine(a, b))
+}
+
+pea fn sum_squares(n: i64) -> i64 {
+    return pea {
+        var acc: i64 = 0
+        plow i in 1..=n {
+            let v = i64(i)
+            acc += v * v
+        }
+        acc
+    }
+}
+
+fn main() -> i32 {
+    var total: i64 = 0
+    ply Math(add_op, dbl) {
+        let outer = compute(3, 4)      // (3 + 4) * 2 = 14
+        var inner: i64 = 0
+        ply Math(mul_op, tri) {
+            inner = compute(3, 4)      // (3 * 4) * 3 = 36
+        }
+        let restored = compute(5, 6)   // (5 + 6) * 2 = 22
+        total = outer + inner + restored
+    }
+    let sq = sum_squares(5)            // 1 + 4 + 9 + 16 + 25 = 55
+    if total == 72 and sq == 55 {
+        return 0
+    }
+    return 1
+}

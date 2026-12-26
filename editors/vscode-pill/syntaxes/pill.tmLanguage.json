@@ -215,7 +215,7 @@
       ]
     },
     "for-binding": {
-      "match": "\\b(for)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(in)\\b",
+      "match": "\\b(for|plow)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(in)\\b",
       "captures": {
         "1": { "name": "keyword.control.loop.pill" },
         "2": { "name": "variable.other.declaration.loop.pill" },
@@ -225,9 +225,9 @@
 
     "keywords": {
       "patterns": [
-        { "name": "keyword.control.conditional.pill", "match": "\\b(if|else|match)\\b" },
-        { "name": "keyword.control.loop.pill", "match": "\\b(while|for|in|break|continue)\\b" },
-        { "name": "keyword.control.flow.pill", "match": "\\b(return|yield)\\b" },
+        { "name": "keyword.control.conditional.pill", "match": "\\b(if|else|match|ply|with)\\b" },
+        { "name": "keyword.control.loop.pill", "match": "\\b(while|for|plow|in|break|continue)\\b" },
+        { "name": "keyword.control.flow.pill", "match": "\\b(return|yield|pea)\\b" },
         { "name": "keyword.control.import.pill", "match": "\\bimport\\b" },
         { "name": "keyword.other.effect.pill", "match": "\\b(with|comptime|subscript)\\b" },
         { "name": "storage.type.pill", "match": "\\b(fn|struct|enum|effect|let|var)\\b" },

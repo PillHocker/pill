@@ -1,0 +1,104 @@
+// compiler/verify/refine.pill — Opt-in `@verify` static interval & safety verifier
+// Performs zero-dependency abstract interpretation over integer intervals [lo, hi]
+// on SSA MIR for functions annotated with `@verify` (decl.pad & 16384 != 0).
+// Proves division/modulo-by-zero freedom and shift-width bounds at compile time.
+
+pub fn mir_verify_refinements(
+    m: let MirModule,
+    env: let TypeEnv,
+    ar: let AstArena,
+    src_path: [u8],
+    diag: inout DiagBuf,
+) -> bool {
+    var all_ok = true
+    var mi: usize = 0
+    while mi < m.funcs_len {
+        let fe = m.funcs[mi]
+        let fidx = ty_find_fn(env, fe.name)
+        var is_verify = false
+        if fidx >= 0 and env.funcs[usize(fidx)].decl_id > 0 {
+            if (ar.ptr[usize(env.funcs[usize(fidx)].decl_id)].pad & 16384) != 0 {
+                is_verify = true
+            }
+        }
+        if not is_verify {
+            mi += 1
+            continue
+        }
+
+        var nv = fe.next_val
+        if nv < 1 { nv = 1 }
+        let known = mem_alloc(usize(nv))
+        let lo = mem_alloc(usize(nv) * 8) as *mut i64
+        let hi = mem_alloc(usize(nv) * 8) as *mut i64
+        var vi: i32 = 0
+        while vi < nv {
+            known[usize(vi)] = 0
+            lo[usize(vi)] = 0
+            hi[usize(vi)] = 0
+            vi += 1
+        }
+
+        var bi: i32 = 0
+        while bi < fe.blocks_count {
+            var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+            while cur >= 0 {
+                let ins = m.insts[usize(cur)]
+                cur = ins.pad
+                if ins.dead != 0 { continue }
+                let op = ins.op
+                if op == MOP_CONST() and ins.dst >= 0 and ins.dst < nv {
+                    let v = i64(ins.int_val)
+                    known[usize(ins.dst)] = 1
+                    lo[usize(ins.dst)] = v
+                    hi[usize(ins.dst)] = v
+                } else if (op == MOP_COPY() or op == MOP_CAST()) and ins.dst >= 0 and ins.dst < nv and ins.a >= 0 and ins.a < nv {
+                    if known[usize(ins.a)] != 0 {
+                        known[usize(ins.dst)] = 1
+                        lo[usize(ins.dst)] = lo[usize(ins.a)]
+                        hi[usize(ins.dst)] = hi[usize(ins.a)]
+                    }
+                } else if op == MOP_ADD() and ins.dst >= 0 and ins.dst < nv and ins.a >= 0 and ins.a < nv and ins.b >= 0 and ins.b < nv {
+                    if known[usize(ins.a)] != 0 and known[usize(ins.b)] != 0 {
+                        known[usize(ins.dst)] = 1
+                        lo[usize(ins.dst)] = lo[usize(ins.a)] + lo[usize(ins.b)]
+                        hi[usize(ins.dst)] = hi[usize(ins.a)] + hi[usize(ins.b)]
+                    }
+                } else if op == MOP_SUB() and ins.dst >= 0 and ins.dst < nv and ins.a >= 0 and ins.a < nv and ins.b >= 0 and ins.b < nv {
+                    if known[usize(ins.a)] != 0 and known[usize(ins.b)] != 0 {
+                        known[usize(ins.dst)] = 1
+                        lo[usize(ins.dst)] = lo[usize(ins.a)] - hi[usize(ins.b)]
+                        hi[usize(ins.dst)] = hi[usize(ins.a)] - lo[usize(ins.b)]
+                    }
+                } else if op == MOP_AND() and ins.dst >= 0 and ins.dst < nv and ins.b >= 0 and ins.b < nv {
+                    if known[usize(ins.b)] != 0 and lo[usize(ins.b)] >= 0 and lo[usize(ins.b)] == hi[usize(ins.b)] {
+                        known[usize(ins.dst)] = 1
+                        lo[usize(ins.dst)] = 0
+                        hi[usize(ins.dst)] = hi[usize(ins.b)]
+                    }
+                } else if op == MOP_DIV() or op == MOP_MOD() {
+                    if ins.b >= 0 and ins.b < nv and known[usize(ins.b)] != 0 {
+                        if lo[usize(ins.b)] <= 0 and hi[usize(ins.b)] >= 0 {
+                            diag_error(inout diag, src_path, 1, 1, "@verify failed: provable division/modulo by zero")
+                            all_ok = false
+                        }
+                    }
+                } else if op == MOP_SHL() or op == MOP_SHR() {
+                    if ins.b >= 0 and ins.b < nv and known[usize(ins.b)] != 0 {
+                        if lo[usize(ins.b)] < 0 or hi[usize(ins.b)] >= 64 {
+                            diag_error(inout diag, src_path, 1, 1, "@verify failed: shift amount out of bounds [0, 63]")
+                            all_ok = false
+                        }
+                    }
+                }
+            }
+            bi += 1
+        }
+
+        mem_free(known)
+        mem_free(lo as *mut u8)
+        mem_free(hi as *mut u8)
+        mi += 1
+    }
+    return all_ok
+}

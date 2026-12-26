@@ -1,0 +1,35 @@
+// benchmarks/keywords/ply_dispatch.pill — `ply` lexical algebraic effect dispatch (20M calls)
+effect Stepper {
+    fn step(acc: i64, x: i64) -> i64
+}
+
+@noinline
+pea fn add_step(acc: i64, x: i64) -> i64 { return acc + x }
+
+@noinline
+pea fn xor_step(acc: i64, x: i64) -> i64 { return acc ^ (x * 3 + 1) }
+
+@noinline
+fn run_loop(n: i64) -> i64 / Stepper {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        acc = Stepper.step(acc, i)
+        i += 1
+    }
+    return acc
+}
+
+fn main() -> i32 {
+    var a: i64 = 0
+    var b: i64 = 0
+    ply Stepper(add_step) {
+        a = run_loop(10000000)
+        ply Stepper(xor_step) {
+            b = run_loop(10000000)
+        }
+    }
+    var r = (a ^ b) % 251
+    if r < 0 { r = r + 251 }
+    return i32(r)
+}

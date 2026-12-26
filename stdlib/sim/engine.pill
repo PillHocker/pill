@@ -1,0 +1,79 @@
+// stdlib/sim/engine.pill — Deterministic Simulation Testing (DST) engine
+// 100% seed-reproducible single-threaded simulator for distributed protocols:
+// SplitMix64 PRNG, virtual clock, network partition bitmask, packet drops, and trace hashing.
+
+pub struct SimEngine {
+    rng_state: u64,
+    now_ms: u64,
+    drop_permille: u32,
+    partition_mask: u64,
+    sent_count: u64,
+    dropped_count: u64,
+    delivered_count: u64,
+    trace_hash: u64,
+}
+
+pub fn sim_new(seed: u64, drop_permille: u32) -> SimEngine / no_alloc {
+    return SimEngine {
+        rng_state: seed,
+        now_ms: 0,
+        drop_permille: drop_permille,
+        partition_mask: 0,
+        sent_count: 0,
+        dropped_count: 0,
+        delivered_count: 0,
+        trace_hash: 0xcbf29ce484222325,
+    }
+}
+
+pub fn sim_next_u64(s: inout SimEngine) -> u64 / no_alloc {
+    s.rng_state = s.rng_state + 0x9e3779b97f4a7c15
+    var z = s.rng_state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    return z ^ (z >> 31)
+}
+
+pub fn sim_record_event(s: inout SimEngine, tag: u64, payload: u64) / no_alloc {
+    var h = s.trace_hash
+    h = (h ^ tag) * 0x100000001b3
+    h = (h ^ payload) * 0x100000001b3
+    h = (h ^ s.now_ms) * 0x100000001b3
+    s.trace_hash = h
+}
+
+pub fn sim_advance_ms(s: inout SimEngine, delta_ms: u64) / no_alloc {
+    s.now_ms = s.now_ms + delta_ms
+    sim_record_event(inout s, 1, delta_ms)
+}
+
+pub fn sim_set_partition(s: inout SimEngine, mask: u64) / no_alloc {
+    s.partition_mask = mask
+    sim_record_event(inout s, 2, mask)
+}
+
+pub fn sim_heal_all(s: inout SimEngine) / no_alloc {
+    s.partition_mask = 0
+    sim_record_event(inout s, 3, 0)
+}
+
+// Returns true if message from node `src` to `dst` is delivered under current partitions & drop rate.
+pub fn sim_send(s: inout SimEngine, src: u32, dst: u32, msg_id: u64) -> bool / no_alloc {
+    s.sent_count += 1
+    let src_side = (s.partition_mask >> u64(src & 63)) & 1
+    let dst_side = (s.partition_mask >> u64(dst & 63)) & 1
+    if src_side != dst_side {
+        s.dropped_count += 1
+        sim_record_event(inout s, 4, msg_id)
+        return false
+    }
+    let roll = u32(sim_next_u64(inout s) % 1000)
+    if roll < s.drop_permille {
+        s.dropped_count += 1
+        sim_record_event(inout s, 5, msg_id)
+        return false
+    }
+    s.delivered_count += 1
+    sim_record_event(inout s, 6, msg_id)
+    return true
+}

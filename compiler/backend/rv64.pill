@@ -1,0 +1,172 @@
+// compiler/backend/rv64.pill — Pure-Pill RISC-V 64-bit (RV64IM) machine-code encoder
+// Zero external assembler/linker dependencies. Encodes R/I/S/B/U/J formats + branch/JAL patching.
+
+pub struct RvBuf {
+    code: ByteBuf,
+    lbl_pos: IntPool,
+    fix_off: IntPool,
+    fix_lbl: IntPool,
+    fix_kind: IntPool, // 0=JAL (rd=x0), 1=JAL (rd=ra/x1), 2=BNE(t0,x0)
+}
+
+pub fn RV_ZERO() -> i32 { return 0 }
+pub fn RV_RA() -> i32   { return 1 }
+pub fn RV_SP() -> i32   { return 2 }
+pub fn RV_T0() -> i32   { return 5 }
+pub fn RV_T1() -> i32   { return 6 }
+pub fn RV_T2() -> i32   { return 7 }
+pub fn RV_FP() -> i32   { return 8 }
+pub fn RV_A0() -> i32   { return 10 }
+pub fn RV_A7() -> i32   { return 17 }
+
+pub fn rv_new() -> RvBuf {
+    return RvBuf {
+        code: bytebuf_new(1024),
+        lbl_pos: intpool_new(32),
+        fix_off: intpool_new(32),
+        fix_lbl: intpool_new(32),
+        fix_kind: intpool_new(32),
+    }
+}
+
+pub fn rv_free(b: inout RvBuf) {
+    mem_free(b.code.ptr)
+    mem_free(b.lbl_pos.ptr as *mut u8)
+    mem_free(b.fix_off.ptr as *mut u8)
+    mem_free(b.fix_lbl.ptr as *mut u8)
+    mem_free(b.fix_kind.ptr as *mut u8)
+}
+
+fn rv_emit(b: inout RvBuf, ins: u32) {
+    bytebuf_put_u32(inout b.code, ins)
+}
+
+fn rv_r(b: inout RvBuf, f7: u32, rs2: i32, rs1: i32, f3: u32, rd: i32) {
+    let w = ((f7 & 127) << 25) | ((u32(rs2) & 31) << 20) | ((u32(rs1) & 31) << 15) | ((f3 & 7) << 12) | ((u32(rd) & 31) << 7) | 0x33
+    rv_emit(inout b, w)
+}
+
+fn rv_i(b: inout RvBuf, imm: i32, rs1: i32, f3: u32, rd: i32, op: u32) {
+    let w = ((u32(imm) & 0xFFF) << 20) | ((u32(rs1) & 31) << 15) | ((f3 & 7) << 12) | ((u32(rd) & 31) << 7) | (op & 127)
+    rv_emit(inout b, w)
+}
+
+fn rv_s(b: inout RvBuf, imm: i32, rs2: i32, rs1: i32, f3: u32) {
+    let u = u32(imm) & 0xFFF
+    let hi = (u >> 5) & 127
+    let lo = u & 31
+    let w = (hi << 25) | ((u32(rs2) & 31) << 20) | ((u32(rs1) & 31) << 15) | ((f3 & 7) << 12) | (lo << 7) | 0x23
+    rv_emit(inout b, w)
+}
+
+pub fn rv_add(b: inout RvBuf, rd: i32, rs1: i32, rs2: i32)  { rv_r(inout b, 0x00, rs2, rs1, 0, rd) }
+pub fn rv_sub(b: inout RvBuf, rd: i32, rs1: i32, rs2: i32)  { rv_r(inout b, 0x20, rs2, rs1, 0, rd) }
+pub fn rv_sll(b: inout RvBuf, rd: i32, rs1: i32, rs2: i32)  { rv_r(inout b, 0x00, rs2, rs1, 1, rd) }
+pub fn rv_slt(b: inout RvBuf, rd: i32, rs1: i32, rs2: i32)  { rv_r(inout b, 0x00, rs2, rs1, 2, rd) }
+pub fn rv_sltu(b: inout RvBuf, rd: i32, rs1: i32, rs2: i32) { rv_r(inout b, 0x00, rs2, rs1, 3, rd) }
+pub fn rv_xor(b: inout RvBuf, rd: i32, rs1: i32, rs2: i32)  { rv_r(inout b, 0x00, rs2, rs1, 4, rd) }
+pub fn rv_srl(b: inout RvBuf, rd: i32, rs1: i32, rs2: i32)  { rv_r(inout b, 0x00, rs2, rs1, 5, rd) }
+pub fn rv_sra(b: inout RvBuf, rd: i32, rs1: i32, rs2: i32)  { rv_r(inout b, 0x20, rs2, rs1, 5, rd) }
+pub fn rv_or(b: inout RvBuf, rd: i32, rs1: i32, rs2: i32)   { rv_r(inout b, 0x00, rs2, rs1, 6, rd) }
+pub fn rv_and(b: inout RvBuf, rd: i32, rs1: i32, rs2: i32)  { rv_r(inout b, 0x00, rs2, rs1, 7, rd) }
+pub fn rv_mul(b: inout RvBuf, rd: i32, rs1: i32, rs2: i32)  { rv_r(inout b, 0x01, rs2, rs1, 0, rd) }
+pub fn rv_div(b: inout RvBuf, rd: i32, rs1: i32, rs2: i32)  { rv_r(inout b, 0x01, rs2, rs1, 4, rd) }
+pub fn rv_rem(b: inout RvBuf, rd: i32, rs1: i32, rs2: i32)  { rv_r(inout b, 0x01, rs2, rs1, 6, rd) }
+
+pub fn rv_addi(b: inout RvBuf, rd: i32, rs1: i32, imm: i32)  { rv_i(inout b, imm, rs1, 0, rd, 0x13) }
+pub fn rv_sltiu(b: inout RvBuf, rd: i32, rs1: i32, imm: i32) { rv_i(inout b, imm, rs1, 3, rd, 0x13) }
+pub fn rv_xori(b: inout RvBuf, rd: i32, rs1: i32, imm: i32)  { rv_i(inout b, imm, rs1, 4, rd, 0x13) }
+pub fn rv_ori(b: inout RvBuf, rd: i32, rs1: i32, imm: i32)   { rv_i(inout b, imm, rs1, 6, rd, 0x13) }
+pub fn rv_slli(b: inout RvBuf, rd: i32, rs1: i32, sh: i32)   { rv_i(inout b, sh & 63, rs1, 1, rd, 0x13) }
+
+pub fn rv_lb(b: inout RvBuf, rd: i32, rs1: i32, imm: i32)  { rv_i(inout b, imm, rs1, 0, rd, 0x03) }
+pub fn rv_lbu(b: inout RvBuf, rd: i32, rs1: i32, imm: i32) { rv_i(inout b, imm, rs1, 4, rd, 0x03) }
+pub fn rv_lw(b: inout RvBuf, rd: i32, rs1: i32, imm: i32)  { rv_i(inout b, imm, rs1, 2, rd, 0x03) }
+pub fn rv_ld(b: inout RvBuf, rd: i32, rs1: i32, imm: i32)  { rv_i(inout b, imm, rs1, 3, rd, 0x03) }
+
+pub fn rv_sb(b: inout RvBuf, rs2: i32, rs1: i32, imm: i32) { rv_s(inout b, imm, rs2, rs1, 0) }
+pub fn rv_sw(b: inout RvBuf, rs2: i32, rs1: i32, imm: i32) { rv_s(inout b, imm, rs2, rs1, 2) }
+pub fn rv_sd(b: inout RvBuf, rs2: i32, rs1: i32, imm: i32) { rv_s(inout b, imm, rs2, rs1, 3) }
+
+pub fn rv_ret(b: inout RvBuf)   { rv_i(inout b, 0, RV_RA(), 0, RV_ZERO(), 0x67) }
+pub fn rv_ecall(b: inout RvBuf) { rv_emit(inout b, 0x00000073) }
+
+// Load arbitrary 64-bit immediate into `rd` without sign-extension hazards
+pub fn rv_li64(b: inout RvBuf, rd: i32, val: u64) {
+    let sv = i64(val)
+    if sv >= -2048 and sv <= 2047 {
+        rv_addi(inout b, rd, RV_ZERO(), i32(sv))
+        return
+    }
+    // Build 64-bit value from top down in 10-bit unsigned chunks (ori never sign-extends < 1024)
+    let top = i32((val >> 54) & 1023)
+    rv_addi(inout b, rd, RV_ZERO(), top)
+    var shift: i32 = 44
+    while shift >= 4 {
+        rv_slli(inout b, rd, rd, 10)
+        let chunk = i32((val >> u64(shift)) & 1023)
+        if chunk != 0 { rv_ori(inout b, rd, rd, chunk) }
+        shift -= 10
+    }
+    rv_slli(inout b, rd, rd, 4)
+    let tail = i32(val & 15)
+    if tail != 0 { rv_ori(inout b, rd, rd, tail) }
+}
+
+pub fn rv_new_label(b: inout RvBuf) -> i32 {
+    let id = i32(b.lbl_pos.len)
+    intpool_push(inout b.lbl_pos, -1)
+    return id
+}
+
+pub fn rv_bind_label(b: inout RvBuf, lbl: i32) {
+    b.lbl_pos.ptr[usize(lbl)] = i32(b.code.len)
+}
+
+pub fn rv_j_lbl(b: inout RvBuf, lbl: i32) {
+    intpool_push(inout b.fix_off, i32(b.code.len))
+    intpool_push(inout b.fix_lbl, lbl)
+    intpool_push(inout b.fix_kind, 0)
+    rv_emit(inout b, 0x0000006F)
+}
+
+pub fn rv_call_lbl(b: inout RvBuf, lbl: i32) {
+    intpool_push(inout b.fix_off, i32(b.code.len))
+    intpool_push(inout b.fix_lbl, lbl)
+    intpool_push(inout b.fix_kind, 1)
+    rv_emit(inout b, 0x000000EF)
+}
+
+pub fn rv_bnz_t0_lbl(b: inout RvBuf, lbl: i32) {
+    // Emit `beq t0, x0, +8; jal x0, target` so branches have full +/-1MB range!
+    // beq t0(5), x0(0), +8 -> imm=8: bit[3]=1 -> imm[4:1]=4 -> (4<<8) | (0<<20) | (5<<15) | (0<<12) | 0x63
+    let beq_skip: u32 = u32((4 << 8) | (5 << 15) | 0x63)
+    rv_emit(inout b, beq_skip)
+    rv_j_lbl(inout b, lbl)
+}
+
+pub fn rv_patch(b: inout RvBuf) -> bool {
+    var i: usize = 0
+    while i < b.fix_off.len {
+        let off = b.fix_off.ptr[i]
+        let lbl = b.fix_lbl.ptr[i]
+        let kind = b.fix_kind.ptr[i]
+        let tgt = b.lbl_pos.ptr[usize(lbl)]
+        if tgt < 0 { return false }
+        let disp = u32(tgt - off)
+        var rd: u32 = 0
+        if kind == 1 { rd = 1 }
+        let b20 = (disp >> 20) & 1
+        let b10_1 = (disp >> 1) & 0x3FF
+        let b11 = (disp >> 11) & 1
+        let b19_12 = (disp >> 12) & 0xFF
+        let w = (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | (rd << 7) | 0x6F
+        let u = usize(off)
+        b.code.ptr[u] = u8(w & 255)
+        b.code.ptr[u + 1] = u8((w >> 8) & 255)
+        b.code.ptr[u + 2] = u8((w >> 16) & 255)
+        b.code.ptr[u + 3] = u8((w >> 24) & 255)
+        i += 1
+    }
+    return true
+}
