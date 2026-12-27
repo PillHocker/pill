@@ -1,0 +1,60 @@
+// stdlib/math/vec.pill — Zero-allocation `pea` + `plow` vectorized math routines (f64)
+
+pub pea fn vec_dot_f64(a: *f64, b: *f64, n: usize) -> f64 {
+    var acc: f64 = 0.0
+    // SAFETY: caller guarantees `a` and `b` are valid for `n` readable f64 elements.
+    unsafe {
+        plow i in 0..n {
+            acc = acc + a[i] * b[i]
+        }
+    }
+    return acc
+}
+
+pub pea fn vec_norm2_f64(a: *f64, n: usize) -> f64 {
+    var acc: f64 = 0.0
+    // SAFETY: caller guarantees `a` is valid for `n` readable f64 elements.
+    unsafe {
+        plow i in 0..n {
+            let v = a[i]
+            acc = acc + v * v
+        }
+    }
+    return acc
+}
+
+pub pea fn vec_axpy_f64(alpha: f64, x: *f64, y: *mut f64, n: usize) {
+    // SAFETY: caller guarantees `x` and `y` are valid for `n` f64 elements (`plow` checks overlap at runtime).
+    unsafe {
+        plow i in 0..n {
+            y[i] = alpha * x[i] + y[i]
+        }
+    }
+}
+
+pub pea fn vec_scale_f64(alpha: f64, x: *mut f64, n: usize) {
+    // SAFETY: caller guarantees `x` is valid for `n` mutable f64 elements.
+    unsafe {
+        plow i in 0..n {
+            x[i] = alpha * x[i]
+        }
+    }
+}
+
+pub pea fn vec_add_f64(a: *f64, b: *f64, out: *mut f64, n: usize) {
+    // SAFETY: caller guarantees `a`, `b`, and `out` are valid for `n` f64 elements.
+    unsafe {
+        plow i in 0..n {
+            out[i] = a[i] + b[i]
+        }
+    }
+}
+
+pub pea fn vec_sub_f64(a: *f64, b: *f64, out: *mut f64, n: usize) {
+    // SAFETY: caller guarantees `a`, `b`, and `out` are valid for `n` f64 elements.
+    unsafe {
+        plow i in 0..n {
+            out[i] = a[i] - b[i]
+        }
+    }
+}

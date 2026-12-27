@@ -17,25 +17,31 @@ pub fn mmio64_at(ptr: *mut u64) -> MmioReg64 / no_alloc {
 }
 
 pub fn mmio_read32(reg: MmioReg32) -> u32 / no_alloc {
-    return reg.addr[0]
+    // SAFETY: caller constructed `MmioReg32` from a valid aligned 32-bit MMIO register address.
+    return unsafe { reg.addr[0] }
 }
 
 pub fn mmio_write32(reg: inout MmioReg32, val: u32) / no_alloc {
-    reg.addr[0] = val
+    // SAFETY: caller constructed `MmioReg32` from a valid aligned 32-bit MMIO register address.
+    unsafe { reg.addr[0] = val }
 }
 
 pub fn mmio_set_bits32(reg: inout MmioReg32, mask: u32) / no_alloc {
-    reg.addr[0] = reg.addr[0] | mask
+    // SAFETY: caller constructed `MmioReg32` from a valid aligned 32-bit MMIO register address.
+    unsafe { reg.addr[0] = reg.addr[0] | mask }
 }
 
 pub fn mmio_clear_bits32(reg: inout MmioReg32, mask: u32) / no_alloc {
-    reg.addr[0] = reg.addr[0] & (mask ^ 0xFFFFFFFF)
+    // SAFETY: caller constructed `MmioReg32` from a valid aligned 32-bit MMIO register address.
+    unsafe { reg.addr[0] = reg.addr[0] & (mask ^ 0xFFFFFFFF) }
 }
 
 pub fn mmio_read64(reg: MmioReg64) -> u64 / no_alloc {
-    return reg.addr[0]
+    // SAFETY: caller constructed `MmioReg64` from a valid aligned 64-bit MMIO register address.
+    return unsafe { reg.addr[0] }
 }
 
 pub fn mmio_write64(reg: inout MmioReg64, val: u64) / no_alloc {
-    reg.addr[0] = val
+    // SAFETY: caller constructed `MmioReg64` from a valid aligned 64-bit MMIO register address.
+    unsafe { reg.addr[0] = val }
 }

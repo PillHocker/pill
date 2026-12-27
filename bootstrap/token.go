@@ -51,6 +51,8 @@ const (
 	TokOr
 	TokNot
 	TokMut
+	TokUnsafe
+	TokPriv
 
 	// Delimiters
 	TokLParen
@@ -118,6 +120,8 @@ var keywords = map[string]TokenKind{
 	"or":       TokOr,
 	"not":      TokNot,
 	"mut":      TokMut,
+	"unsafe":   TokUnsafe,
+	"priv":     TokPriv,
 }
 
 type Token struct {

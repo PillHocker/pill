@@ -225,7 +225,7 @@ def gen_int_program(seed: int):
 
     lit = SAMPLE_BYTES.decode().replace("\r", "\\r").replace("\n", "\\n")
     out += [
-        "fn count_b(s: *u8, len: usize) -> i64 {",
+        "fn count_b(s: [u8], len: usize) -> i64 {",
         "    var c: i64 = 0",
         "    var i: usize = 0",
         "    while i < len {",
@@ -249,7 +249,7 @@ def gen_int_program(seed: int):
         "fn main() -> i32 {",
         f'    let s = "{lit}"',
         f"    let r = f({', '.join(map(str, a0))})",
-        f"    if count_b(s.ptr, {L}) != {cnt_b} {{ return 201 }}",
+        f"    if count_b(s, {L}) != {cnt_b} {{ return 201 }}",
         f"    let d = loop_div({n_iters}, {pill_int_lit(acc_init)})",
         f"    if d != {pill_int_lit(acc)} {{ return 202 }}",
         "    return i32(r & 127)",
@@ -511,12 +511,12 @@ def gen_float_program(seed: int):
             if use_f32:
                 b = f32_bits(v)
                 lines.append(f"    var tmp_{vn}: f32 = {vn}")
-                lines.append(f"    score = (score * 31) ^ u64(((&tmp_{vn}) as *u32)[0])")
+                lines.append(f"    score = (score * 31) ^ unsafe {{ u64(((&tmp_{vn}) as *u32)[0]) }}")
                 score = u64(u64(score * 31) ^ b)
             else:
                 b = f64_bits(v)
                 lines.append(f"    var tmp_{vn}: f64 = {vn}")
-                lines.append(f"    score = (score * 31) ^ ((&tmp_{vn}) as *u64)[0]")
+                lines.append(f"    score = (score * 31) ^ unsafe {{ ((&tmp_{vn}) as *u64)[0] }}")
                 score = u64(u64(score * 31) ^ b)
 
     # Fold score down to 0..126
@@ -868,33 +868,39 @@ def gen_array_program_portable(seed: int):
         total = s64(sum(arr))
         want = int(u64(total ^ (cnt * 13)) & 127)
         src = buf_struct + f"""fn fill_u8(p: *mut u8, n: usize) {{
-    var i: usize = 0
-    while i < n {{
-        p[i] = u8((i64(i) * {mul} + {add}) & 255)
-        i += 1
+    unsafe {{
+        var i: usize = 0
+        while i < n {{
+            p[i] = u8((i64(i) * {mul} + {add}) & 255)
+            i += 1
+        }}
     }}
 }}
 fn count_u8(p: *u8, n: usize) -> i64 {{
-    var c: i64 = 0
-    var i: usize = 0
-    while i < n {{
-        if p[i] {cmp_op} {needle} {{ c += 1 }}
-        i += 1
+    unsafe {{
+        var c: i64 = 0
+        var i: usize = 0
+        while i < n {{
+            if p[i] {cmp_op} {needle} {{ c += 1 }}
+            i += 1
+        }}
+        return c
     }}
-    return c
 }}
 fn sum_u8(p: *u8, n: usize) -> i64 {{
-    var s: i64 = 0
-    var i: usize = 0
-    while i < n {{
-        s += i64(p[i])
-        i += 1
+    unsafe {{
+        var s: i64 = 0
+        var i: usize = 0
+        while i < n {{
+            s += i64(p[i])
+            i += 1
+        }}
+        return s
     }}
-    return s
 }}
 fn main() -> i32 {{
     var stor = zero_buf()
-    let buf = (&stor) as *mut u8
+    let buf = unsafe {{ (&stor) as *mut u8 }}
     let n: usize = {length}
     fill_u8(buf, n)
     let c = count_u8(buf as *u8, n)
@@ -910,29 +916,31 @@ fn main() -> i32 {{
         total = s64(sum(arr2))
         want = int(u64(total) & 127)
         src = buf_struct + f"""fn work_i32(p: *mut i32, q: *mut i32, n: usize) -> i64 {{
-    var i: usize = 0
-    while i < n {{
-        p[i] = i32(i64(i) * {mul} - {add})
-        i += 1
+    unsafe {{
+        var i: usize = 0
+        while i < n {{
+            p[i] = i32(i64(i) * {mul} - {add})
+            i += 1
+        }}
+        i = 0
+        while i < n {{
+            q[i] = p[i] * 3 + 1
+            i += 1
+        }}
+        var s: i64 = 0
+        i = 0
+        while i < n {{
+            s += i64(q[i])
+            i += 1
+        }}
+        return s
     }}
-    i = 0
-    while i < n {{
-        q[i] = p[i] * 3 + 1
-        i += 1
-    }}
-    var s: i64 = 0
-    i = 0
-    while i < n {{
-        s += i64(q[i])
-        i += 1
-    }}
-    return s
 }}
 fn main() -> i32 {{
     var s1 = zero_buf()
     var s2 = zero_buf()
-    let p = (&s1) as *mut i32
-    let q = (&s2) as *mut i32
+    let p = unsafe {{ (&s1) as *mut i32 }}
+    let q = unsafe {{ (&s2) as *mut i32 }}
     let n: usize = {length}
     let s = work_i32(p, q, n)
     if s != {pill_int_lit(total)} {{ return 201 }}
@@ -946,22 +954,24 @@ fn main() -> i32 {{
             total = s64(total + s64(x * (idx + 1)))
         want = int((u64(total) ^ (u64(total) >> 7)) & 127)
         src = buf_struct + f"""fn work_i64(p: *mut i64, n: usize) -> i64 {{
-    var i: usize = 0
-    while i < n {{
-        p[i] = i64(i) * {mul} - {add * 3}
-        i += 1
+    unsafe {{
+        var i: usize = 0
+        while i < n {{
+            p[i] = i64(i) * {mul} - {add * 3}
+            i += 1
+        }}
+        var s: i64 = 0
+        i = 0
+        while i < n {{
+            s += p[i] * (i64(i) + 1)
+            i += 1
+        }}
+        return s
     }}
-    var s: i64 = 0
-    i = 0
-    while i < n {{
-        s += p[i] * (i64(i) + 1)
-        i += 1
-    }}
-    return s
 }}
 fn main() -> i32 {{
     var stor = zero_buf()
-    let p = (&stor) as *mut i64
+    let p = unsafe {{ (&stor) as *mut i64 }}
     let n: usize = {length}
     let s = work_i64(p, n)
     if s != {pill_int_lit(total)} {{ return 201 }}
@@ -980,32 +990,36 @@ fn main() -> i32 {{
         bits = f64_bits(total)
         want = int((bits ^ (bits >> 13) ^ (bits >> 29) ^ (bits >> 47)) & 127)
         src = buf_struct + f"""fn saxpy(x: *f64, y: *mut f64, n: usize, a: f64) {{
-    var i: usize = 0
-    while i < n {{
-        y[i] = a * x[i] + y[i]
-        i += 1
+    unsafe {{
+        var i: usize = 0
+        while i < n {{
+            y[i] = a * x[i] + y[i]
+            i += 1
+        }}
     }}
 }}
 fn main() -> i32 {{
     var sx = zero_buf()
     var sy = zero_buf()
-    let x = (&sx) as *mut f64
-    let y = (&sy) as *mut f64
-    let n: usize = {length}
-    var i: usize = 0
-    while i < n {{
-        x[i] = f64(i) * 0.25 - 1.5
-        y[i] = f64(i) * 0.5 + 2.0
-        i += 1
-    }}
-    saxpy(x as *f64, y, n, 1.25)
     var s: f64 = 0.0
-    i = 0
-    while i < n {{
-        s = s + y[i]
-        i += 1
+    unsafe {{
+        let x = (&sx) as *mut f64
+        let y = (&sy) as *mut f64
+        let n: usize = {length}
+        var i: usize = 0
+        while i < n {{
+            x[i] = f64(i) * 0.25 - 1.5
+            y[i] = f64(i) * 0.5 + 2.0
+            i += 1
+        }}
+        saxpy(x as *f64, y, n, 1.25)
+        i = 0
+        while i < n {{
+            s = s + y[i]
+            i += 1
+        }}
     }}
-    let bits = ((&s) as *u64)[0]
+    let bits = unsafe {{ ((&s) as *u64)[0] }}
     if bits != 0x{bits:x} {{ return 201 }}
     return i32((bits ^ (bits >> 13) ^ (bits >> 29) ^ (bits >> 47)) & 127)
 }}

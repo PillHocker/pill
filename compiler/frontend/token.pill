@@ -41,6 +41,8 @@ pub fn TK_WITH() -> i32      { return 37 }
 pub fn TK_COMPTIME() -> i32  { return 38 }
 pub fn TK_SUBSCRIPT() -> i32 { return 39 }
 pub fn TK_YIELD() -> i32     { return 40 }
+pub fn TK_UNSAFE() -> i32    { return 41 }
+pub fn TK_PRIV() -> i32      { return 42 }
 
 // Delimiters (50..69)
 pub fn TK_LPAREN() -> i32    { return 50 }
@@ -107,29 +109,33 @@ pub struct TokenVec {
 }
 
 pub fn tokvec_new(init_cap: usize) -> TokenVec {
-    var c = init_cap
-    if c < 64 {
-        c = 64
-    }
-    // sizeof(Token) = 32 bytes (6 * i32 = 24 + u64 = 8)
-    return TokenVec {
-        ptr: mem_alloc(c * 32) as *mut Token,
-        len: 0,
-        cap: c,
+    unsafe {
+        var c = init_cap
+        if c < 64 {
+            c = 64
+        }
+        // sizeof(Token) = 32 bytes (6 * i32 = 24 + u64 = 8)
+        return TokenVec {
+            ptr: mem_alloc(c * 32) as *mut Token,
+            len: 0,
+            cap: c,
+        }
     }
 }
 
 pub fn tokvec_push(tv: inout TokenVec, tok: Token) {
-    if tv.len >= tv.cap {
-        let ncap = tv.cap * 2
-        let np = mem_alloc(ncap * 32) as *mut Token
-        mem_copy(np as *mut u8, tv.ptr as *u8, tv.len * 32)
-        mem_free(tv.ptr as *mut u8)
-        tv.ptr = np
-        tv.cap = ncap
+    unsafe {
+        if tv.len >= tv.cap {
+            let ncap = tv.cap * 2
+            let np = mem_alloc(ncap * 32) as *mut Token
+            mem_copy(np as *mut u8, tv.ptr as *u8, tv.len * 32)
+            mem_free(tv.ptr as *mut u8)
+            tv.ptr = np
+            tv.cap = ncap
+        }
+        tv.ptr[tv.len] = tok
+        tv.len += 1
     }
-    tv.ptr[tv.len] = tok
-    tv.len += 1
 }
 
 pub fn lookup_keyword(lex: [u8]) -> i32 {
@@ -167,5 +173,7 @@ pub fn lookup_keyword(lex: [u8]) -> i32 {
     if bytes_eq(lex, "ply") { return TK_PLY() }
     if bytes_eq(lex, "plow") { return TK_PLOW() }
     if bytes_eq(lex, "pea") { return TK_PEA() }
+    if bytes_eq(lex, "unsafe") { return TK_UNSAFE() }
+    if bytes_eq(lex, "priv") { return TK_PRIV() }
     return TK_IDENT()
 }

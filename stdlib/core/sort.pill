@@ -2,11 +2,14 @@
 
 pub fn is_sorted_i64(data: *i64, len: usize) -> bool {
     var i: usize = 1
-    while i < len {
-        if data[i] < data[i - 1] {
-            return false
+    // SAFETY: caller guarantees `data` is valid for `len` readable i64 elements; `1 <= i < len`.
+    unsafe {
+        while i < len {
+            if data[i] < data[i - 1] {
+                return false
+            }
+            i += 1
         }
-        i += 1
     }
     return true
 }
@@ -17,26 +20,32 @@ pub fn reverse_i64(data: *mut i64, len: usize) {
     }
     var lo: usize = 0
     var hi = len - 1
-    while lo < hi {
-        let tmp = data[lo]
-        data[lo] = data[hi]
-        data[hi] = tmp
-        lo += 1
-        hi -= 1
+    // SAFETY: caller guarantees `data` is valid for `len` mutable i64 elements; `0 <= lo < hi < len`.
+    unsafe {
+        while lo < hi {
+            let tmp = data[lo]
+            data[lo] = data[hi]
+            data[hi] = tmp
+            lo += 1
+            hi -= 1
+        }
     }
 }
 
 fn insertion_sort_i64(data: *mut i64, lo: usize, hi: usize) {
     var i = lo + 1
-    while i <= hi {
-        let key = data[i]
-        var j = i
-        while j > lo and data[j - 1] > key {
-            data[j] = data[j - 1]
-            j -= 1
+    // SAFETY: caller guarantees `[lo..=hi]` lies within `data`.
+    unsafe {
+        while i <= hi {
+            let key = data[i]
+            var j = i
+            while j > lo and data[j - 1] > key {
+                data[j] = data[j - 1]
+                j -= 1
+            }
+            data[j] = key
+            i += 1
         }
-        data[j] = key
-        i += 1
     }
 }
 
@@ -50,29 +59,32 @@ fn qsort_i64_range(data: *mut i64, lo: isize, hi: isize) {
     }
     // Median-of-three pivot selection
     let mid = lo + (hi - lo) / 2
-    let a = data[usize(lo)]
-    let b = data[usize(mid)]
-    let c = data[usize(hi)]
-    var pivot = b
-    if (a <= b and b <= c) or (c <= b and b <= a) {
-        pivot = b
-    } else if (b <= a and a <= c) or (c <= a and a <= b) {
-        pivot = a
-    } else {
-        pivot = c
-    }
-
+    // SAFETY: `0 <= lo <= mid <= hi < len`, and partition indices remain bounded by the pivot sentinel.
     var i = lo
     var j = hi
-    while i <= j {
-        while data[usize(i)] < pivot { i += 1 }
-        while data[usize(j)] > pivot { j -= 1 }
-        if i <= j {
-            let tmp = data[usize(i)]
-            data[usize(i)] = data[usize(j)]
-            data[usize(j)] = tmp
-            i += 1
-            j -= 1
+    unsafe {
+        let a = data[usize(lo)]
+        let b = data[usize(mid)]
+        let c = data[usize(hi)]
+        var pivot = b
+        if (a <= b and b <= c) or (c <= b and b <= a) {
+            pivot = b
+        } else if (b <= a and a <= c) or (c <= a and a <= b) {
+            pivot = a
+        } else {
+            pivot = c
+        }
+
+        while i <= j {
+            while data[usize(i)] < pivot { i += 1 }
+            while data[usize(j)] > pivot { j -= 1 }
+            if i <= j {
+                let tmp = data[usize(i)]
+                data[usize(i)] = data[usize(j)]
+                data[usize(j)] = tmp
+                i += 1
+                j -= 1
+            }
         }
     }
     if lo < j { qsort_i64_range(data, lo, j) }
@@ -92,7 +104,8 @@ pub fn binary_search_i64(data: *i64, len: usize, target: i64) -> isize {
     var hi = len
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        let v = data[mid]
+        // SAFETY: `0 <= lo <= mid < hi <= len` guarantees `mid < len`.
+        let v = unsafe { data[mid] }
         if v == target {
             return isize(mid)
         }

@@ -1,0 +1,51 @@
+// examples/http_server_win.pill — Standalone zero-C-runtime Windows PE32+ HTTP/1.1 server
+// Build: pillc build examples/http_server_win.pill -o http_srv.exe
+// Test:  .\http_srv.exe  &  curl -i http://127.0.0.1:18090/
+
+import std.net.tcp
+import std.http.http
+import std.core.fmt
+import std.core.str
+
+fn main() -> i32 {
+    unsafe {
+        let port: u16 = 18090
+        let lfd = tcp_listen_ipv4(net_ipv4(127, 0, 0, 1), port, 64)
+        if lfd < 0 {
+            return 1
+        }
+        let heap = GetProcessHeap()
+        let req_buf = HeapAlloc(heap, 8, 4096)
+        let resp_buf = HeapAlloc(heap, 8, 4096)
+
+        // Serve 3 requests cleanly and exit 0 (for automated smoke verification)
+        var served: i32 = 0
+        while served < 3 {
+            let cfd = tcp_accept(lfd)
+            if cfd < 0 {
+                break
+            }
+            let n = tcp_read(cfd, req_buf, 4096)
+            if n > 0 {
+                let req = http_parse_request(req_buf[0..usize(n)])
+                var out = fmt_from_raw(resp_buf, 4096)
+                if req.ok and str_eq(req.path, "/") {
+                    http_format_response(inout out, 200, "OK", "text/plain", "Hello from Pill Windows HTTP/1.1!\n")
+                } else if req.ok and str_eq(req.path, "/health") {
+                    http_format_response(inout out, 200, "OK", "application/json", "{\"status\":\"ok\"}\n")
+                } else {
+                    http_format_response(inout out, 404, "Not Found", "text/plain", "not found\n")
+                }
+                let _w = tcp_write_all(cfd, resp_buf as *u8, out.len)
+            }
+            let _c = tcp_close(cfd)
+            served += 1
+        }
+
+        let _lc = tcp_close(lfd)
+        let _cl = tcp_cleanup()
+        HeapFree(heap, 0, req_buf)
+        HeapFree(heap, 0, resp_buf)
+        return 0
+    }
+}

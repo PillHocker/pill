@@ -126,24 +126,26 @@ fn run_sim(seed: u64) -> u64 / no_alloc {
 }
 
 fn main() -> i32 {
-    // 1. 100% seed reproducibility
-    let h1 = run_sim(0xDEADBEEF1337)
-    let h2 = run_sim(0xDEADBEEF1337)
-    let h3 = run_sim(0xCAFEBABE42)
-    if h1 != h2 { return 1 }
-    if h1 == h3 { return 2 }
+    unsafe {
+        // 1. 100% seed reproducibility
+        let h1 = run_sim(0xDEADBEEF1337)
+        let h2 = run_sim(0xDEADBEEF1337)
+        let h3 = run_sim(0xCAFEBABE42)
+        if h1 != h2 { return 1 }
+        if h1 == h3 { return 2 }
 
-    // 2. MMIO register bit manipulation
-    let heap = GetProcessHeap()
-    let raw = HeapAlloc(heap, 8, 8) as *mut u32
-    var reg = mmio32_at(raw)
-    mmio_write32(inout reg, 0x00FF)
-    mmio_set_bits32(inout reg, 0x0F00)
-    mmio_clear_bits32(inout reg, 0x000F)
-    let v = mmio_read32(reg)
-    HeapFree(heap, 0, raw as *mut u8)
-    if v != 0x0FF0 { return 3 }
-    return 0
+        // 2. MMIO register bit manipulation
+        let heap = GetProcessHeap()
+        let raw = HeapAlloc(heap, 8, 8) as *mut u32
+        var reg = mmio32_at(raw)
+        mmio_write32(inout reg, 0x00FF)
+        mmio_set_bits32(inout reg, 0x0F00)
+        mmio_clear_bits32(inout reg, 0x000F)
+        let v = mmio_read32(reg)
+        HeapFree(heap, 0, raw as *mut u8)
+        if v != 0x0FF0 { return 3 }
+        return 0
+    }
 }
 `
 	srcPath := filepath.Join(dir, "sim_mmio.pill")

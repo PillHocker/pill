@@ -14,81 +14,100 @@ extern "C" fn fork() -> i32
 extern "C" fn execve(path: *u8, argv: *u64, envp: *u64) -> i32
 extern "C" fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut u8) -> i32
 extern "C" fn chmod(path: *u8, mode: i32) -> i32
+extern "C" fn unlink(path: *u8) -> i32
 
 pub fn host_is_linux() -> bool {
     return true
 }
 
 pub fn stdin_read(buf: *mut u8, n: usize) -> usize {
-    if n == 0 { return 0 }
-    let r = read(0, buf, n)
-    if r <= 0 { return 0 }
-    return usize(r)
+    unsafe {
+        if n == 0 { return 0 }
+        let r = read(0, buf, n)
+        if r <= 0 { return 0 }
+        return usize(r)
+    }
 }
 
 // Spawn executable natively via Linux fork + execve + wait4 and return exit code (-1 on launch failure).
 pub fn run_exe_wait(exe_path: [u8]) -> i32 {
-    let cpath = make_cstr(exe_path)
-    chmod(cpath as *u8, 493) // 0755
-    let pid = fork()
-    if pid < 0 {
+    unsafe {
+        let cpath = make_cstr(exe_path)
+        chmod(cpath as *u8, 493) // 0755
+        let pid = fork()
+        if pid < 0 {
+            mem_free(cpath)
+            return -1
+        }
+        if pid == 0 {
+            let argv = mem_alloc(16) as *mut u64
+            let envp = mem_alloc(8) as *mut u64
+            argv[0] = u64(cpath as usize)
+            argv[1] = 0
+            envp[0] = 0
+            execve(cpath as *u8, argv as *u64, envp as *u64)
+            exit_group(127)
+        }
+        var status: i32 = 0
+        wait4(pid, &status, 0, 0 as *mut u8)
         mem_free(cpath)
-        return -1
+        return (status >> 8) & 255
     }
-    if pid == 0 {
-        let argv = mem_alloc(16) as *mut u64
-        let envp = mem_alloc(8) as *mut u64
-        argv[0] = u64(cpath as usize)
-        argv[1] = 0
-        envp[0] = 0
-        execve(cpath as *u8, argv as *u64, envp as *u64)
-        exit_group(127)
+}
+
+pub fn file_delete(path: [u8]) {
+    unsafe {
+        let cp = make_cstr(path)
+        unlink(cp as *u8)
+        mem_free(cp)
     }
-    var status: i32 = 0
-    wait4(pid, &status, 0, 0 as *mut u8)
-    mem_free(cpath)
-    return (status >> 8) & 255
 }
 
 pub fn mem_alloc(size: usize) -> *mut u8 {
-    var n = size
-    if n == 0 {
-        n = 8
+    unsafe {
+        var n = size
+        if n == 0 {
+            n = 8
+        }
+        let total = n + 16
+        // PROT_READ | PROT_WRITE = 3, MAP_PRIVATE | MAP_ANONYMOUS = 34 (kernel zero-initializes)
+        let raw = mmap(0, u64(total), 3, 34, -1, 0)
+        let hdr = raw as *mut u64
+        hdr[0] = u64(total)
+        hdr[1] = 0x50494C4C4D454D31 // "PILLMEM1"
+        return ((raw as usize) + 16) as *mut u8
     }
-    let total = n + 16
-    // PROT_READ | PROT_WRITE = 3, MAP_PRIVATE | MAP_ANONYMOUS = 34 (kernel zero-initializes)
-    let raw = mmap(0, u64(total), 3, 34, -1, 0)
-    let hdr = raw as *mut u64
-    hdr[0] = u64(total)
-    hdr[1] = 0x50494C4C4D454D31 // "PILLMEM1"
-    return ((raw as usize) + 16) as *mut u8
 }
 
 pub fn mem_free(ptr: *mut u8) {
-    if (ptr as usize) == 0 {
-        return
-    }
-    let raw = ((ptr as usize) - 16) as *mut u8
-    let hdr = raw as *u64
-    let total = hdr[0]
-    if total >= 16 {
-        munmap(raw, total)
+    unsafe {
+        if (ptr as usize) == 0 {
+            return
+        }
+        let raw = ((ptr as usize) - 16) as *mut u8
+        let hdr = raw as *u64
+        let total = hdr[0]
+        if total >= 16 {
+            munmap(raw, total)
+        }
     }
 }
 
 pub fn mem_copy(dst: *mut u8, src: *u8, n: usize) {
-    let n8 = n / 8
-    let d64 = dst as *mut u64
-    let s64 = src as *u64
-    var q: usize = 0
-    while q < n8 {
-        d64[q] = s64[q]
-        q += 1
-    }
-    var i = n8 * 8
-    while i < n {
-        dst[i] = src[i]
-        i += 1
+    unsafe {
+        let n8 = n / 8
+        let d64 = dst as *mut u64
+        let s64 = src as *u64
+        var q: usize = 0
+        while q < n8 {
+            d64[q] = s64[q]
+            q += 1
+        }
+        var i = n8 * 8
+        while i < n {
+            dst[i] = src[i]
+            i += 1
+        }
     }
 }
 
@@ -107,26 +126,30 @@ pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
 }
 
 pub fn cstr_len(p: *u8) -> usize {
-    var i: usize = 0
-    while p[i] != 0 {
-        i += 1
+    unsafe {
+        var i: usize = 0
+        while p[i] != 0 {
+            i += 1
+        }
+        return i
     }
-    return i
 }
 
 // ---------- Output helpers ----------
 
 pub fn write_fd(std_handle: i32, s: [u8]) {
-    if s.len == 0 {
-        return
-    }
-    var fd: i32 = 1
-    if std_handle == -12 { fd = 2 }
-    var off: usize = 0
-    while off < s.len {
-        let n = write(fd, ((s.ptr as usize) + off) as *u8, s.len - off)
-        if n <= 0 { break }
-        off += usize(n)
+    unsafe {
+        if s.len == 0 {
+            return
+        }
+        var fd: i32 = 1
+        if std_handle == -12 { fd = 2 }
+        var off: usize = 0
+        while off < s.len {
+            let n = write(fd, ((s.ptr as usize) + off) as *u8, s.len - off)
+            if n <= 0 { break }
+            off += usize(n)
+        }
     }
 }
 
@@ -139,37 +162,39 @@ pub fn err_str(s: [u8]) {
 }
 
 pub fn write_i64_fd(std_handle: i32, val: i64) {
-    let buf = mem_alloc(32)
-    var pos: usize = 0
-    var n = val
-    if n < 0 {
-        buf[pos] = b'-'
-        pos += 1
-        n = -n
-    }
-    if n == 0 {
-        buf[pos] = b'0'
-        pos += 1
-    } else {
-        let start = pos
-        while n > 0 {
-            let d = n % 10
-            buf[pos] = u8(d) + b'0'
+    unsafe {
+        let buf = mem_alloc(32)
+        var pos: usize = 0
+        var n = val
+        if n < 0 {
+            buf[pos] = b'-'
             pos += 1
-            n = n / 10
+            n = -n
         }
-        var lo = start
-        var hi = pos - 1
-        while lo < hi {
-            let tmp = buf[lo]
-            buf[lo] = buf[hi]
-            buf[hi] = tmp
-            lo += 1
-            hi -= 1
+        if n == 0 {
+            buf[pos] = b'0'
+            pos += 1
+        } else {
+            let start = pos
+            while n > 0 {
+                let d = n % 10
+                buf[pos] = u8(d) + b'0'
+                pos += 1
+                n = n / 10
+            }
+            var lo = start
+            var hi = pos - 1
+            while lo < hi {
+                let tmp = buf[lo]
+                buf[lo] = buf[hi]
+                buf[hi] = tmp
+                lo += 1
+                hi -= 1
+            }
         }
+        write_fd(std_handle, make_slice(buf, pos))
+        mem_free(buf)
     }
-    write_fd(std_handle, make_slice(buf, pos))
-    mem_free(buf)
 }
 
 pub fn out_i64(val: i64) {
@@ -217,23 +242,29 @@ pub fn bytebuf_reserve(b: inout ByteBuf, extra: usize) {
 }
 
 pub fn bytebuf_push(b: inout ByteBuf, ch: u8) {
-    bytebuf_reserve(inout b, 1)
-    b.ptr[b.len] = ch
-    b.len += 1
+    unsafe {
+        bytebuf_reserve(inout b, 1)
+        b.ptr[b.len] = ch
+        b.len += 1
+    }
 }
 
 pub fn bytebuf_append(b: inout ByteBuf, s: [u8]) {
-    bytebuf_reserve(inout b, s.len)
-    var i: usize = 0
-    while i < s.len {
-        b.ptr[b.len + i] = s[i]
-        i += 1
+    unsafe {
+        bytebuf_reserve(inout b, s.len)
+        var i: usize = 0
+        while i < s.len {
+            b.ptr[b.len + i] = s[i]
+            i += 1
+        }
+        b.len += s.len
     }
-    b.len += s.len
 }
 
 pub fn bytebuf_slice(b: let ByteBuf) -> [u8] {
-    return make_slice(b.ptr, b.len)
+    unsafe {
+        return make_slice(b.ptr, b.len)
+    }
 }
 
 pub fn bytebuf_put_u16(b: inout ByteBuf, v: u16) {
@@ -262,47 +293,55 @@ pub fn bytebuf_put_u64(b: inout ByteBuf, v: u64) {
 }
 
 pub fn write_u16_at(buf: *mut u8, off: usize, v: u16) {
-    let x = u64(v)
-    buf[off + 0] = u8(x & 0xFF)
-    buf[off + 1] = u8((x >> 8) & 0xFF)
+    unsafe {
+        let x = u64(v)
+        buf[off + 0] = u8(x & 0xFF)
+        buf[off + 1] = u8((x >> 8) & 0xFF)
+    }
 }
 
 pub fn write_u32_at(buf: *mut u8, off: usize, v: u32) {
-    let x = u64(v)
-    buf[off + 0] = u8(x & 0xFF)
-    buf[off + 1] = u8((x >> 8) & 0xFF)
-    buf[off + 2] = u8((x >> 16) & 0xFF)
-    buf[off + 3] = u8((x >> 24) & 0xFF)
+    unsafe {
+        let x = u64(v)
+        buf[off + 0] = u8(x & 0xFF)
+        buf[off + 1] = u8((x >> 8) & 0xFF)
+        buf[off + 2] = u8((x >> 16) & 0xFF)
+        buf[off + 3] = u8((x >> 24) & 0xFF)
+    }
 }
 
 pub fn write_u64_at(buf: *mut u8, off: usize, v: u64) {
-    buf[off + 0] = u8(v & 0xFF)
-    buf[off + 1] = u8((v >> 8) & 0xFF)
-    buf[off + 2] = u8((v >> 16) & 0xFF)
-    buf[off + 3] = u8((v >> 24) & 0xFF)
-    buf[off + 4] = u8((v >> 32) & 0xFF)
-    buf[off + 5] = u8((v >> 40) & 0xFF)
-    buf[off + 6] = u8((v >> 48) & 0xFF)
-    buf[off + 7] = u8((v >> 56) & 0xFF)
+    unsafe {
+        buf[off + 0] = u8(v & 0xFF)
+        buf[off + 1] = u8((v >> 8) & 0xFF)
+        buf[off + 2] = u8((v >> 16) & 0xFF)
+        buf[off + 3] = u8((v >> 24) & 0xFF)
+        buf[off + 4] = u8((v >> 32) & 0xFF)
+        buf[off + 5] = u8((v >> 40) & 0xFF)
+        buf[off + 6] = u8((v >> 48) & 0xFF)
+        buf[off + 7] = u8((v >> 56) & 0xFF)
+    }
 }
 
 pub fn write_file_all(path: [u8], ptr: *u8, len: usize) -> bool {
-    let cpath = make_cstr(path)
-    // O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512) = 577; mode 0755 = 493
-    let fd = open(cpath as *u8, 577, 493)
-    mem_free(cpath)
-    if fd < 0 {
-        return false
+    unsafe {
+        let cpath = make_cstr(path)
+        // O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512) = 577; mode 0755 = 493
+        let fd = open(cpath as *u8, 577, 493)
+        mem_free(cpath)
+        if fd < 0 {
+            return false
+        }
+        var off: usize = 0
+        var ok = true
+        while off < len {
+            let n = write(fd, ((ptr as usize) + off) as *u8, len - off)
+            if n <= 0 { ok = false; break }
+            off += usize(n)
+        }
+        close(fd)
+        return ok and off == len
     }
-    var off: usize = 0
-    var ok = true
-    while off < len {
-        let n = write(fd, ((ptr as usize) + off) as *u8, len - off)
-        if n <= 0 { ok = false; break }
-        off += usize(n)
-    }
-    close(fd)
-    return ok and off == len
 }
 
 // ---------- Growable i32 pool ----------
@@ -314,30 +353,34 @@ pub struct IntPool {
 }
 
 pub fn intpool_new(init_cap: usize) -> IntPool {
-    var c = init_cap
-    if c < 32 {
-        c = 32
-    }
-    return IntPool {
-        ptr: mem_alloc(c * 4) as *mut i32,
-        len: 0,
-        cap: c,
+    unsafe {
+        var c = init_cap
+        if c < 32 {
+            c = 32
+        }
+        return IntPool {
+            ptr: mem_alloc(c * 4) as *mut i32,
+            len: 0,
+            cap: c,
+        }
     }
 }
 
 pub fn intpool_push(p: inout IntPool, val: i32) -> i32 {
-    if p.len >= p.cap {
-        let ncap = p.cap * 2
-        let np = mem_alloc(ncap * 4) as *mut i32
-        mem_copy(np as *mut u8, p.ptr as *u8, p.len * 4)
-        mem_free(p.ptr as *mut u8)
-        p.ptr = np
-        p.cap = ncap
+    unsafe {
+        if p.len >= p.cap {
+            let ncap = p.cap * 2
+            let np = mem_alloc(ncap * 4) as *mut i32
+            mem_copy(np as *mut u8, p.ptr as *u8, p.len * 4)
+            mem_free(p.ptr as *mut u8)
+            p.ptr = np
+            p.cap = ncap
+        }
+        let idx = i32(p.len)
+        p.ptr[p.len] = val
+        p.len += 1
+        return idx
     }
-    let idx = i32(p.len)
-    p.ptr[p.len] = val
-    p.len += 1
-    return idx
 }
 
 // ---------- File I/O ----------
@@ -348,35 +391,39 @@ pub struct FileData {
 }
 
 pub fn make_cstr(s: [u8]) -> *mut u8 {
-    let p = mem_alloc(s.len + 1)
-    mem_copy(p, s.ptr, s.len)
-    p[s.len] = 0
-    return p
+    unsafe {
+        let p = mem_alloc(s.len + 1)
+        mem_copy(p, s.ptr, s.len)
+        p[s.len] = 0
+        return p
+    }
 }
 
 pub fn read_file_all(path: [u8]) -> FileData {
-    let cpath = make_cstr(path)
-    let fd = open(cpath as *u8, 0, 0)
-    mem_free(cpath)
-    if fd < 0 {
-        return FileData { ok: false, data: make_slice(0 as *mut u8, 0) }
-    }
-    let sz = lseek(fd, 0, 2)
-    lseek(fd, 0, 0)
-    if sz < 0 {
+    unsafe {
+        let cpath = make_cstr(path)
+        let fd = open(cpath as *u8, 0, 0)
+        mem_free(cpath)
+        if fd < 0 {
+            return FileData { ok: false, data: make_slice(0 as *mut u8, 0) }
+        }
+        let sz = lseek(fd, 0, 2)
+        lseek(fd, 0, 0)
+        if sz < 0 {
+            close(fd)
+            return FileData { ok: false, data: make_slice(0 as *mut u8, 0) }
+        }
+        let buf = mem_alloc(usize(sz) + 1)
+        var total: usize = 0
+        while total < usize(sz) {
+            let n = read(fd, ((buf as usize) + total) as *mut u8, usize(sz) - total)
+            if n <= 0 { break }
+            total += usize(n)
+        }
         close(fd)
-        return FileData { ok: false, data: make_slice(0 as *mut u8, 0) }
+        buf[total] = 0
+        return FileData { ok: true, data: make_slice(buf, total) }
     }
-    let buf = mem_alloc(usize(sz) + 1)
-    var total: usize = 0
-    while total < usize(sz) {
-        let n = read(fd, ((buf as usize) + total) as *mut u8, usize(sz) - total)
-        if n <= 0 { break }
-        total += usize(n)
-    }
-    close(fd)
-    buf[total] = 0
-    return FileData { ok: true, data: make_slice(buf, total) }
 }
 
 pub fn path_dirname(path: [u8]) -> [u8] {
@@ -396,22 +443,24 @@ pub fn path_dirname(path: [u8]) -> [u8] {
 }
 
 pub fn join_import_path(dir: [u8], mod_name: [u8]) -> [u8] {
-    var b = bytebuf_new(dir.len + mod_name.len + 16)
-    bytebuf_append(inout b, dir)
-    bytebuf_push(inout b, b'/')
-    var i: usize = 0
-    while i < mod_name.len {
-        let ch = mod_name[i]
-        if ch == b'.' {
-            bytebuf_push(inout b, b'/')
-        } else {
-            bytebuf_push(inout b, ch)
+    unsafe {
+        var b = bytebuf_new(dir.len + mod_name.len + 16)
+        bytebuf_append(inout b, dir)
+        bytebuf_push(inout b, b'/')
+        var i: usize = 0
+        while i < mod_name.len {
+            let ch = mod_name[i]
+            if ch == b'.' {
+                bytebuf_push(inout b, b'/')
+            } else {
+                bytebuf_push(inout b, ch)
+            }
+            i += 1
         }
-        i += 1
+        bytebuf_append(inout b, ".pill")
+        bytebuf_push(inout b, 0)
+        return make_slice(b.ptr, b.len - 1)
     }
-    bytebuf_append(inout b, ".pill")
-    bytebuf_push(inout b, 0)
-    return make_slice(b.ptr, b.len - 1)
 }
 
 // ---------- Linux Command Line Parsing (/proc/self/cmdline) ----------
@@ -423,54 +472,58 @@ pub struct ArgList {
 }
 
 pub fn arglist_push(al: inout ArgList, s: [u8]) {
-    if al.len >= al.cap {
-        var ncap = al.cap * 2
-        if ncap < 8 {
-            ncap = 8
+    unsafe {
+        if al.len >= al.cap {
+            var ncap = al.cap * 2
+            if ncap < 8 {
+                ncap = 8
+            }
+            let np = mem_alloc(ncap * 16) as *mut [u8]
+            mem_copy(np as *mut u8, al.ptr as *u8, al.len * 16)
+            mem_free(al.ptr as *mut u8)
+            al.ptr = np
+            al.cap = ncap
         }
-        let np = mem_alloc(ncap * 16) as *mut [u8]
-        mem_copy(np as *mut u8, al.ptr as *u8, al.len * 16)
-        mem_free(al.ptr as *mut u8)
-        al.ptr = np
-        al.cap = ncap
+        al.ptr[al.len] = s
+        al.len += 1
     }
-    al.ptr[al.len] = s
-    al.len += 1
 }
 
 pub fn get_cli_args() -> ArgList {
-    var al = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
-    let cpath = make_cstr("/proc/self/cmdline")
-    let fd = open(cpath as *u8, 0, 0)
-    mem_free(cpath)
-    if fd < 0 {
-        return al
-    }
-    var raw = bytebuf_new(256)
-    let chunk = mem_alloc(256)
-    while true {
-        let n = read(fd, chunk, 256)
-        if n <= 0 { break }
-        bytebuf_append(inout raw, make_slice(chunk, usize(n)))
-    }
-    mem_free(chunk)
-    close(fd)
-    let data = bytebuf_slice(raw)
-    var i: usize = 0
-    while i < data.len {
-        let start = i
-        while i < data.len and data[i] != 0 {
+    unsafe {
+        var al = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+        let cpath = make_cstr("/proc/self/cmdline")
+        let fd = open(cpath as *u8, 0, 0)
+        mem_free(cpath)
+        if fd < 0 {
+            return al
+        }
+        var raw = bytebuf_new(256)
+        let chunk = mem_alloc(256)
+        while true {
+            let n = read(fd, chunk, 256)
+            if n <= 0 { break }
+            bytebuf_append(inout raw, make_slice(chunk, usize(n)))
+        }
+        mem_free(chunk)
+        close(fd)
+        let data = bytebuf_slice(raw)
+        var i: usize = 0
+        while i < data.len {
+            let start = i
+            while i < data.len and data[i] != 0 {
+                i += 1
+            }
+            var buf = bytebuf_new(i - start + 1)
+            if i > start {
+                bytebuf_append(inout buf, data[start..i])
+            }
+            arglist_push(inout al, bytebuf_slice(buf))
             i += 1
         }
-        var buf = bytebuf_new(i - start + 1)
-        if i > start {
-            bytebuf_append(inout buf, data[start..i])
-        }
-        arglist_push(inout al, bytebuf_slice(buf))
-        i += 1
+        mem_free(raw.ptr)
+        return al
     }
-    mem_free(raw.ptr)
-    return al
 }
 
 // ---------- Diagnostic list ----------
@@ -486,41 +539,45 @@ pub struct DiagBuf {
 }
 
 pub fn diag_new(quiet: bool) -> DiagBuf {
-    return DiagBuf {
-        err_count: 0,
-        first_msg: bytebuf_new(64),
-        has_first: false,
-        quiet: quiet,
-        json: false,
-        lsp: false,
-        lsp_buf: ByteBuf { ptr: 0 as *mut u8, len: 0, cap: 0 },
+    unsafe {
+        return DiagBuf {
+            err_count: 0,
+            first_msg: bytebuf_new(64),
+            has_first: false,
+            quiet: quiet,
+            json: false,
+            lsp: false,
+            lsp_buf: ByteBuf { ptr: 0 as *mut u8, len: 0, cap: 0 },
+        }
     }
 }
 
 pub fn bytebuf_append_i64(b: inout ByteBuf, val: i64) {
-    let tmp = mem_alloc(32)
-    var pos: usize = 0
-    var n = val
-    if n < 0 {
-        bytebuf_push(inout b, b'-')
-        n = -n
-    }
-    if n == 0 {
-        bytebuf_push(inout b, b'0')
+    unsafe {
+        let tmp = mem_alloc(32)
+        var pos: usize = 0
+        var n = val
+        if n < 0 {
+            bytebuf_push(inout b, b'-')
+            n = -n
+        }
+        if n == 0 {
+            bytebuf_push(inout b, b'0')
+            mem_free(tmp)
+            return
+        }
+        while n > 0 {
+            let d = n % 10
+            tmp[pos] = u8(d) + b'0'
+            pos += 1
+            n = n / 10
+        }
+        while pos > 0 {
+            pos -= 1
+            bytebuf_push(inout b, tmp[pos])
+        }
         mem_free(tmp)
-        return
     }
-    while n > 0 {
-        let d = n % 10
-        tmp[pos] = u8(d) + b'0'
-        pos += 1
-        n = n / 10
-    }
-    while pos > 0 {
-        pos -= 1
-        bytebuf_push(inout b, tmp[pos])
-    }
-    mem_free(tmp)
 }
 
 pub fn bytebuf_append_json_escaped(b: inout ByteBuf, s: [u8]) {

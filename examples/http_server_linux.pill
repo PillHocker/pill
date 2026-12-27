@@ -1,0 +1,52 @@
+// examples/http_server_linux.pill — Standalone zero-libc Linux HTTP/1.1 server
+// Build: pillc build --target=linux examples/http_server_linux.pill -o http_srv
+// Test:  ./http_srv & curl -i http://127.0.0.1:18089/
+
+import std.net.tcp_linux
+import std.http.http
+import std.core.fmt
+import std.core.str
+
+extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8
+extern "C" fn munmap(addr: *mut u8, len: u64) -> i32
+
+fn main() -> i32 {
+    unsafe {
+        let port: u16 = 18089
+        let lfd = tcp_listen_ipv4(net_ipv4(127, 0, 0, 1), port, 64)
+        if lfd < 0 {
+            return 1
+        }
+        let req_buf = mmap(0, 4096, 3, 34, -1, 0)
+        let resp_buf = mmap(0, 4096, 3, 34, -1, 0)
+
+        // Serve 3 requests cleanly and exit 0 (for automated curl smoke verification)
+        var served: i32 = 0
+        while served < 3 {
+            let cfd = tcp_accept(lfd)
+            if cfd < 0 {
+                break
+            }
+            let n = tcp_read(cfd, req_buf, 4096)
+            if n > 0 {
+                let req = http_parse_request(req_buf[0..usize(n)])
+                var out = fmt_from_raw(resp_buf, 4096)
+                if req.ok and str_eq(req.path, "/") {
+                    http_format_response(inout out, 200, "OK", "text/plain", "Hello from Pill HTTP/1.1!\n")
+                } else if req.ok and str_eq(req.path, "/health") {
+                    http_format_response(inout out, 200, "OK", "application/json", "{\"status\":\"ok\"}\n")
+                } else {
+                    http_format_response(inout out, 404, "Not Found", "text/plain", "not found\n")
+                }
+                let _w = tcp_write_all(cfd, resp_buf as *u8, out.len)
+            }
+            let _c = tcp_close(cfd)
+            served += 1
+        }
+
+        let _lc = tcp_close(lfd)
+        munmap(req_buf, 4096)
+        munmap(resp_buf, 4096)
+        return 0
+    }
+}

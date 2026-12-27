@@ -156,29 +156,31 @@ fn identity[T](x: T) -> T { return x }
 subscript vec_at(v: inout Vec[i64], idx: usize) -> inout i64 { yield inout v.ptr[idx] }
 
 fn main() -> i32 {
-	var score: i64 = 0
-	match sum_two(b'4', b'2') { Ok(v) => { if v == 42 { score += 1 } }, Err(_) => { return 1 } }
-	match sum_two(b'4', b'X') {
-		Ok(_) => { return 2 },
-		Err(e) => { match e { BadByte(pos, code) => { if pos == 3 and code == b'X' { score += 2 } }, Empty => { return 3 } } },
-	}
-	with Math(add_op, dbl) {
-		if compute(3, 4) == 14 { score += 4 }
-		with Math(mul_op, tri) {
-			if compute(3, 4) == 36 { score += 8 }
-		}
-		if compute(5, 6) == 22 { score += 16 }
-	}
-	if identity[i64](77) == 77 { score += 32 }
-	let ip = identity[Pair](Pair { a: 3, b: 4 })
-	if ip.a * ip.b == 12 { score += 64 }
-	let buf = HeapAlloc(GetProcessHeap(), 8, 64) as *mut i64
-	var v = Vec[i64] { ptr: buf, len: 2, cap: 8 }
-	vec_at(inout v, 0) = 123
-	if vec_at(inout v, 0) == 123 { score += 128 }
-	HeapFree(GetProcessHeap(), 0, buf as *mut u8)
-	if score == 255 { return 0 }
-	return i32(score)
+    unsafe {
+    	var score: i64 = 0
+    	match sum_two(b'4', b'2') { Ok(v) => { if v == 42 { score += 1 } }, Err(_) => { return 1 } }
+    	match sum_two(b'4', b'X') {
+    		Ok(_) => { return 2 },
+    		Err(e) => { match e { BadByte(pos, code) => { if pos == 3 and code == b'X' { score += 2 } }, Empty => { return 3 } } },
+    	}
+    	with Math(add_op, dbl) {
+    		if compute(3, 4) == 14 { score += 4 }
+    		with Math(mul_op, tri) {
+    			if compute(3, 4) == 36 { score += 8 }
+    		}
+    		if compute(5, 6) == 22 { score += 16 }
+    	}
+    	if identity[i64](77) == 77 { score += 32 }
+    	let ip = identity[Pair](Pair { a: 3, b: 4 })
+    	if ip.a * ip.b == 12 { score += 64 }
+    	let buf = HeapAlloc(GetProcessHeap(), 8, 64) as *mut i64
+    	var v = Vec[i64] { ptr: buf, len: 2, cap: 8 }
+    	vec_at(inout v, 0) = 123
+    	if vec_at(inout v, 0) == 123 { score += 128 }
+    	HeapFree(GetProcessHeap(), 0, buf as *mut u8)
+    	if score == 255 { return 0 }
+    	return i32(score)
+    }
 }`,
 		},
 	}

@@ -138,8 +138,10 @@ fn small(n: i32, k: i32) -> i32 {
 	return small(n - 1, k * 1103515245 + 12345)
 }
 fn bump(p: *mut i64) -> i64 {
-	p[0] += 1
-	return p[0]
+    unsafe {
+    	p[0] += 1
+    	return p[0]
+    }
 }
 fn addr(n: i64) -> i64 {
 	var x = n
@@ -164,85 +166,103 @@ fn main() -> i32 {
 `},
 		{"byte_count_comparisons", 88, `
 fn c0(s: *u8, len: usize) -> i64 {
-	var c: i64 = 0
-	var i: usize = 0
-	while i < len {
-		if s[i] == 47 { c += 1 }
-		i += 1
-	}
-	return c
+    unsafe {
+    	var c: i64 = 0
+    	var i: usize = 0
+    	while i < len {
+    		if s[i] == 47 { c += 1 }
+    		i += 1
+    	}
+    	return c
+    }
 }
 fn c1(s: *u8, len: usize) -> i64 {
-	var c: i64 = 0
-	var i: usize = 0
-	while i < len {
-		if s[i] != 47 { c += 1 }
-		i += 1
-	}
-	return c
+    unsafe {
+    	var c: i64 = 0
+    	var i: usize = 0
+    	while i < len {
+    		if s[i] != 47 { c += 1 }
+    		i += 1
+    	}
+    	return c
+    }
 }
 fn c2(s: *u8, len: usize) -> i64 {
-	var c: i64 = 0
-	var i: usize = 0
-	while i < len {
-		if s[i] < 47 { c += 1 }
-		i += 1
-	}
-	return c
+    unsafe {
+    	var c: i64 = 0
+    	var i: usize = 0
+    	while i < len {
+    		if s[i] < 47 { c += 1 }
+    		i += 1
+    	}
+    	return c
+    }
 }
 fn c3(s: *u8, len: usize) -> i64 {
-	var c: i64 = 0
-	var i: usize = 0
-	while i < len {
-		if s[i] <= 47 { c += 1 }
-		i += 1
-	}
-	return c
+    unsafe {
+    	var c: i64 = 0
+    	var i: usize = 0
+    	while i < len {
+    		if s[i] <= 47 { c += 1 }
+    		i += 1
+    	}
+    	return c
+    }
 }
 fn c4(s: *u8, len: usize) -> i64 {
-	var c: i64 = 0
-	var i: usize = 0
-	while i < len {
-		if s[i] > 47 { c += 1 }
-		i += 1
-	}
-	return c
+    unsafe {
+    	var c: i64 = 0
+    	var i: usize = 0
+    	while i < len {
+    		if s[i] > 47 { c += 1 }
+    		i += 1
+    	}
+    	return c
+    }
 }
 fn c5(s: *u8, len: usize) -> i64 {
-	var c: i64 = 0
-	var i: usize = 0
-	while i < len {
-		if s[i] >= 47 { c += 1 }
-		i += 1
-	}
-	return c
+    unsafe {
+    	var c: i64 = 0
+    	var i: usize = 0
+    	while i < len {
+    		if s[i] >= 47 { c += 1 }
+    		i += 1
+    	}
+    	return c
+    }
 }
 fn c6(s: *u8, len: usize) -> i64 {
-	var c: i64 = 0
-	var i: usize = 0
-	while i < len {
-		if 47 < s[i] { c += 1 }
-		i += 1
-	}
-	return c
+    unsafe {
+    	var c: i64 = 0
+    	var i: usize = 0
+    	while i < len {
+    		if 47 < s[i] { c += 1 }
+    		i += 1
+    	}
+    	return c
+    }
 }
 fn c7(s: *u8, len: usize) -> i64 {
-	var c: i64 = 0
-	var i: usize = 0
-	while i < len {
-		if s[i] < 255 { c += 1 }
-		i += 1
-	}
-	return c
+    unsafe {
+    	var c: i64 = 0
+    	var i: usize = 0
+    	while i < len {
+    		if s[i] < 255 { c += 1 }
+    		i += 1
+    	}
+    	return c
+    }
 }
 fn c8(s: *u8, len: usize) -> i64 {
-	var c: i64 = 0
-	var i: usize = 0
-	while i < len {
-		if s[i] > 0 { c += 1 }
-		i += 1
-	}
-	return c
+    unsafe {
+    	var c: i64 = 0
+    	var i: usize = 0
+    	while i < len {
+    		if s[i] > 0 { c += 1 }
+    		i += 1
+    	}
+    	return c
+    }
 }
 fn main() -> i32 {
 	let s = "GET /a?b=1 HTTP/1.1\r\nHost: x.y\r\nQGET /a?b=1 HTTP/1.1\r\nHost: x.y\r\nQGET /a?b=1 HTTP/1.1\r\nHost: x.y\r\nQGET /a?b=1 HTTP/1.1\r\nHost: x.y\r\nQGET /a?b=1 HTTP/1.1\r\nHost: x.y\r\nQGET /a?b=1 HTTP/1.1\r\nHost: x.y\r\nQ"

@@ -6,21 +6,93 @@ import (
 )
 
 type Codegen struct {
-	checker    *Checker
-	code       *CodeBuf
-	rdata      []byte
-	fnLabels   map[string]int
-	curFn      *FnSig
-	stackCur   int
-	maxStack   int
-	maxOutArgs int
-	sretOff    int // stack offset holding hidden sret pointer (if curFn.Ret.IsAggregate())
-	epilogue   int
-	breakLbls  []int
-	contLbls   []int
+	checker     *Checker
+	code        *CodeBuf
+	rdata       []byte
+	fnLabels    map[string]int
+	curFn       *FnSig
+	stackCur    int
+	maxStack    int
+	maxOutArgs  int
+	sretOff     int // stack offset holding hidden sret pointer (if curFn.Ret.IsAggregate())
+	epilogue    int
+	breakLbls   []int
+	contLbls    []int
+	targetLinux bool
 }
 
 var argRegs = [4]int{RCX, RDX, R8, R9}
+var sysvArgRegs = [6]int{RDI, RSI, RDX, RCX, R8, R9}
+
+func (g *Codegen) maxArgRegs() int {
+	if g.targetLinux {
+		return 6
+	}
+	return 4
+}
+
+func (g *Codegen) argReg(i int) int {
+	if g.targetLinux {
+		return sysvArgRegs[i]
+	}
+	return argRegs[i]
+}
+
+func CompileToELF(prog *Program, checker *Checker, outPath string) error {
+	g := &Codegen{
+		checker:     checker,
+		code:        &CodeBuf{},
+		fnLabels:    make(map[string]int),
+		targetLinux: true,
+	}
+
+	mainSig, ok := checker.funcs["main"]
+	if !ok {
+		return fmt.Errorf("missing 'main' function")
+	}
+	var externs []*FnDecl
+	for _, fn := range prog.Funcs {
+		if fn.Extern {
+			if !isLinuxSyscallExtern(fn.Name) {
+				return fmt.Errorf("%s: unknown Linux extern syscall %q", fn.Span, fn.Name)
+			}
+			if _, exists := g.fnLabels[fn.Name]; !exists {
+				g.fnLabels[fn.Name] = g.code.NewLabel()
+				externs = append(externs, fn)
+			}
+			continue
+		}
+		g.fnLabels[fn.Name] = g.code.NewLabel()
+	}
+
+	// _start entry point at offset 0 of .text (SysV AMD64 Linux)
+	g.code.emit(0x48, 0x31, 0xED) // xor rbp, rbp
+	g.code.CallLabel(g.fnLabels["main"])
+	if mainSig.Ret.Kind == TyVoid {
+		g.code.MovRI64(RDI, 0)
+	} else {
+		g.code.MovRR(RDI, RAX)
+	}
+	g.code.MovRI64(RAX, 231) // sys_exit_group
+	g.code.emit(0x0F, 0x05)  // syscall
+	g.code.emit(0xF4)        // hlt
+
+	for _, fn := range externs {
+		g.code.BindLabel(g.fnLabels[fn.Name])
+		emitLinuxSyscallStub(g.code, fn.Name)
+	}
+
+	for _, fn := range prog.Funcs {
+		if fn.Extern {
+			continue
+		}
+		if err := g.emitFn(fn); err != nil {
+			return err
+		}
+	}
+
+	return WriteELF64(outPath, g.code, g.rdata)
+}
 
 func CompileToPE(prog *Program, checker *Checker, outPath string) error {
 	g := &Codegen{
@@ -157,20 +229,24 @@ func (g *Codegen) emitFn(fn *FnDecl) error {
 	argIdx := 0
 	if sig.Ret.IsAggregate() {
 		g.sretOff = g.allocLocal(8)
-		g.code.Store(RBP, -g.sretOff, argRegs[0], 8)
+		g.code.Store(RBP, -g.sretOff, g.argReg(0), 8)
 		argIdx = 1
 	} else {
 		g.sretOff = 0
 	}
 
 	// Spill incoming parameters to their stack slots
+	nRegArgs := g.maxArgRegs()
 	for i, p := range sig.Params {
 		lv := sig.Locals[i]
 		slot := argIdx + i
-		if slot < 4 {
-			g.code.MovRR(RAX, argRegs[slot])
+		if slot < nRegArgs {
+			g.code.MovRR(RAX, g.argReg(slot))
+		} else if g.targetLinux {
+			// SysV AMD64 incoming stack arg lives at [rbp + 0x10 + (slot-6)*8]
+			g.code.Load(RAX, RBP, 0x10+(slot-6)*8, 8, false)
 		} else {
-			// Incoming stack arg lives at [rbp + 0x30 + (slot-4)*8]
+			// Win64 incoming stack arg lives at [rbp + 0x30 + (slot-4)*8]
 			g.code.Load(RAX, RBP, 0x30+(slot-4)*8, 8, false)
 		}
 		if lv.IsIndirect {
@@ -980,23 +1056,27 @@ func (g *Codegen) emitCall(x *CallExpr, destOff int) error {
 		}
 	}
 
-	// Place arguments into Microsoft x64 ABI registers/stack
+	// Place arguments into platform ABI registers/stack
 	slotIdx := 0
 	if hasSret {
-		g.code.LeaMem(RCX, RBP, -destOff)
+		g.code.LeaMem(g.argReg(0), RBP, -destOff)
 		slotIdx = 1
 	}
+	nRegArgs := g.maxArgRegs()
 	for i, tmp := range argTmps {
 		s := slotIdx + i
-		if s < 4 {
-			g.code.Load(argRegs[s], RBP, -tmp, 8, false)
+		if s < nRegArgs {
+			g.code.Load(g.argReg(s), RBP, -tmp, 8, false)
+		} else if g.targetLinux {
+			g.code.Load(RAX, RBP, -tmp, 8, false)
+			g.code.StoreRsp((s-6)*8, RAX)
 		} else {
 			g.code.Load(RAX, RBP, -tmp, 8, false)
 			g.code.StoreRsp(0x20+(s-4)*8, RAX)
 		}
 	}
 
-	if sig.Extern {
+	if sig.Extern && !g.targetLinux {
 		iatSlot, _ := importSlot(sig.Name)
 		g.code.CallIAT(iatSlot)
 	} else {

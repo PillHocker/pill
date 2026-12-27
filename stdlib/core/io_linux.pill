@@ -10,22 +10,26 @@ extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
 
 pub fn print(s: [u8]) {
     if s.len == 0 { return }
-    write(1, s.ptr, s.len)
+    // SAFETY: `s.ptr` is valid for `s.len` readable bytes from slice `s`.
+    unsafe { write(1, s.ptr, s.len) }
 }
 
 pub fn println(s: [u8]) {
     print(s)
-    write(1, "\n".ptr, 1)
+    // SAFETY: static 1-byte newline literal is valid for 1 readable byte.
+    unsafe { write(1, "\n".ptr, 1) }
 }
 
 pub fn eprint(s: [u8]) {
     if s.len == 0 { return }
-    write(2, s.ptr, s.len)
+    // SAFETY: `s.ptr` is valid for `s.len` readable bytes from slice `s`.
+    unsafe { write(2, s.ptr, s.len) }
 }
 
 pub fn eprintln(s: [u8]) {
     eprint(s)
-    write(2, "\n".ptr, 1)
+    // SAFETY: static 1-byte newline literal is valid for 1 readable byte.
+    unsafe { write(2, "\n".ptr, 1) }
 }
 
 pub fn print_u64_digits(v: u64) {

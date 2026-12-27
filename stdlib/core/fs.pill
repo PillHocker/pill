@@ -37,76 +37,89 @@ pub struct FsBytes {
 }
 
 fn fs_cstr(s: [u8]) -> *mut u8 {
-    let p = HeapAlloc(GetProcessHeap(), 0, u64(s.len + 1))
-    var i: usize = 0
-    while i < s.len {
-        p[i] = s[i]
-        i += 1
+    // SAFETY: allocates `s.len + 1` bytes and copies `s` plus a trailing NUL byte.
+    unsafe {
+        let p = HeapAlloc(GetProcessHeap(), 0, u64(s.len + 1))
+        var i: usize = 0
+        while i < s.len {
+            p[i] = s[i]
+            i += 1
+        }
+        p[s.len] = 0
+        return p
     }
-    p[s.len] = 0
-    return p
 }
 
 pub fn fs_free_bytes(b: FsBytes) {
     if b.cap > 0 {
-        HeapFree(GetProcessHeap(), 0, b.data.ptr as *mut u8)
+        // SAFETY: `b.data.ptr` was allocated by `fs_read_file` via `HeapAlloc` with size `b.cap`.
+        unsafe { HeapFree(GetProcessHeap(), 0, b.data.ptr as *mut u8) }
     }
 }
 
 pub fn fs_exists(path: [u8]) -> bool {
     let cp = fs_cstr(path)
-    // GENERIC_READ = 0x80000000, FILE_SHARE_READ = 1, OPEN_EXISTING = 3, FILE_ATTRIBUTE_NORMAL = 128
-    let h = CreateFileA(cp as *u8, 0x80000000, 1, 0 as *mut u8, 3, 128, 0)
-    HeapFree(GetProcessHeap(), 0, cp)
-    if h == -1 { return false }
-    CloseHandle(h)
+    // SAFETY: `cp` is a NUL-terminated path buffer allocated by `fs_cstr`; freed immediately after `CreateFileA`.
+    unsafe {
+        // GENERIC_READ = 0x80000000, FILE_SHARE_READ = 1, OPEN_EXISTING = 3, FILE_ATTRIBUTE_NORMAL = 128
+        let h = CreateFileA(cp as *u8, 0x80000000, 1, 0 as *mut u8, 3, 128, 0)
+        HeapFree(GetProcessHeap(), 0, cp)
+        if h == -1 { return false }
+        CloseHandle(h)
+    }
     return true
 }
 
 pub fn fs_read_file(path: [u8]) -> FsBytes {
     let cp = fs_cstr(path)
-    let h = CreateFileA(cp as *u8, 0x80000000, 1, 0 as *mut u8, 3, 128, 0)
-    HeapFree(GetProcessHeap(), 0, cp)
-    if h == -1 {
-        let empty = 0 as *mut u8
-        return FsBytes { ok: false, data: empty[0..0], cap: 0 }
-    }
-    var sz: i64 = 0
-    if GetFileSizeEx(h, &sz) == 0 or sz < 0 {
+    // SAFETY: Win32 file handle and heap buffer lifetimes are paired and bounded by `sz` (`cap = sz + 1`).
+    unsafe {
+        let h = CreateFileA(cp as *u8, 0x80000000, 1, 0 as *mut u8, 3, 128, 0)
+        HeapFree(GetProcessHeap(), 0, cp)
+        if h == -1 {
+            let empty = 0 as *mut u8
+            return FsBytes { ok: false, data: empty[0..0], cap: 0 }
+        }
+        var sz: i64 = 0
+        if GetFileSizeEx(h, &sz) == 0 or sz < 0 {
+            CloseHandle(h)
+            let empty = 0 as *mut u8
+            return FsBytes { ok: false, data: empty[0..0], cap: 0 }
+        }
+        let cap = usize(sz) + 1
+        let buf = HeapAlloc(GetProcessHeap(), 0, u64(cap))
+        var total: usize = 0
+        while total < usize(sz) {
+            var got: u32 = 0
+            let dst = ((buf as usize) + total) as *mut u8
+            let r = ReadFile(h, dst, u32(usize(sz) - total), &got, 0 as *mut u8)
+            if r == 0 or got == 0 { break }
+            total += usize(got)
+        }
         CloseHandle(h)
-        let empty = 0 as *mut u8
-        return FsBytes { ok: false, data: empty[0..0], cap: 0 }
+        buf[total] = 0
+        return FsBytes { ok: true, data: buf[0..total], cap: cap }
     }
-    let cap = usize(sz) + 1
-    let buf = HeapAlloc(GetProcessHeap(), 0, u64(cap))
-    var total: usize = 0
-    while total < usize(sz) {
-        var got: u32 = 0
-        let dst = ((buf as usize) + total) as *mut u8
-        let r = ReadFile(h, dst, u32(usize(sz) - total), &got, 0 as *mut u8)
-        if r == 0 or got == 0 { break }
-        total += usize(got)
-    }
-    CloseHandle(h)
-    buf[total] = 0
-    return FsBytes { ok: true, data: buf[0..total], cap: cap }
 }
 
 pub fn fs_write_file(path: [u8], data: [u8]) -> bool {
     let cp = fs_cstr(path)
-    // GENERIC_WRITE = 0x40000000, CREATE_ALWAYS = 2, FILE_ATTRIBUTE_NORMAL = 128
-    let h = CreateFileA(cp as *u8, 0x40000000, 0, 0 as *mut u8, 2, 128, 0)
-    HeapFree(GetProcessHeap(), 0, cp)
-    if h == -1 { return false }
-    var off: usize = 0
-    var ok = true
-    while off < data.len {
-        var wr: u32 = 0
-        let src = ((data.ptr as usize) + off) as *u8
-        let r = WriteFile(h, src, u32(data.len - off), &wr, 0 as *mut u8)
-        if r == 0 or wr == 0 { ok = false; break }
-        off += usize(wr)
+    // SAFETY: `cp` is NUL-terminated and freed after `CreateFileA`; `src` stays within `data[off..data.len]`.
+    unsafe {
+        // GENERIC_WRITE = 0x40000000, CREATE_ALWAYS = 2, FILE_ATTRIBUTE_NORMAL = 128
+        let h = CreateFileA(cp as *u8, 0x40000000, 0, 0 as *mut u8, 2, 128, 0)
+        HeapFree(GetProcessHeap(), 0, cp)
+        if h == -1 { return false }
+        var off: usize = 0
+        var ok = true
+        while off < data.len {
+            var wr: u32 = 0
+            let src = ((data.ptr as usize) + off) as *u8
+            let r = WriteFile(h, src, u32(data.len - off), &wr, 0 as *mut u8)
+            if r == 0 or wr == 0 { ok = false; break }
+            off += usize(wr)
+        }
+        CloseHandle(h)
+        return ok
     }
-    CloseHandle(h)
-    return ok
 }

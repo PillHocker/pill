@@ -24,6 +24,7 @@ pub fn A64_CC_EQ() -> u32 { return 0 }
 pub fn A64_CC_NE() -> u32 { return 1 }
 pub fn A64_CC_CS() -> u32 { return 2 }
 pub fn A64_CC_CC() -> u32 { return 3 }
+pub fn A64_CC_MI() -> u32 { return 4 }
 pub fn A64_CC_HI() -> u32 { return 8 }
 pub fn A64_CC_LS() -> u32 { return 9 }
 pub fn A64_CC_GE() -> u32 { return 10 }
@@ -56,11 +57,13 @@ pub fn a64_new() -> A64Buf {
 }
 
 pub fn a64_free(b: inout A64Buf) {
-    mem_free(b.bytes.ptr)
-    mem_free(b.labels.ptr as *mut u8)
-    mem_free(b.fix_off.ptr as *mut u8)
-    mem_free(b.fix_lbl.ptr as *mut u8)
-    mem_free(b.fix_kind.ptr as *mut u8)
+    unsafe {
+        mem_free(b.bytes.ptr)
+        mem_free(b.labels.ptr as *mut u8)
+        mem_free(b.fix_off.ptr as *mut u8)
+        mem_free(b.fix_lbl.ptr as *mut u8)
+        mem_free(b.fix_kind.ptr as *mut u8)
+    }
 }
 
 pub fn a64_emit32(b: inout A64Buf, insn: u32) {
@@ -72,7 +75,9 @@ pub fn a64_new_label(b: inout A64Buf) -> i32 {
 }
 
 pub fn a64_bind_label(b: inout A64Buf, lbl: i32) {
-    b.labels.ptr[usize(lbl)] = i32(b.bytes.len)
+    unsafe {
+        b.labels.ptr[usize(lbl)] = i32(b.bytes.len)
+    }
 }
 
 // Move immediate / register
@@ -155,6 +160,11 @@ pub fn a64_eor_rr(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
     a64_emit32(inout b, 0xCA000000 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
 }
 
+pub fn a64_mvn_rr(b: inout A64Buf, rd: i32, rm: i32) {
+    // ORN Xd, XZR, Xm
+    a64_emit32(inout b, 0xAA2003E0 | (u32(rm & 31) << 16) | u32(rd & 31))
+}
+
 pub fn a64_lslv(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
     a64_emit32(inout b, 0x9AC02000 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
 }
@@ -205,6 +215,14 @@ pub fn a64_strb_x0(b: inout A64Buf, rt: i32, rn: i32) {
     a64_emit32(inout b, 0x39000000 | (u32(rn & 31) << 5) | u32(rt & 31))
 }
 
+pub fn a64_ldrh_x0(b: inout A64Buf, rt: i32, rn: i32) {
+    a64_emit32(inout b, 0x79400000 | (u32(rn & 31) << 5) | u32(rt & 31))
+}
+
+pub fn a64_strh_x0(b: inout A64Buf, rt: i32, rn: i32) {
+    a64_emit32(inout b, 0x79000000 | (u32(rn & 31) << 5) | u32(rt & 31))
+}
+
 pub fn a64_ldr_w0(b: inout A64Buf, rt: i32, rn: i32) {
     a64_emit32(inout b, 0xB9400000 | (u32(rn & 31) << 5) | u32(rt & 31))
 }
@@ -213,15 +231,25 @@ pub fn a64_str_w0(b: inout A64Buf, rt: i32, rn: i32) {
     a64_emit32(inout b, 0xB9000000 | (u32(rn & 31) << 5) | u32(rt & 31))
 }
 
+pub fn a64_stp_pre(b: inout A64Buf, rt1: i32, rt2: i32) {
+    // STP Xt1, Xt2, [sp, #-16]!
+    a64_emit32(inout b, 0xA9BF03E0 | (u32(rt2 & 31) << 10) | u32(rt1 & 31))
+}
+
+pub fn a64_ldp_post(b: inout A64Buf, rt1: i32, rt2: i32) {
+    // LDP Xt1, Xt2, [sp], #16
+    a64_emit32(inout b, 0xA8C103E0 | (u32(rt2 & 31) << 10) | u32(rt1 & 31))
+}
+
 // Frame pointer save/restore: STP x29, x30, [sp, #-16]! / LDP x29, x30, [sp], #16
 pub fn a64_prologue_fp_lr(b: inout A64Buf) {
-    a64_emit32(inout b, 0xA9BF7BFD) // stp x29, x30, [sp, #-16]!
+    a64_stp_pre(inout b, A64_FP(), A64_LR())
     a64_add_imm(inout b, A64_FP(), A64_SP(), 0) // mov x29, sp
 }
 
 pub fn a64_epilogue_fp_lr(b: inout A64Buf) {
     a64_add_imm(inout b, A64_SP(), A64_FP(), 0) // mov sp, x29
-    a64_emit32(inout b, 0xA8C17BFD) // ldp x29, x30, [sp], #16
+    a64_ldp_post(inout b, A64_FP(), A64_LR())
     a64_ret(inout b)
 }
 
@@ -240,6 +268,17 @@ pub fn a64_bl(b: inout A64Buf, lbl: i32) {
     a64_emit32(inout b, 0x94000000)
 }
 
+pub fn a64_blr(b: inout A64Buf, rn: i32) {
+    a64_emit32(inout b, 0xD63F0000 | (u32(rn & 31) << 5))
+}
+
+pub fn a64_adr(b: inout A64Buf, rd: i32, lbl: i32) {
+    intpool_push(inout b.fix_off, i32(b.bytes.len))
+    intpool_push(inout b.fix_lbl, lbl)
+    intpool_push(inout b.fix_kind, 3)
+    a64_emit32(inout b, 0x10000000 | u32(rd & 31))
+}
+
 pub fn a64_cbnz(b: inout A64Buf, rt: i32, lbl: i32) {
     intpool_push(inout b.fix_off, i32(b.bytes.len))
     intpool_push(inout b.fix_lbl, lbl)
@@ -255,7 +294,7 @@ pub fn a64_svc(b: inout A64Buf, imm16: u32) {
     a64_emit32(inout b, 0xD4000001 | ((imm16 & 0xFFFF) << 5))
 }
 
-// FP scalar double (f64)
+// FP scalar double (f64) & single (f32)
 pub fn a64_fadd_d(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
     a64_emit32(inout b, 0x1E602800 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
 }
@@ -268,31 +307,186 @@ pub fn a64_fmul_d(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
 pub fn a64_fdiv_d(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
     a64_emit32(inout b, 0x1E601800 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
 }
+pub fn a64_fneg_d(b: inout A64Buf, rd: i32, rn: i32) {
+    a64_emit32(inout b, 0x1E614000 | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fsqrt_d(b: inout A64Buf, rd: i32, rn: i32) {
+    a64_emit32(inout b, 0x1E61C000 | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fcmp_d(b: inout A64Buf, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x1E602000 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5))
+}
 pub fn a64_fmov_dx(b: inout A64Buf, dd: i32, xn: i32) {
     a64_emit32(inout b, 0x9E670000 | (u32(xn & 31) << 5) | u32(dd & 31))
 }
 pub fn a64_fmov_xd(b: inout A64Buf, xd: i32, dn: i32) {
     a64_emit32(inout b, 0x9E660000 | (u32(dn & 31) << 5) | u32(xd & 31))
 }
+pub fn a64_scvtf_dx(b: inout A64Buf, dd: i32, xn: i32) {
+    a64_emit32(inout b, 0x9E620000 | (u32(xn & 31) << 5) | u32(dd & 31))
+}
+pub fn a64_fcvtzs_xd(b: inout A64Buf, xd: i32, dn: i32) {
+    a64_emit32(inout b, 0x9E780000 | (u32(dn & 31) << 5) | u32(xd & 31))
+}
 
-// Patch all PC-relative branches & calls
+pub fn a64_fadd_s(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x1E202800 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fsub_s(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x1E203800 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fmul_s(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x1E200800 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fdiv_s(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x1E201800 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fneg_s(b: inout A64Buf, rd: i32, rn: i32) {
+    a64_emit32(inout b, 0x1E214000 | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fsqrt_s(b: inout A64Buf, rd: i32, rn: i32) {
+    a64_emit32(inout b, 0x1E21C000 | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fcmp_s(b: inout A64Buf, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x1E202000 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5))
+}
+pub fn a64_fmov_sw(b: inout A64Buf, sd: i32, wn: i32) {
+    a64_emit32(inout b, 0x1E270000 | (u32(wn & 31) << 5) | u32(sd & 31))
+}
+pub fn a64_fmov_ws(b: inout A64Buf, wd: i32, sn: i32) {
+    a64_emit32(inout b, 0x1E260000 | (u32(sn & 31) << 5) | u32(wd & 31))
+}
+pub fn a64_scvtf_sx(b: inout A64Buf, sd: i32, xn: i32) {
+    a64_emit32(inout b, 0x9E220000 | (u32(xn & 31) << 5) | u32(sd & 31))
+}
+pub fn a64_fcvtzs_xs(b: inout A64Buf, xd: i32, sn: i32) {
+    a64_emit32(inout b, 0x9E380000 | (u32(sn & 31) << 5) | u32(xd & 31))
+}
+pub fn a64_fcvt_ds(b: inout A64Buf, dd: i32, sn: i32) {
+    a64_emit32(inout b, 0x1E22C000 | (u32(sn & 31) << 5) | u32(dd & 31))
+}
+pub fn a64_fcvt_sd(b: inout A64Buf, sd: i32, dn: i32) {
+    a64_emit32(inout b, 0x1E624000 | (u32(dn & 31) << 5) | u32(sd & 31))
+}
+
+// AArch64 NEON 128-bit SIMD (Q0..Q31 / V0..V31)
+pub fn a64_ldr_q(b: inout A64Buf, qt: i32, rn: i32, imm16_units: u32) {
+    // LDR Qt, [Xn, #(imm16_units * 16)]
+    a64_emit32(inout b, 0x3DC00000 | ((imm16_units & 0xFFF) << 10) | (u32(rn & 31) << 5) | u32(qt & 31))
+}
+pub fn a64_str_q(b: inout A64Buf, qt: i32, rn: i32, imm16_units: u32) {
+    // STR Qt, [Xn, #(imm16_units * 16)]
+    a64_emit32(inout b, 0x3D800000 | ((imm16_units & 0xFFF) << 10) | (u32(rn & 31) << 5) | u32(qt & 31))
+}
+pub fn a64_movi_zero_q(b: inout A64Buf, vd: i32) {
+    a64_emit32(inout b, 0x6F00E400 | u32(vd & 31))
+}
+pub fn a64_dup_2d(b: inout A64Buf, vd: i32, rn: i32) {
+    a64_emit32(inout b, 0x4E080C00 | (u32(rn & 31) << 5) | u32(vd & 31))
+}
+pub fn a64_dup_4s(b: inout A64Buf, vd: i32, rn: i32) {
+    a64_emit32(inout b, 0x4E040C00 | (u32(rn & 31) << 5) | u32(vd & 31))
+}
+pub fn a64_dup_16b(b: inout A64Buf, vd: i32, rn: i32) {
+    a64_emit32(inout b, 0x4E010C00 | (u32(rn & 31) << 5) | u32(vd & 31))
+}
+pub fn a64_fadd_2d(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x4E60D400 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fsub_2d(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x4EE0D400 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fmul_2d(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x6E60DC00 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fdiv_2d(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x6E60FC00 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fmla_2d(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x4E60CC00 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_faddp_d(b: inout A64Buf, dd: i32, vn: i32) {
+    a64_emit32(inout b, 0x7E70D800 | (u32(vn & 31) << 5) | u32(dd & 31))
+}
+pub fn a64_fadd_4s(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x4E20D400 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fsub_4s(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x4EA0D400 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fmul_4s(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x6E20DC00 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fdiv_4s(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x6E20FC00 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_fmla_4s(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x4E20CC00 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_faddp_4s(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x6E20D400 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_add_2d(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x4EE08400 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_sub_2d(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x6EE08400 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_add_4s(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x4EA08400 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_sub_4s(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x6EA08400 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_mul_4s(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x4EA09C00 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_add_16b(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x4E208400 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_and_16b(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x4E201C00 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_orr_16b(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x4EA01C00 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_eor_16b(b: inout A64Buf, rd: i32, rn: i32, rm: i32) {
+    a64_emit32(inout b, 0x6E201C00 | (u32(rm & 31) << 16) | (u32(rn & 31) << 5) | u32(rd & 31))
+}
+pub fn a64_addp_d(b: inout A64Buf, dd: i32, vn: i32) {
+    a64_emit32(inout b, 0x5EF1B800 | (u32(vn & 31) << 5) | u32(dd & 31))
+}
+pub fn a64_addv_4s(b: inout A64Buf, sd: i32, vn: i32) {
+    a64_emit32(inout b, 0x4EB1B800 | (u32(vn & 31) << 5) | u32(sd & 31))
+}
+
+// Patch all PC-relative branches, calls & ADR
 pub fn a64_patch(b: inout A64Buf) {
-    var i: usize = 0
-    while i < b.fix_off.len {
-        let off = b.fix_off.ptr[i]
-        let lbl = b.fix_lbl.ptr[i]
-        let kind = b.fix_kind.ptr[i]
-        let target = b.labels.ptr[usize(lbl)]
-        let delta_words = (target - off) / 4
-        let p = usize(off)
-        let orig = u32(b.bytes.ptr[p]) | (u32(b.bytes.ptr[p + 1]) << 8) | (u32(b.bytes.ptr[p + 2]) << 16) | (u32(b.bytes.ptr[p + 3]) << 24)
-        var patched = orig
-        if kind == 0 or kind == 1 {
-            patched = orig | (u32(delta_words) & 0x03FFFFFF)
-        } else if kind == 2 {
-            patched = orig | ((u32(delta_words) & 0x7FFFF) << 5)
+    unsafe {
+        var i: usize = 0
+        while i < b.fix_off.len {
+            let off = b.fix_off.ptr[i]
+            let lbl = b.fix_lbl.ptr[i]
+            let kind = b.fix_kind.ptr[i]
+            let target = b.labels.ptr[usize(lbl)]
+            let delta_bytes = target - off
+            let delta_words = delta_bytes / 4
+            let p = usize(off)
+            let orig = u32(b.bytes.ptr[p]) | (u32(b.bytes.ptr[p + 1]) << 8) | (u32(b.bytes.ptr[p + 2]) << 16) | (u32(b.bytes.ptr[p + 3]) << 24)
+            var patched = orig
+            if kind == 0 or kind == 1 {
+                patched = orig | (u32(delta_words) & 0x03FFFFFF)
+            } else if kind == 2 {
+                patched = orig | ((u32(delta_words) & 0x7FFFF) << 5)
+            } else if kind == 3 {
+                // ADR: immlo = bits[1:0] -> [30:29], immhi = bits[20:2] -> [23:5]
+                let db = u32(delta_bytes)
+                let immlo = db & 3
+                let immhi = (db >> 2) & 0x7FFFF
+                patched = orig | (immlo << 29) | (immhi << 5)
+            }
+            write_u32_at(b.bytes.ptr, p, patched)
+            i += 1
         }
-        write_u32_at(b.bytes.ptr, p, patched)
-        i += 1
     }
 }

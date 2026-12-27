@@ -1,0 +1,4 @@
+// experiments/exp_a_scaling/workloads/empty.pill: minimal process startup baseline
+fn main() -> i32 {
+    return 0
+}

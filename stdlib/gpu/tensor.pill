@@ -29,11 +29,13 @@ pub fn tensor2d_transpose(t: Tensor2D) -> Tensor2D / no_alloc {
 }
 
 pub fn tensor2d_get(t: Tensor2D, r: usize, c: usize) -> f64 / no_alloc {
-    return t.ptr[r * t.row_stride + c * t.col_stride]
+    // SAFETY: caller guarantees `(r, c)` lies within the strided `Tensor2D` backing buffer.
+    return unsafe { t.ptr[r * t.row_stride + c * t.col_stride] }
 }
 
 pub fn tensor2d_set(t: inout Tensor2D, r: usize, c: usize, v: f64) / no_alloc {
-    t.ptr[r * t.row_stride + c * t.col_stride] = v
+    // SAFETY: caller guarantees `(r, c)` lies within the exclusively-borrowed `Tensor2D` backing buffer.
+    unsafe { t.ptr[r * t.row_stride + c * t.col_stride] = v }
 }
 
 pub fn tensor2d_matmul(a: Tensor2D, b: Tensor2D, out: inout Tensor2D) / no_alloc {

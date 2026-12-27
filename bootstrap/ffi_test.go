@@ -26,17 +26,19 @@ extern "C" from "msvcrt.dll" fn sqrt(x: f64) -> f64
 extern "C" from "msvcrt.dll" fn pow(x: f64, y: f64) -> f64
 
 fn main() -> i32 {
-    var score: i32 = 0
-    if GetTickCount64() > 0 { score += 1 }
-    let s = "hello pill ffi\0"
-    if strlen(s.ptr) == 14 { score += 2 }
-    if abs(-42) == 42 { score += 4 }
-    let r = sqrt(16.0)
-    if r == 4.0 { score += 8 }
-    let p = pow(2.0, 10.0)
-    if p == 1024.0 { score += 16 }
-    if score == 31 { return 0 }
-    return score
+    unsafe {
+        var score: i32 = 0
+        if GetTickCount64() > 0 { score += 1 }
+        let s = "hello pill ffi\0"
+        if strlen(s.ptr) == 14 { score += 2 }
+        if abs(-42) == 42 { score += 4 }
+        let r = sqrt(16.0)
+        if r == 4.0 { score += 8 }
+        let p = pow(2.0, 10.0)
+        if p == 1024.0 { score += 16 }
+        if score == 31 { return 0 }
+        return score
+    }
 }
 `
 	srcPath := filepath.Join(dir, "ffi_multi.pill")

@@ -105,7 +105,8 @@ pub fn str_parse_i64(s: [u8]) -> i64 {
 pub fn str_format_i64(n: i64, out: *mut u8, cap: usize) -> usize {
     if cap == 0 { return 0 }
     if n == 0 {
-        out[0] = b'0'
+        // SAFETY: `cap > 0`, so `out[0]` is within the caller-provided output buffer.
+        unsafe { out[0] = b'0' }
         return 1
     }
     var neg = false
@@ -116,24 +117,27 @@ pub fn str_format_i64(n: i64, out: *mut u8, cap: usize) -> usize {
     }
     var tmp: usize = 0
     var pos: usize = 0
-    while v > 0 and pos < cap {
-        out[pos] = u8(b'0' + u8(v % 10))
-        v /= 10
-        pos += 1
-    }
-    if neg and pos < cap {
-        out[pos] = b'-'
-        pos += 1
-    }
-    // Reverse in-place
-    var lo: usize = 0
-    var hi = pos - 1
-    while lo < hi {
-        let ch = out[lo]
-        out[lo] = out[hi]
-        out[hi] = ch
-        lo += 1
-        hi -= 1
+    // SAFETY: all writes and swaps stay strictly within `0..pos <= cap` of caller-provided `out`.
+    unsafe {
+        while v > 0 and pos < cap {
+            out[pos] = u8(b'0' + u8(v % 10))
+            v /= 10
+            pos += 1
+        }
+        if neg and pos < cap {
+            out[pos] = b'-'
+            pos += 1
+        }
+        // Reverse in-place
+        var lo: usize = 0
+        var hi = pos - 1
+        while lo < hi {
+            let ch = out[lo]
+            out[lo] = out[hi]
+            out[hi] = ch
+            lo += 1
+            hi -= 1
+        }
     }
     tmp = pos
     return tmp

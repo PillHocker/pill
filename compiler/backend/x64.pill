@@ -60,12 +60,14 @@ pub struct CodeBuf {
 }
 
 pub fn cb_new() -> CodeBuf {
-    return CodeBuf {
-        bytes: bytebuf_new(4096),
-        labels: intpool_new(256),
-        relocs: mem_alloc(usize(256 * 20)) as *mut X64Reloc,
-        relocs_len: 0,
-        relocs_cap: 256,
+    unsafe {
+        return CodeBuf {
+            bytes: bytebuf_new(4096),
+            labels: intpool_new(256),
+            relocs: mem_alloc(usize(256 * 20)) as *mut X64Reloc,
+            relocs_len: 0,
+            relocs_cap: 256,
+        }
     }
 }
 
@@ -74,7 +76,9 @@ pub fn cb_new_label(cb: inout CodeBuf) -> i32 {
 }
 
 pub fn cb_bind_label(cb: inout CodeBuf, lbl: i32) {
-    cb.labels.ptr[usize(lbl)] = i32(cb.bytes.len)
+    unsafe {
+        cb.labels.ptr[usize(lbl)] = i32(cb.bytes.len)
+    }
 }
 
 pub fn cb_emit(cb: inout CodeBuf, b: u8) {
@@ -101,18 +105,20 @@ pub fn cb_emit64(cb: inout CodeBuf, v: u64) {
 }
 
 fn cb_add_reloc(cb: inout CodeBuf, patch_off: i32, next_off: i32, kind: i32, label: i32, target: i32) {
-    if cb.relocs_len >= cb.relocs_cap {
-        let ncap = cb.relocs_cap * 2
-        let np = mem_alloc(ncap * 20) as *mut X64Reloc
-        mem_copy(np as *mut u8, cb.relocs as *u8, cb.relocs_len * 20)
-        mem_free(cb.relocs as *mut u8)
-        cb.relocs = np
-        cb.relocs_cap = ncap
+    unsafe {
+        if cb.relocs_len >= cb.relocs_cap {
+            let ncap = cb.relocs_cap * 2
+            let np = mem_alloc(ncap * 20) as *mut X64Reloc
+            mem_copy(np as *mut u8, cb.relocs as *u8, cb.relocs_len * 20)
+            mem_free(cb.relocs as *mut u8)
+            cb.relocs = np
+            cb.relocs_cap = ncap
+        }
+        cb.relocs[cb.relocs_len] = X64Reloc {
+            patch_off: patch_off, next_off: next_off, kind: kind, label: label, target: target,
+        }
+        cb.relocs_len += 1
     }
-    cb.relocs[cb.relocs_len] = X64Reloc {
-        patch_off: patch_off, next_off: next_off, kind: kind, label: label, target: target,
-    }
-    cb.relocs_len += 1
 }
 
 pub fn x64_rex(w: i32, r: i32, x: i32, b: i32) -> u8 {
@@ -678,25 +684,41 @@ pub fn cb_setcc_rax(cb: inout CodeBuf, cc: u8) {
 }
 
 pub fn cb_cast_rax(cb: inout CodeBuf, size: i32, signed: bool) {
+    cb_cast_reg(inout cb, REG_RAX(), size, signed)
+}
+
+pub fn cb_cast_reg(cb: inout CodeBuf, r: i32, size: i32, signed: bool) {
+    let lo = u8(r & 7)
+    let modrm = u8(0xC0 | (lo << 3) | lo)
+    var rex_rb: u8 = 0
+    if r >= 8 { rex_rb = 0x05 }
     if size == 1 {
         if signed {
-            cb_emit3(inout cb, 0x48, 0x0F, 0xBE)
-            cb_emit(inout cb, 0xC0)
+            cb_emit3(inout cb, u8(0x48 | rex_rb), 0x0F, 0xBE)
+            cb_emit(inout cb, modrm)
         } else {
-            cb_emit3(inout cb, 0x0F, 0xB6, 0xC0)
+            if r >= 8 {
+                cb_emit(inout cb, 0x45)
+            } else if r >= 4 {
+                // REX=0x40 required so low-byte ModRM encodes spl/bpl/sil/dil instead of ah/ch/dh/bh
+                cb_emit(inout cb, 0x40)
+            }
+            cb_emit3(inout cb, 0x0F, 0xB6, modrm)
         }
     } else if size == 2 {
         if signed {
-            cb_emit3(inout cb, 0x48, 0x0F, 0xBF)
-            cb_emit(inout cb, 0xC0)
+            cb_emit3(inout cb, u8(0x48 | rex_rb), 0x0F, 0xBF)
+            cb_emit(inout cb, modrm)
         } else {
-            cb_emit3(inout cb, 0x0F, 0xB7, 0xC0)
+            if r >= 8 { cb_emit(inout cb, 0x45) }
+            cb_emit3(inout cb, 0x0F, 0xB7, modrm)
         }
     } else if size == 4 {
         if signed {
-            cb_emit3(inout cb, 0x48, 0x63, 0xC0)
+            cb_emit3(inout cb, u8(0x48 | rex_rb), 0x63, modrm)
         } else {
-            cb_emit2(inout cb, 0x89, 0xC0)
+            if r >= 8 { cb_emit(inout cb, 0x45) }
+            cb_emit2(inout cb, 0x89, modrm)
         }
     }
 }
@@ -750,20 +772,22 @@ pub fn cb_call_iat(cb: inout CodeBuf, slot: i32) {
 }
 
 pub fn cb_patch(cb: inout CodeBuf, text_rva: u32, rdata_rva: u32, iat_rva: u32) {
-    var i: usize = 0
-    while i < cb.relocs_len {
-        let r = cb.relocs[i]
-        var disp: i64 = 0
-        if r.kind == RELOC_LABEL() {
-            let lbl_off = cb.labels.ptr[usize(r.label)]
-            disp = i64(lbl_off - r.next_off)
-        } else if r.kind == RELOC_RDATA() {
-            disp = i64(rdata_rva) + i64(r.target) - (i64(text_rva) + i64(r.next_off))
-        } else if r.kind == RELOC_IAT() {
-            disp = i64(iat_rva) + i64(r.target * 8) - (i64(text_rva) + i64(r.next_off))
+    unsafe {
+        var i: usize = 0
+        while i < cb.relocs_len {
+            let r = cb.relocs[i]
+            var disp: i64 = 0
+            if r.kind == RELOC_LABEL() {
+                let lbl_off = cb.labels.ptr[usize(r.label)]
+                disp = i64(lbl_off - r.next_off)
+            } else if r.kind == RELOC_RDATA() {
+                disp = i64(rdata_rva) + i64(r.target) - (i64(text_rva) + i64(r.next_off))
+            } else if r.kind == RELOC_IAT() {
+                disp = i64(iat_rva) + i64(r.target * 8) - (i64(text_rva) + i64(r.next_off))
+            }
+            write_u32_at(cb.bytes.ptr, usize(r.patch_off), u32(disp & 0xFFFFFFFF))
+            i += 1
         }
-        write_u32_at(cb.bytes.ptr, usize(r.patch_off), u32(disp & 0xFFFFFFFF))
-        i += 1
     }
 }
 

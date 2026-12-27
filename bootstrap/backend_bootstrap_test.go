@@ -55,9 +55,11 @@ fn eval_val(v: Val) -> i64 {
 }
 
 fn write_out(s: [u8]) {
-	let h = GetStdHandle(-11)
-	var written: u32 = 0
-	WriteFile(h, s.ptr, u32(s.len), &written, 0 as *mut u8)
+    unsafe {
+    	let h = GetStdHandle(-11)
+    	var written: u32 = 0
+    	WriteFile(h, s.ptr, u32(s.len), &written, 0 as *mut u8)
+    }
 }
 
 fn main() -> i32 {
@@ -169,27 +171,29 @@ extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
 extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
 
 fn main() -> i32 {
-	let heap = GetProcessHeap()
-	let a = HeapAlloc(heap, 0, 32) as *mut i32
-	let b = HeapAlloc(heap, 0, 32) as *mut i32
-	var i: usize = 0
-	while i < 8 {
-		a[i] = i32(i + 1)      // 1..8
-		b[i] = 2               // all 2
-		i += 1
-	}
-	avx2_zero(0)
-	avx2_load_i32x8(a, 1)
-	avx2_load_i32x8(b, 2)
-	avx2_mul_i32x8(1, 1, 2)    // 2,4,6,8,10,12,14,16
-	avx2_add_i32x8(0, 0, 1)
-	avx2_splat_i32x8(1, 3)     // all 1
-	avx2_add_i32x8(0, 0, 3)    // 3,5,7,9,11,13,15,17 => sum = 80
-	let res = avx2_hsum_i32x8(0)
-	avx2_zeroupper()
-	HeapFree(heap, 0, a as *mut u8)
-	HeapFree(heap, 0, b as *mut u8)
-	return i32(res)
+    unsafe {
+    	let heap = GetProcessHeap()
+    	let a = HeapAlloc(heap, 0, 32) as *mut i32
+    	let b = HeapAlloc(heap, 0, 32) as *mut i32
+    	var i: usize = 0
+    	while i < 8 {
+    		a[i] = i32(i + 1)      // 1..8
+    		b[i] = 2               // all 2
+    		i += 1
+    	}
+    	avx2_zero(0)
+    	avx2_load_i32x8(a, 1)
+    	avx2_load_i32x8(b, 2)
+    	avx2_mul_i32x8(1, 1, 2)    // 2,4,6,8,10,12,14,16
+    	avx2_add_i32x8(0, 0, 1)
+    	avx2_splat_i32x8(1, 3)     // all 1
+    	avx2_add_i32x8(0, 0, 3)    // 3,5,7,9,11,13,15,17 => sum = 80
+    	let res = avx2_hsum_i32x8(0)
+    	avx2_zeroupper()
+    	HeapFree(heap, 0, a as *mut u8)
+    	HeapFree(heap, 0, b as *mut u8)
+    	return i32(res)
+    }
 }
 `
 	avxPath := filepath.Join(dir, "avx2_test.pill")
@@ -347,7 +351,9 @@ fn pure_double(x: i64) -> i64 / no_alloc {
 }
 
 fn alloc_buf(n: usize) -> *mut u8 / Alloc {
-	return HeapAlloc(GetProcessHeap(), 8, u64(n))
+    unsafe {
+    	return HeapAlloc(GetProcessHeap(), 8, u64(n))
+    }
 }
 
 fn parse_digit(b: u8) -> Result[u16, ParseErr] / no_alloc {
@@ -392,59 +398,61 @@ fn try_opt(a: i64, b: i64) -> Option[i64] / no_alloc {
 }
 
 fn main() -> i32 / Alloc + Fs {
-	var score: i64 = 0
+    unsafe {
+    	var score: i64 = 0
 
-	// 1. Result ? ok & err paths (scalar + nested)
-	match sum_two_digits(b'4', b'2') {
-		Ok(v) => { if v == 42 { score += 1 } },
-		Err(_) => { return 101 },
-	}
-	match sum_two_digits(b'4', b'X') {
-		Ok(_) => { return 102 },
-		Err(e) => {
-			match e {
-				BadByte(pos, code) => { if pos == 3 and code == b'X' { score += 2 } },
-				Empty => { return 103 },
-			}
-		},
-	}
+    	// 1. Result ? ok & err paths (scalar + nested)
+    	match sum_two_digits(b'4', b'2') {
+    		Ok(v) => { if v == 42 { score += 1 } },
+    		Err(_) => { return 101 },
+    	}
+    	match sum_two_digits(b'4', b'X') {
+    		Ok(_) => { return 102 },
+    		Err(e) => {
+    			match e {
+    				BadByte(pos, code) => { if pos == 3 and code == b'X' { score += 2 } },
+    				Empty => { return 103 },
+    			}
+    		},
+    	}
 
-	// 2. Result ? with aggregate Ok payload
-	match add_pair_res(10, false) {
-		Ok(v) => { if v == 25 { score += 4 } },
-		Err(_) => { return 104 },
-	}
-	match add_pair_res(10, true) {
-		Ok(_) => { return 105 },
-		Err(code) => { if code == 77 { score += 8 } },
-	}
+    	// 2. Result ? with aggregate Ok payload
+    	match add_pair_res(10, false) {
+    		Ok(v) => { if v == 25 { score += 4 } },
+    		Err(_) => { return 104 },
+    	}
+    	match add_pair_res(10, true) {
+    		Ok(_) => { return 105 },
+    		Err(code) => { if code == 77 { score += 8 } },
+    	}
 
-	// 3. Multiple distinct Option[T] instantiations + ? propagation
-	match try_opt(10, 20) {
-		Some(v) => { if v == 30 { score += 16 } },
-		None => { return 106 },
-	}
-	match try_opt(10, -5) {
-		Some(_) => { return 107 },
-		None => { score += 32 },
-	}
-	match find_small(7) {
-		Some(s) => { if i64(s) == 7 { score += 64 } },
-		None => { return 108 },
-	}
+    	// 3. Multiple distinct Option[T] instantiations + ? propagation
+    	match try_opt(10, 20) {
+    		Some(v) => { if v == 30 { score += 16 } },
+    		None => { return 106 },
+    	}
+    	match try_opt(10, -5) {
+    		Some(_) => { return 107 },
+    		None => { score += 32 },
+    	}
+    	match find_small(7) {
+    		Some(s) => { if i64(s) == 7 { score += 64 } },
+    		None => { return 108 },
+    	}
 
-	// 4. Vec[T] embedded in user struct + / Alloc helper + / no_alloc pure fn
-	let buf = alloc_buf(64) as *mut i64
-	buf[0] = pure_double(21)
-	var h = Holder { items: Vec[i64] { ptr: buf, len: 1, cap: 8 } }
-	if h.items.ptr[0] == 42 and h.items.len == 1 {
-		score += 128
-	}
-	HeapFree(GetProcessHeap(), 0, buf as *mut u8)
+    	// 4. Vec[T] embedded in user struct + / Alloc helper + / no_alloc pure fn
+    	let buf = alloc_buf(64) as *mut i64
+    	buf[0] = pure_double(21)
+    	var h = Holder { items: Vec[i64] { ptr: buf, len: 1, cap: 8 } }
+    	if h.items.ptr[0] == 42 and h.items.len == 1 {
+    		score += 128
+    	}
+    	HeapFree(GetProcessHeap(), 0, buf as *mut u8)
 
-	// 1+2+4+8+16+32+64+128 = 255
-	if score == 255 { return 0 }
-	return i32(score)
+    	// 1+2+4+8+16+32+64+128 = 255
+    	if score == 255 { return 0 }
+    	return i32(score)
+    }
 }
 `
 	pill1Path := filepath.Join(dir, "pill1_features.pill")
@@ -466,14 +474,14 @@ fn main() -> i32 / Alloc + Fs {
 			"direct_heap_alloc",
 			`extern "C" fn GetProcessHeap() -> i64
 extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
-fn bad() -> *mut u8 / no_alloc { return HeapAlloc(GetProcessHeap(), 0, 16) }
+fn bad() -> *mut u8 / no_alloc { unsafe { return HeapAlloc(GetProcessHeap(), 0, 16) } }
 fn main() -> i32 { return 0 }`,
 		},
 		{
 			"transitive_heap_alloc",
 			`extern "C" fn GetProcessHeap() -> i64
 extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
-fn helper() -> *mut u8 { return HeapAlloc(GetProcessHeap(), 0, 16) }
+fn helper() -> *mut u8 { unsafe { return HeapAlloc(GetProcessHeap(), 0, 16) } }
 fn mid() -> *mut u8 { return helper() }
 fn bad() -> *mut u8 / no_alloc { return mid() }
 fn main() -> i32 { return 0 }`,
@@ -644,43 +652,45 @@ subscript vec_at(v: inout Vec[i64], idx: usize) -> inout i64 {
 }
 
 fn main() -> i32 {
-	var score: i64 = 0
+    unsafe {
+    	var score: i64 = 0
 
-	// 1. User-defined generic struct with scalar & aggregate type args
-	let bi = Box[i64] { val: 42 }
-	if bi.val == 42 { score += 1 }
-	let bp = wrap_box[Pair](Pair { a: 10, b: 15 })
-	if bp.val.a + bp.val.b == 25 { score += 2 }
+    	// 1. User-defined generic struct with scalar & aggregate type args
+    	let bi = Box[i64] { val: 42 }
+    	if bi.val == 42 { score += 1 }
+    	let bp = wrap_box[Pair](Pair { a: 10, b: 15 })
+    	if bp.val.a + bp.val.b == 25 { score += 2 }
 
-	// 2. User-defined generic enum
-	let e1: Either[i64, bool] = Left(l: 99)
-	match e1 {
-		Left(x) => { if x == 99 { score += 4 } },
-		Right(_) => { return 1 },
-	}
-	let e2: Either[i64, bool] = Right(r: true)
-	match e2 {
-		Left(_) => { return 2 },
-		Right(ok) => { if ok { score += 8 } },
-	}
+    	// 2. User-defined generic enum
+    	let e1: Either[i64, bool] = Left(l: 99)
+    	match e1 {
+    		Left(x) => { if x == 99 { score += 4 } },
+    		Right(_) => { return 1 },
+    	}
+    	let e2: Either[i64, bool] = Right(r: true)
+    	match e2 {
+    		Left(_) => { return 2 },
+    		Right(ok) => { if ok { score += 8 } },
+    	}
 
-	// 3. User-defined generic function monomorphization (scalar + aggregate)
-	if identity[i64](77) == 77 { score += 16 }
-	let ip = identity[Pair](Pair { a: 3, b: 4 })
-	if ip.a * ip.b == 12 { score += 32 }
+    	// 3. User-defined generic function monomorphization (scalar + aggregate)
+    	if identity[i64](77) == 77 { score += 16 }
+    	let ip = identity[Pair](Pair { a: 3, b: 4 })
+    	if ip.a * ip.b == 12 { score += 32 }
 
-	// 4. subscript / yield zero-overhead inline projection (both lvalue mutation & rvalue read!)
-	let buf = HeapAlloc(GetProcessHeap(), 8, 64) as *mut i64
-	var v = Vec[i64] { ptr: buf, len: 4, cap: 8 }
-	vec_at(inout v, 0) = 123
-	vec_at(inout v, 1) = 456
-	if vec_at(inout v, 0) == 123 and vec_at(inout v, 1) == 456 {
-		score += 64
-	}
-	HeapFree(GetProcessHeap(), 0, buf as *mut u8)
+    	// 4. subscript / yield zero-overhead inline projection (both lvalue mutation & rvalue read!)
+    	let buf = HeapAlloc(GetProcessHeap(), 8, 64) as *mut i64
+    	var v = Vec[i64] { ptr: buf, len: 4, cap: 8 }
+    	vec_at(inout v, 0) = 123
+    	vec_at(inout v, 1) = 456
+    	if vec_at(inout v, 0) == 123 and vec_at(inout v, 1) == 456 {
+    		score += 64
+    	}
+    	HeapFree(GetProcessHeap(), 0, buf as *mut u8)
 
-	if score == 127 { return 0 }
-	return i32(score)
+    	if score == 127 { return 0 }
+    	return i32(score)
+    }
 }
 `
 	genPath := filepath.Join(dir, "generics_subscript_test.pill")

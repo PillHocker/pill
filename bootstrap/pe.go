@@ -38,6 +38,7 @@ var winKernel32Imports = []string{
 	"CreateProcessA",
 	"WaitForSingleObject",
 	"GetExitCodeProcess",
+	"DeleteFileA",
 }
 
 func importSlot(name string) (int, bool) {

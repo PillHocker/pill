@@ -6,21 +6,27 @@ pub fn simd_dot_i32_soa(xs: *mut i32, ys: *mut i32, n: usize) -> i64 {
     var yp = ys
     var i: usize = 0
     avx2_zero(0)
-    while i + 8 <= n {
-        avx2_load_i32x8(xp, 1)
-        avx2_load_i32x8(yp, 2)
-        avx2_mul_i32x8(1, 1, 2)
-        avx2_add_i32x8(0, 0, 1)
-        xp = ((xp as usize) + 32) as *mut i32
-        yp = ((yp as usize) + 32) as *mut i32
-        i += 8
+    // SAFETY: caller guarantees `xs` and `ys` each point to at least `n` readable i32 elements; `i + 8 <= n` guards each 32-byte AVX2 load.
+    unsafe {
+        while i + 8 <= n {
+            avx2_load_i32x8(xp, 1)
+            avx2_load_i32x8(yp, 2)
+            avx2_mul_i32x8(1, 1, 2)
+            avx2_add_i32x8(0, 0, 1)
+            xp = ((xp as usize) + 32) as *mut i32
+            yp = ((yp as usize) + 32) as *mut i32
+            i += 8
+        }
     }
     var sum = avx2_hsum_i32x8(0)
     avx2_zeroupper()
     // Scalar tail for non-multiple-of-8 lengths
-    while i < n {
-        sum += i64(xs[i] * ys[i])
-        i += 1
+    // SAFETY: `i < n` keeps scalar tail reads within `[0..n)`.
+    unsafe {
+        while i < n {
+            sum += i64(xs[i] * ys[i])
+            i += 1
+        }
     }
     return sum
 }
@@ -30,13 +36,16 @@ pub fn simd_dot_f32_bits_soa_i64(xs_bits: *mut i32, ys_bits: *mut i32, n: usize)
     var yp = ys_bits
     var i: usize = 0
     avx2_zero(0)
-    while i + 8 <= n {
-        avx2_load_f32x8(xp, 1)
-        avx2_load_f32x8(yp, 2)
-        avx2_fma_f32x8(0, 1, 2)
-        xp = ((xp as usize) + 32) as *mut i32
-        yp = ((yp as usize) + 32) as *mut i32
-        i += 8
+    // SAFETY: caller guarantees `xs_bits` and `ys_bits` each hold at least `n` readable f32 lanes; `i + 8 <= n` guards each 32-byte load.
+    unsafe {
+        while i + 8 <= n {
+            avx2_load_f32x8(xp, 1)
+            avx2_load_f32x8(yp, 2)
+            avx2_fma_f32x8(0, 1, 2)
+            xp = ((xp as usize) + 32) as *mut i32
+            yp = ((yp as usize) + 32) as *mut i32
+            i += 8
+        }
     }
     let sum = avx2_hsum_f32x8_i64(0)
     avx2_zeroupper()

@@ -17,9 +17,12 @@ extern "C" fn WriteFile(
 
 pub fn write_fd(std_handle_id: i32, s: [u8]) {
     if s.len == 0 { return }
-    let h = GetStdHandle(std_handle_id)
-    var written: u32 = 0
-    WriteFile(h, s.ptr, u32(s.len), &written, 0 as *mut u8)
+    // SAFETY: `s.ptr` is valid for `s.len` readable bytes from slice `s`, and `&written` points to a live stack u32.
+    unsafe {
+        let h = GetStdHandle(std_handle_id)
+        var written: u32 = 0
+        WriteFile(h, s.ptr, u32(s.len), &written, 0 as *mut u8)
+    }
 }
 
 pub fn print(s: [u8]) {

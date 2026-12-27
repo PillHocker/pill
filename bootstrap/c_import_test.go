@@ -42,9 +42,9 @@ fn main() -> i32 {
     if p.x + p.y != 30 { return 1 }
     if MODE_ON() != 7 { return 2 }
     if MODE_MAX() != 8 { return 3 }
-    if abs(-123) != 123 { return 4 }
+    if unsafe { abs(-123) } != 123 { return 4 }
     let s = "hello pill"
-    if strlen(s.ptr) != 10 { return 5 }
+    if unsafe { strlen(s.ptr) } != 10 { return 5 }
     return 0
 }
 `

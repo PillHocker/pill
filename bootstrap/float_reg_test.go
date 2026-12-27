@@ -229,8 +229,7 @@ func TestStage2FloatConstFoldExact(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("fn f64_bits(x: f64) -> u64 {\n")
 	b.WriteString("    var v: f64 = x\n")
-	b.WriteString("    let p = (&v as *u64)\n")
-	b.WriteString("    return *p\n")
+	b.WriteString("    return unsafe { *(&v as *u64) }\n")
 	b.WriteString("}\n")
 	b.WriteString("fn check_eq(got: f64, exp: u64, code: i32) -> i32 {\n")
 	b.WriteString("    let gb = f64_bits(got)\n")

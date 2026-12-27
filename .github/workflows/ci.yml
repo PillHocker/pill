@@ -119,6 +119,36 @@ jobs:
           path: macos_smoke
           retention-days: 3
 
+  linux-selfhost:
+    name: Native Linux 3-stage bootstrap & HTTP smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: bootstrap/go.mod
+          cache: false
+
+      - name: Three-stage native Linux bootstrap
+        run: bash .github/scripts/bootstrap.sh -o /tmp/pillc
+
+      - name: Smoke test native Linux pillc & HTTP/1.1 server
+        run: |
+          set -euo pipefail
+          /tmp/pillc version
+          /tmp/pillc run examples/ply_devirt.pill
+          /tmp/pillc build --target=linux examples/http_server_linux.pill -o /tmp/http_srv
+          chmod +x /tmp/http_srv
+          /tmp/http_srv &
+          srv_pid=$!
+          sleep 0.2
+          curl -fsS http://127.0.0.1:18089/ | grep -q "Hello from Pill HTTP/1.1!"
+          curl -fsS http://127.0.0.1:18089/health | grep -q '"status":"ok"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18089/missing)" = "404"
+          wait "$srv_pid"
+
   linux:
     name: Same answers as C (Linux)
     needs: windows

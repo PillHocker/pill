@@ -48,8 +48,8 @@ fn main() -> i32 {
 	}
 	var sum: i64 = 0
 	var j: usize = 0
-	while j < a.len {
-		sum += a.ptr[j] + i64(b.ptr[j])
+	while j < vec_i64_len(a) {
+		sum += vec_i64_get(a, j) + i64(vec_i32_get(b, j))
 		j += 1
 	}
 	println_i64(sum)
@@ -57,7 +57,7 @@ fn main() -> i32 {
 	print(" ")
 	print_u64_digits(18446744073709551615)
 	print(" ")
-	println_bool(a.len == b.len)
+	println_bool(vec_i64_len(a) == vec_i32_len(b))
 	vec_i64_free(inout a)
 	vec_i32_free(inout b)
 	return 0

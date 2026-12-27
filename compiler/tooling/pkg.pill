@@ -30,117 +30,121 @@ fn sha256_k(i: i32) -> u32 {
 
 // Compute SHA-256 digest of `data` into 32-byte `out`.
 pub fn sha256_raw(data: [u8], out: *mut u8) {
-    var h0: u32 = 0x6a09e667
-    var h1: u32 = 0xbb67ae85
-    var h2: u32 = 0x3c6ef372
-    var h3: u32 = 0xa54ff53a
-    var h4: u32 = 0x510e527f
-    var h5: u32 = 0x9b05688c
-    var h6: u32 = 0x1f83d9ab
-    var h7: u32 = 0x5be0cd19
+    unsafe {
+        var h0: u32 = 0x6a09e667
+        var h1: u32 = 0xbb67ae85
+        var h2: u32 = 0x3c6ef372
+        var h3: u32 = 0xa54ff53a
+        var h4: u32 = 0x510e527f
+        var h5: u32 = 0x9b05688c
+        var h6: u32 = 0x1f83d9ab
+        var h7: u32 = 0x5be0cd19
 
-    // Pad message: data + 0x80 + zeros + 64-bit big-endian bit length -> multiple of 64 bytes
-    let n = data.len
-    let rem = (n + 9) % 64
-    var pad_len = n + 9
-    if rem != 0 { pad_len = pad_len + (64 - rem) }
-    let buf = mem_alloc(pad_len)
-    if n > 0 { mem_copy(buf, data.ptr, n) }
-    buf[n] = 0x80
-    let bit_len = u64(n) * 8
-    var bi: usize = 0
-    while bi < 8 {
-        buf[pad_len - 1 - bi] = u8((bit_len >> u64(bi * 8)) & 0xFF)
-        bi += 1
-    }
-
-    let w = mem_alloc(256) as *mut u32
-    var off: usize = 0
-    while off < pad_len {
-        var i: i32 = 0
-        while i < 16 {
-            let p = off + usize(i) * 4
-            w[usize(i)] = (u32(buf[p]) << 24) | (u32(buf[p + 1]) << 16) | (u32(buf[p + 2]) << 8) | u32(buf[p + 3])
-            i += 1
-        }
-        while i < 64 {
-            let w15 = w[usize(i - 15)]
-            let w2 = w[usize(i - 2)]
-            let s0 = sha256_rotr(w15, 7) ^ sha256_rotr(w15, 18) ^ (w15 >> 3)
-            let s1 = sha256_rotr(w2, 17) ^ sha256_rotr(w2, 19) ^ (w2 >> 10)
-            w[usize(i)] = w[usize(i - 16)] + s0 + w[usize(i - 7)] + s1
-            i += 1
+        // Pad message: data + 0x80 + zeros + 64-bit big-endian bit length -> multiple of 64 bytes
+        let n = data.len
+        let rem = (n + 9) % 64
+        var pad_len = n + 9
+        if rem != 0 { pad_len = pad_len + (64 - rem) }
+        let buf = mem_alloc(pad_len)
+        if n > 0 { mem_copy(buf, data.ptr, n) }
+        buf[n] = 0x80
+        let bit_len = u64(n) * 8
+        var bi: usize = 0
+        while bi < 8 {
+            buf[pad_len - 1 - bi] = u8((bit_len >> u64(bi * 8)) & 0xFF)
+            bi += 1
         }
 
-        var a = h0
-        var b = h1
-        var c = h2
-        var d = h3
-        var e = h4
-        var f = h5
-        var g = h6
-        var hh = h7
-        i = 0
-        while i < 64 {
-            let S1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25)
-            let ch = (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
-            let t1 = hh + S1 + ch + sha256_k(i) + w[usize(i)]
-            let S0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22)
-            let maj = (a & b) ^ (a & c) ^ (b & c)
-            let t2 = S0 + maj
-            hh = g
-            g = f
-            f = e
-            e = d + t1
-            d = c
-            c = b
-            b = a
-            a = t1 + t2
-            i += 1
-        }
-        h0 = h0 + a
-        h1 = h1 + b
-        h2 = h2 + c
-        h3 = h3 + d
-        h4 = h4 + e
-        h5 = h5 + f
-        h6 = h6 + g
-        h7 = h7 + hh
-        off += 64
-    }
-    mem_free(w as *mut u8)
-    mem_free(buf)
+        let w = mem_alloc(256) as *mut u32
+        var off: usize = 0
+        while off < pad_len {
+            var i: i32 = 0
+            while i < 16 {
+                let p = off + usize(i) * 4
+                w[usize(i)] = (u32(buf[p]) << 24) | (u32(buf[p + 1]) << 16) | (u32(buf[p + 2]) << 8) | u32(buf[p + 3])
+                i += 1
+            }
+            while i < 64 {
+                let w15 = w[usize(i - 15)]
+                let w2 = w[usize(i - 2)]
+                let s0 = sha256_rotr(w15, 7) ^ sha256_rotr(w15, 18) ^ (w15 >> 3)
+                let s1 = sha256_rotr(w2, 17) ^ sha256_rotr(w2, 19) ^ (w2 >> 10)
+                w[usize(i)] = w[usize(i - 16)] + s0 + w[usize(i - 7)] + s1
+                i += 1
+            }
 
-    let hs = mem_alloc(32) as *mut u32
-    hs[0] = h0; hs[1] = h1; hs[2] = h2; hs[3] = h3
-    hs[4] = h4; hs[5] = h5; hs[6] = h6; hs[7] = h7
-    var hi: usize = 0
-    while hi < 8 {
-        let v = hs[hi]
-        out[hi * 4 + 0] = u8((v >> 24) & 0xFF)
-        out[hi * 4 + 1] = u8((v >> 16) & 0xFF)
-        out[hi * 4 + 2] = u8((v >> 8) & 0xFF)
-        out[hi * 4 + 3] = u8(v & 0xFF)
-        hi += 1
+            var a = h0
+            var b = h1
+            var c = h2
+            var d = h3
+            var e = h4
+            var f = h5
+            var g = h6
+            var hh = h7
+            i = 0
+            while i < 64 {
+                let S1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25)
+                let ch = (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
+                let t1 = hh + S1 + ch + sha256_k(i) + w[usize(i)]
+                let S0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22)
+                let maj = (a & b) ^ (a & c) ^ (b & c)
+                let t2 = S0 + maj
+                hh = g
+                g = f
+                f = e
+                e = d + t1
+                d = c
+                c = b
+                b = a
+                a = t1 + t2
+                i += 1
+            }
+            h0 = h0 + a
+            h1 = h1 + b
+            h2 = h2 + c
+            h3 = h3 + d
+            h4 = h4 + e
+            h5 = h5 + f
+            h6 = h6 + g
+            h7 = h7 + hh
+            off += 64
+        }
+        mem_free(w as *mut u8)
+        mem_free(buf)
+
+        let hs = mem_alloc(32) as *mut u32
+        hs[0] = h0; hs[1] = h1; hs[2] = h2; hs[3] = h3
+        hs[4] = h4; hs[5] = h5; hs[6] = h6; hs[7] = h7
+        var hi: usize = 0
+        while hi < 8 {
+            let v = hs[hi]
+            out[hi * 4 + 0] = u8((v >> 24) & 0xFF)
+            out[hi * 4 + 1] = u8((v >> 16) & 0xFF)
+            out[hi * 4 + 2] = u8((v >> 8) & 0xFF)
+            out[hi * 4 + 3] = u8(v & 0xFF)
+            hi += 1
+        }
+        mem_free(hs as *mut u8)
     }
-    mem_free(hs as *mut u8)
 }
 
 pub fn sha256_hex(data: [u8]) -> ByteBuf {
-    let raw = mem_alloc(32)
-    sha256_raw(data, raw)
-    var hex = bytebuf_new(65)
-    var i: usize = 0
-    while i < 32 {
-        let b = raw[i]
-        let hi = (b >> 4) & 15
-        let lo = b & 15
-        if hi < 10 { bytebuf_push(inout hex, b'0' + hi) } else { bytebuf_push(inout hex, b'a' + (hi - 10)) }
-        if lo < 10 { bytebuf_push(inout hex, b'0' + lo) } else { bytebuf_push(inout hex, b'a' + (lo - 10)) }
-        i += 1
+    unsafe {
+        let raw = mem_alloc(32)
+        sha256_raw(data, raw)
+        var hex = bytebuf_new(65)
+        var i: usize = 0
+        while i < 32 {
+            let b = raw[i]
+            let hi = (b >> 4) & 15
+            let lo = b & 15
+            if hi < 10 { bytebuf_push(inout hex, b'0' + hi) } else { bytebuf_push(inout hex, b'a' + (hi - 10)) }
+            if lo < 10 { bytebuf_push(inout hex, b'0' + lo) } else { bytebuf_push(inout hex, b'a' + (lo - 10)) }
+            i += 1
+        }
+        mem_free(raw)
+        return hex
     }
-    mem_free(raw)
-    return hex
 }
 
 // ---------- Minimal `pill.toml` / `pill.lock` package manager ----------
@@ -253,85 +257,87 @@ fn pkg_build_lock_content(manifest_path: [u8], manifest_data: [u8], out_ok: inou
 }
 
 pub fn run_pkg_cli(args: ArgList) -> i32 {
-    if args.len < 3 {
-        err_str("usage: pillc pkg <init|lock|check> [path]\n")
+    unsafe {
+        if args.len < 3 {
+            err_str("usage: pillc pkg <init|lock|check> [path]\n")
+            return 2
+        }
+        let sub = args.ptr[2]
+        if bytes_eq(sub, "init") {
+            var pkg_name = "my-app"
+            if args.len >= 4 { pkg_name = args.ptr[3] }
+            var toml = bytebuf_new(256)
+            bytebuf_append(inout toml, "[package]\nname = \"")
+            bytebuf_append(inout toml, pkg_name)
+            bytebuf_append(inout toml, "\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\n[build]\ndefault_target = \"native\"\n")
+            let s = bytebuf_slice(toml)
+            if not write_file_all("pill.toml", s.ptr, s.len) {
+                mem_free(toml.ptr)
+                err_str("error: failed to write pill.toml\n")
+                return 1
+            }
+            mem_free(toml.ptr)
+            out_str("created pill.toml\n")
+            return 0
+        }
+        var mpath = "pill.toml"
+        if args.len >= 4 { mpath = args.ptr[3] }
+        let mfd = read_file_all(mpath)
+        if not mfd.ok {
+            err_str("error: failed to read ")
+            err_str(mpath)
+            err_str("\n")
+            return 1
+        }
+        let dir = path_dirname(mpath)
+        var lpath_buf = bytebuf_new(dir.len + 16)
+        bytebuf_append(inout lpath_buf, dir)
+        bytebuf_append(inout lpath_buf, "/pill.lock")
+        let lpath = bytebuf_slice(lpath_buf)
+
+        var ok = true
+        var lock = pkg_build_lock_content(mpath, mfd.data, inout ok)
+        mem_free(mfd.data.ptr)
+
+        if bytes_eq(sub, "lock") {
+            let ls = bytebuf_slice(lock)
+            if not write_file_all(lpath, ls.ptr, ls.len) {
+                mem_free(lock.ptr)
+                mem_free(lpath_buf.ptr)
+                err_str("error: failed to write pill.lock\n")
+                return 1
+            }
+            out_str("wrote ")
+            out_str(lpath)
+            out_str("\n")
+            mem_free(lock.ptr)
+            mem_free(lpath_buf.ptr)
+            return 0
+        }
+        if bytes_eq(sub, "check") {
+            let cur_fd = read_file_all(lpath)
+            if not cur_fd.ok {
+                err_str("error: missing ")
+                err_str(lpath)
+                err_str(" (run `pillc pkg lock`)\n")
+                mem_free(lock.ptr)
+                mem_free(lpath_buf.ptr)
+                return 1
+            }
+            let matches = bytes_eq(cur_fd.data, bytebuf_slice(lock))
+            mem_free(cur_fd.data.ptr)
+            mem_free(lock.ptr)
+            mem_free(lpath_buf.ptr)
+            if not matches {
+                err_str("error: pill.lock is out of date\n")
+                return 1
+            }
+            out_str("pill.lock ok\n")
+            return 0
+        }
+        mem_free(lock.ptr)
+        mem_free(lpath_buf.ptr)
+        err_str("unknown pkg subcommand\n")
         return 2
     }
-    let sub = args.ptr[2]
-    if bytes_eq(sub, "init") {
-        var pkg_name = "my-app"
-        if args.len >= 4 { pkg_name = args.ptr[3] }
-        var toml = bytebuf_new(256)
-        bytebuf_append(inout toml, "[package]\nname = \"")
-        bytebuf_append(inout toml, pkg_name)
-        bytebuf_append(inout toml, "\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\n[build]\ndefault_target = \"native\"\n")
-        let s = bytebuf_slice(toml)
-        if not write_file_all("pill.toml", s.ptr, s.len) {
-            mem_free(toml.ptr)
-            err_str("error: failed to write pill.toml\n")
-            return 1
-        }
-        mem_free(toml.ptr)
-        out_str("created pill.toml\n")
-        return 0
-    }
-    var mpath = "pill.toml"
-    if args.len >= 4 { mpath = args.ptr[3] }
-    let mfd = read_file_all(mpath)
-    if not mfd.ok {
-        err_str("error: failed to read ")
-        err_str(mpath)
-        err_str("\n")
-        return 1
-    }
-    let dir = path_dirname(mpath)
-    var lpath_buf = bytebuf_new(dir.len + 16)
-    bytebuf_append(inout lpath_buf, dir)
-    bytebuf_append(inout lpath_buf, "/pill.lock")
-    let lpath = bytebuf_slice(lpath_buf)
-
-    var ok = true
-    var lock = pkg_build_lock_content(mpath, mfd.data, inout ok)
-    mem_free(mfd.data.ptr)
-
-    if bytes_eq(sub, "lock") {
-        let ls = bytebuf_slice(lock)
-        if not write_file_all(lpath, ls.ptr, ls.len) {
-            mem_free(lock.ptr)
-            mem_free(lpath_buf.ptr)
-            err_str("error: failed to write pill.lock\n")
-            return 1
-        }
-        out_str("wrote ")
-        out_str(lpath)
-        out_str("\n")
-        mem_free(lock.ptr)
-        mem_free(lpath_buf.ptr)
-        return 0
-    }
-    if bytes_eq(sub, "check") {
-        let cur_fd = read_file_all(lpath)
-        if not cur_fd.ok {
-            err_str("error: missing ")
-            err_str(lpath)
-            err_str(" (run `pillc pkg lock`)\n")
-            mem_free(lock.ptr)
-            mem_free(lpath_buf.ptr)
-            return 1
-        }
-        let matches = bytes_eq(cur_fd.data, bytebuf_slice(lock))
-        mem_free(cur_fd.data.ptr)
-        mem_free(lock.ptr)
-        mem_free(lpath_buf.ptr)
-        if not matches {
-            err_str("error: pill.lock is out of date\n")
-            return 1
-        }
-        out_str("pill.lock ok\n")
-        return 0
-    }
-    mem_free(lock.ptr)
-    mem_free(lpath_buf.ptr)
-    err_str("unknown pkg subcommand\n")
-    return 2
 }

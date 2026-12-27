@@ -120,39 +120,41 @@ fn path_covers(prefix: let AccessPath, target: let AccessPath) -> bool {
 }
 
 fn extract_path(ar: let AstArena, eid: i32) -> AccessPath {
-    if eid <= 0 {
-        return ap_empty()
-    }
-    let n = ar.ptr[usize(eid)]
-    if n.kind == NK_IDENT() {
-        var p = ap_empty()
-        p.valid = true
-        p.root = ast_name(ar, eid)
-        return p
-    }
-    if n.kind == NK_UNARY() {
-        if n.a == TK_INOUT() or n.a == TK_SINK() {
-            return extract_path(ar, n.b)
-        }
-        return ap_empty()
-    }
-    if n.kind == NK_FIELD_EXPR() {
-        var base = extract_path(ar, n.a)
-        if not base.valid {
+    unsafe {
+        if eid <= 0 {
             return ap_empty()
         }
-        ap_push_seg(inout base, 0, ast_name(ar, eid))
-        return base
-    }
-    if n.kind == NK_INDEX() {
-        var base = extract_path(ar, n.a)
-        if not base.valid {
+        let n = ar.ptr[usize(eid)]
+        if n.kind == NK_IDENT() {
+            var p = ap_empty()
+            p.valid = true
+            p.root = ast_name(ar, eid)
+            return p
+        }
+        if n.kind == NK_UNARY() {
+            if n.a == TK_INOUT() or n.a == TK_SINK() {
+                return extract_path(ar, n.b)
+            }
             return ap_empty()
         }
-        ap_push_seg(inout base, 1, "")
-        return base
+        if n.kind == NK_FIELD_EXPR() {
+            var base = extract_path(ar, n.a)
+            if not base.valid {
+                return ap_empty()
+            }
+            ap_push_seg(inout base, 0, ast_name(ar, eid))
+            return base
+        }
+        if n.kind == NK_INDEX() {
+            var base = extract_path(ar, n.a)
+            if not base.valid {
+                return ap_empty()
+            }
+            ap_push_seg(inout base, 1, "")
+            return base
+        }
+        return ap_empty()
     }
-    return ap_empty()
 }
 
 // Active access entry for one call site
@@ -164,10 +166,12 @@ pub struct ActiveAccess {
     col: i32,
 }
 
-// Live local binding state (mutability + scope depth)
+// Live local binding state (mutability + escape tracking + scope depth)
 pub struct MvsLocal {
     name: [u8],
     is_mut: bool,
+    is_local_ptr: bool,
+    is_inout_param: bool,
     ty_id: i32,
     scope_depth: i32,
 }
@@ -192,105 +196,174 @@ fn ap_byte_size() -> usize {
 }
 
 pub fn mvs_new() -> MvsChecker {
-    return MvsChecker {
-        locals: mem_alloc(usize(256 * 32)) as *mut MvsLocal,
-        locals_len: 0,
-        locals_cap: 256,
-        moved: mem_alloc(usize(128) * ap_byte_size()) as *mut AccessPath,
-        moved_len: 0,
-        moved_cap: 128,
-        scope_depth: 0,
-        call_checks: 0,
-        move_checks: 0,
+    unsafe {
+        return MvsChecker {
+            locals: mem_alloc(usize(256 * 32)) as *mut MvsLocal,
+            locals_len: 0,
+            locals_cap: 256,
+            moved: mem_alloc(usize(128) * ap_byte_size()) as *mut AccessPath,
+            moved_len: 0,
+            moved_cap: 128,
+            scope_depth: 0,
+            call_checks: 0,
+            move_checks: 0,
+        }
+    }
+}
+
+fn mvs_push_local_ex(m: inout MvsChecker, name: [u8], is_mut: bool, is_local_ptr: bool, is_inout_param: bool, ty_id: i32) {
+    unsafe {
+        if m.locals_len >= m.locals_cap {
+            let ncap = m.locals_cap * 2
+            let np = mem_alloc(ncap * 32) as *mut MvsLocal
+            mem_copy(np as *mut u8, m.locals as *u8, m.locals_len * 32)
+            mem_free(m.locals as *mut u8)
+            m.locals = np
+            m.locals_cap = ncap
+        }
+        m.locals[m.locals_len] = MvsLocal {
+            name: name, is_mut: is_mut, is_local_ptr: is_local_ptr, is_inout_param: is_inout_param,
+            ty_id: ty_id, scope_depth: m.scope_depth,
+        }
+        m.locals_len += 1
     }
 }
 
 fn mvs_push_local(m: inout MvsChecker, name: [u8], is_mut: bool, ty_id: i32) {
-    if m.locals_len >= m.locals_cap {
-        let ncap = m.locals_cap * 2
-        let np = mem_alloc(ncap * 32) as *mut MvsLocal
-        mem_copy(np as *mut u8, m.locals as *u8, m.locals_len * 32)
-        mem_free(m.locals as *mut u8)
-        m.locals = np
-        m.locals_cap = ncap
+    mvs_push_local_ex(inout m, name, is_mut, false, false, ty_id)
+}
+
+// True if expression evaluates to a pointer or slice rooted in THIS function's stack frame.
+fn mvs_expr_is_local_ptr(m: let MvsChecker, env: let TypeEnv, ar: let AstArena, eid: i32) -> bool {
+    unsafe {
+        if eid <= 0 {
+            return false
+        }
+        let e = ar.ptr[usize(eid)]
+        if e.kind == NK_UNARY() and e.a == TK_AMP() {
+            let p = extract_path(ar, e.b)
+            if p.valid {
+                let lid = mvs_find_local(m, p.root)
+                if lid >= 0 {
+                    let loc = m.locals[usize(lid)]
+                    if loc.is_inout_param {
+                        return false
+                    }
+                    if p.depth > 0 and loc.ty_id >= 0 and usize(loc.ty_id) < env.types_len {
+                        let lk = env.types[usize(loc.ty_id)].kind
+                        if lk == TY_PTR() or lk == TY_SLICE() {
+                            return false
+                        }
+                    }
+                    return true
+                }
+            }
+            return false
+        }
+        if e.kind == NK_IDENT() {
+            let lid = mvs_find_local(m, ast_name(ar, eid))
+            if lid >= 0 and m.locals[usize(lid)].is_local_ptr {
+                return true
+            }
+            return false
+        }
+        if e.kind == NK_CAST() or e.kind == NK_SLICE() {
+            return mvs_expr_is_local_ptr(m, env, ar, e.a)
+        }
+        if e.kind == NK_BINARY() and (e.b == TK_PLUS() or e.b == TK_MINUS()) {
+            return mvs_expr_is_local_ptr(m, env, ar, e.a)
+        }
+        if e.kind == NK_IF() {
+            return mvs_expr_is_local_ptr(m, env, ar, e.b) or mvs_expr_is_local_ptr(m, env, ar, e.c)
+        }
+        if e.kind == NK_BLOCK() {
+            return mvs_expr_is_local_ptr(m, env, ar, e.c)
+        }
+        return false
     }
-    m.locals[m.locals_len] = MvsLocal {
-        name: name, is_mut: is_mut, ty_id: ty_id, scope_depth: m.scope_depth,
-    }
-    m.locals_len += 1
 }
 
 fn mvs_pop_scope(m: inout MvsChecker) {
-    while m.locals_len > 0 and m.locals[m.locals_len - 1].scope_depth == m.scope_depth {
-        m.locals_len -= 1
+    unsafe {
+        while m.locals_len > 0 and m.locals[m.locals_len - 1].scope_depth == m.scope_depth {
+            m.locals_len -= 1
+        }
+        m.scope_depth -= 1
     }
-    m.scope_depth -= 1
 }
 
 fn mvs_find_local(m: let MvsChecker, name: [u8]) -> i32 {
-    var i = isize(m.locals_len) - 1
-    while i >= 0 {
-        if bytes_eq(m.locals[usize(i)].name, name) {
-            return i32(i)
+    unsafe {
+        var i = isize(m.locals_len) - 1
+        while i >= 0 {
+            if bytes_eq(m.locals[usize(i)].name, name) {
+                return i32(i)
+            }
+            i -= 1
         }
-        i -= 1
+        return -1
     }
-    return -1
 }
 
 fn mvs_is_moved(m: inout MvsChecker, p: let AccessPath) -> bool {
-    m.move_checks += 1
-    if not p.valid {
+    unsafe {
+        m.move_checks += 1
+        if not p.valid {
+            return false
+        }
+        var i: usize = 0
+        while i < m.moved_len {
+            if paths_conflict(p, m.moved[i]) {
+                return true
+            }
+            i += 1
+        }
         return false
     }
-    var i: usize = 0
-    while i < m.moved_len {
-        if paths_conflict(p, m.moved[i]) {
-            return true
-        }
-        i += 1
-    }
-    return false
 }
 
 fn mvs_mark_moved(m: inout MvsChecker, p: AccessPath) {
-    if not p.valid {
-        return
-    }
-    // Avoid duplicates
-    var i: usize = 0
-    while i < m.moved_len {
-        if path_covers(m.moved[i], p) {
+    unsafe {
+        if not p.valid {
             return
         }
-        i += 1
+        // Avoid duplicates
+        var i: usize = 0
+        while i < m.moved_len {
+            if path_covers(m.moved[i], p) {
+                return
+            }
+            i += 1
+        }
+        if m.moved_len >= m.moved_cap {
+            let ncap = m.moved_cap * 2
+            let np = mem_alloc(ncap * ap_byte_size()) as *mut AccessPath
+            mem_copy(np as *mut u8, m.moved as *u8, m.moved_len * ap_byte_size())
+            mem_free(m.moved as *mut u8)
+            m.moved = np
+            m.moved_cap = ncap
+        }
+        m.moved[m.moved_len] = p
+        m.moved_len += 1
     }
-    if m.moved_len >= m.moved_cap {
-        let ncap = m.moved_cap * 2
-        let np = mem_alloc(ncap * ap_byte_size()) as *mut AccessPath
-        mem_copy(np as *mut u8, m.moved as *u8, m.moved_len * ap_byte_size())
-        mem_free(m.moved as *mut u8)
-        m.moved = np
-        m.moved_cap = ncap
-    }
-    m.moved[m.moved_len] = p
-    m.moved_len += 1
 }
 
 fn mvs_clear_moved(m: inout MvsChecker, target: let AccessPath) {
-    if not target.valid {
-        return
-    }
-    var w: usize = 0
-    var r: usize = 0
-    while r < m.moved_len {
-        if not path_covers(target, m.moved[r]) {
-            m.moved[w] = m.moved[r]
-            w += 1
+    unsafe {
+        if not target.valid {
+            return
         }
-        r += 1
+        var w: usize = 0
+        var r: usize = 0
+        while r < m.moved_len {
+            if not path_covers(target, m.moved[r]) {
+                m.moved[w] = m.moved[r]
+                w += 1
+            }
+            r += 1
+        }
+        m.moved_len = w
     }
-    m.moved_len = w
 }
 
 pub struct MovedSnap {
@@ -299,371 +372,404 @@ pub struct MovedSnap {
 }
 
 fn mvs_snapshot(m: let MvsChecker) -> MovedSnap {
-    if m.moved_len == 0 {
-        return MovedSnap { ptr: 0 as *mut AccessPath, len: 0 }
+    unsafe {
+        if m.moved_len == 0 {
+            return MovedSnap { ptr: 0 as *mut AccessPath, len: 0 }
+        }
+        let bytes = m.moved_len * ap_byte_size()
+        let copy = mem_alloc(bytes) as *mut AccessPath
+        mem_copy(copy as *mut u8, m.moved as *u8, bytes)
+        return MovedSnap { ptr: copy, len: m.moved_len }
     }
-    let bytes = m.moved_len * ap_byte_size()
-    let copy = mem_alloc(bytes) as *mut AccessPath
-    mem_copy(copy as *mut u8, m.moved as *u8, bytes)
-    return MovedSnap { ptr: copy, len: m.moved_len }
 }
 
 fn mvs_restore(m: inout MvsChecker, snap: let MovedSnap) {
-    if snap.len > 0 {
-        mem_copy(m.moved as *mut u8, snap.ptr as *u8, snap.len * ap_byte_size())
+    unsafe {
+        if snap.len > 0 {
+            mem_copy(m.moved as *mut u8, snap.ptr as *u8, snap.len * ap_byte_size())
+        }
+        m.moved_len = snap.len
     }
-    m.moved_len = snap.len
 }
 
 fn mvs_union_from(m: inout MvsChecker, snap: let MovedSnap) {
-    var i: usize = 0
-    while i < snap.len {
-        mvs_mark_moved(inout m, snap.ptr[i])
-        i += 1
+    unsafe {
+        var i: usize = 0
+        while i < snap.len {
+            mvs_mark_moved(inout m, snap.ptr[i])
+            i += 1
+        }
     }
 }
 
 fn snap_free(snap: MovedSnap) {
-    if snap.len > 0 {
-        mem_free(snap.ptr as *mut u8)
+    unsafe {
+        if snap.len > 0 {
+            mem_free(snap.ptr as *mut u8)
+        }
     }
 }
 
 // Entry point: run MVS exclusivity & move checking on every function body.
 pub fn mvs_check_program(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, diag: inout DiagBuf) {
-    var fi: usize = 0
-    while fi < env.funcs_len {
-        let fe = env.funcs[fi]
-        if fe.is_extern == 0 {
-            let fn_node = ar.ptr[usize(fe.decl_id)]
-            m.locals_len = 0
-            m.moved_len = 0
-            m.scope_depth = 1
-            var pi: i32 = 0
-            while pi < fe.params_count {
-                let pe = env.params[usize(fe.params_start + pi)]
-                let can_mut = pe.mode == MODE_INOUT() or pe.mode == MODE_SINK()
-                mvs_push_local(inout m, pe.name, can_mut, pe.ty_id)
-                pi += 1
+    unsafe {
+        var fi: usize = 0
+        while fi < env.funcs_len {
+            let fe = env.funcs[fi]
+            if fe.is_extern == 0 {
+                let fn_node = ar.ptr[usize(fe.decl_id)]
+                m.locals_len = 0
+                m.moved_len = 0
+                m.scope_depth = 1
+                var pi: i32 = 0
+                while pi < fe.params_count {
+                    let pe = env.params[usize(fe.params_start + pi)]
+                    let can_mut = pe.mode == MODE_INOUT() or pe.mode == MODE_SINK()
+                    mvs_push_local_ex(inout m, pe.name, can_mut, false, pe.mode == MODE_INOUT(), pe.ty_id)
+                    pi += 1
+                }
+                mvs_check_block_ex(inout m, env, ar, fn_node.d, true, inout diag)
             }
-            mvs_check_block(inout m, env, ar, fn_node.d, inout diag)
+            fi += 1
         }
-        fi += 1
     }
 }
 
 fn mvs_check_block(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, blk_id: i32, diag: inout DiagBuf) {
-    if blk_id <= 0 {
-        return
+    mvs_check_block_ex(inout m, env, ar, blk_id, false, inout diag)
+}
+
+fn mvs_check_block_ex(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, blk_id: i32, is_fn_body: bool, diag: inout DiagBuf) {
+    unsafe {
+        if blk_id <= 0 {
+            return
+        }
+        m.scope_depth += 1
+        let blk = ar.ptr[usize(blk_id)]
+        var i: i32 = 0
+        while i < blk.b {
+            let sid = ar.extra.ptr[usize(blk.a + i)]
+            mvs_check_stmt(inout m, env, ar, sid, inout diag)
+            i += 1
+        }
+        if blk.c > 0 {
+            mvs_check_expr(inout m, env, ar, blk.c, inout diag)
+            if is_fn_body and mvs_expr_is_local_ptr(m, env, ar, blk.c) {
+                let tn = ar.ptr[usize(blk.c)]
+                diag_error(inout diag, ast_file(ar, blk.c), tn.line, tn.col, "cannot return pointer to local variable: local escapes function scope")
+            }
+        }
+        mvs_pop_scope(inout m)
     }
-    m.scope_depth += 1
-    let blk = ar.ptr[usize(blk_id)]
-    var i: i32 = 0
-    while i < blk.b {
-        let sid = ar.extra.ptr[usize(blk.a + i)]
-        mvs_check_stmt(inout m, env, ar, sid, inout diag)
-        i += 1
-    }
-    if blk.c > 0 {
-        mvs_check_expr(inout m, env, ar, blk.c, inout diag)
-    }
-    mvs_pop_scope(inout m)
 }
 
 fn mvs_check_stmt(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, sid: i32, diag: inout DiagBuf) {
-    if sid <= 0 {
-        return
-    }
-    let s = ar.ptr[usize(sid)]
-    if s.kind == NK_VAR() {
-        mvs_check_expr(inout m, env, ar, s.c, inout diag)
-        let name = ast_name(ar, sid)
-        // Shadowing / rebinding starts fresh (clear any prior moved entries with same name)
-        var vp = ap_empty()
-        vp.valid = true
-        vp.root = name
-        mvs_clear_moved(inout m, vp)
-        mvs_push_local(inout m, name, s.a != 0, s.ty_id)
-        return
-    }
-    if s.kind == NK_ASSIGN() {
-        mvs_check_expr(inout m, env, ar, s.c, inout diag)
-        let tp = extract_path(ar, s.a)
-        if tp.valid {
-            let lid = mvs_find_local(m, tp.root)
-            if lid >= 0 and not m.locals[usize(lid)].is_mut {
-                // Writing through a raw mutable pointer (`let buf: *mut u8 = ...; buf[i] = x`)
-                // mutates pointee heap memory, not the pointer binding itself.
-                var mut_via_ptr = false
-                let ltid = m.locals[usize(lid)].ty_id
-                if tp.depth > 0 and ltid >= 0 and usize(ltid) < env.types_len {
-                    let lt = env.types[usize(ltid)]
-                    if lt.kind == TY_PTR() and lt.signed_or_mut != 0 {
-                        mut_via_ptr = true
+    unsafe {
+        if sid <= 0 {
+            return
+        }
+        let s = ar.ptr[usize(sid)]
+        if s.kind == NK_VAR() {
+            mvs_check_expr(inout m, env, ar, s.c, inout diag)
+            let name = ast_name(ar, sid)
+            // Shadowing / rebinding starts fresh (clear any prior moved entries with same name)
+            var vp = ap_empty()
+            vp.valid = true
+            vp.root = name
+            mvs_clear_moved(inout m, vp)
+            let is_lp = mvs_expr_is_local_ptr(m, env, ar, s.c)
+            mvs_push_local_ex(inout m, name, s.a != 0, is_lp, false, s.ty_id)
+            return
+        }
+        if s.kind == NK_ASSIGN() {
+            mvs_check_expr(inout m, env, ar, s.c, inout diag)
+            let tp = extract_path(ar, s.a)
+            if tp.valid {
+                let lid = mvs_find_local(m, tp.root)
+                if lid >= 0 and not m.locals[usize(lid)].is_mut {
+                    // Writing through a raw mutable pointer (`let buf: *mut u8 = ...; buf[i] = x`)
+                    // mutates pointee heap memory, not the pointer binding itself.
+                    var mut_via_ptr = false
+                    let ltid = m.locals[usize(lid)].ty_id
+                    if tp.depth > 0 and ltid >= 0 and usize(ltid) < env.types_len {
+                        let lt = env.types[usize(ltid)]
+                        if lt.kind == TY_PTR() and lt.signed_or_mut != 0 {
+                            mut_via_ptr = true
+                        }
+                    }
+                    if not mut_via_ptr {
+                        diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "exclusivity violation: cannot mutate immutable binding")
                     }
                 }
-                if not mut_via_ptr {
-                    diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "exclusivity violation: cannot mutate immutable binding")
+                if s.b == TK_EQ() {
+                    // Plain assignment re-initializes the target path
+                    mvs_clear_moved(inout m, tp)
+                    if lid >= 0 and tp.depth == 0 {
+                        m.locals[usize(lid)].is_local_ptr = mvs_expr_is_local_ptr(m, env, ar, s.c)
+                    }
+                } else {
+                    // Compound assignment reads target first
+                    if mvs_is_moved(inout m, tp) {
+                        diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "use of moved value")
+                    }
                 }
-            }
-            if s.b == TK_EQ() {
-                // Plain assignment re-initializes the target path
-                mvs_clear_moved(inout m, tp)
             } else {
-                // Compound assignment reads target first
-                if mvs_is_moved(inout m, tp) {
-                    diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "use of moved value")
+                mvs_check_expr(inout m, env, ar, s.a, inout diag)
+            }
+            return
+        }
+        if s.kind == NK_RETURN() {
+            if s.a > 0 {
+                mvs_check_expr(inout m, env, ar, s.a, inout diag)
+                if mvs_expr_is_local_ptr(m, env, ar, s.a) {
+                    diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "cannot return pointer to local variable: local escapes function scope")
                 }
             }
-        } else {
+            return
+        }
+        if s.kind == NK_WHILE() {
             mvs_check_expr(inout m, env, ar, s.a, inout diag)
+            // Check loop body and verify a second iteration cannot use a value moved on iteration 1
+            let snap = mvs_snapshot(m)
+            mvs_check_block(inout m, env, ar, s.b, inout diag)
+            if m.moved_len > snap.len {
+                // Re-check body under post-iteration moved state (suppress duplicate only if already caught? Keep clear!)
+                mvs_check_block(inout m, env, ar, s.b, inout diag)
+            }
+            snap_free(snap)
+            return
         }
-        return
-    }
-    if s.kind == NK_RETURN() {
-        if s.a > 0 {
+        if s.kind == NK_FOR() {
             mvs_check_expr(inout m, env, ar, s.a, inout diag)
-        }
-        return
-    }
-    if s.kind == NK_WHILE() {
-        mvs_check_expr(inout m, env, ar, s.a, inout diag)
-        // Check loop body and verify a second iteration cannot use a value moved on iteration 1
-        let snap = mvs_snapshot(m)
-        mvs_check_block(inout m, env, ar, s.b, inout diag)
-        if m.moved_len > snap.len {
-            // Re-check body under post-iteration moved state (suppress duplicate only if already caught? Keep clear!)
+            m.scope_depth += 1
+            mvs_push_local(inout m, ast_name(ar, sid), false, ar.ptr[usize(sid)].ty_id)
+            let snap = mvs_snapshot(m)
             mvs_check_block(inout m, env, ar, s.b, inout diag)
+            if m.moved_len > snap.len {
+                mvs_check_block(inout m, env, ar, s.b, inout diag)
+            }
+            snap_free(snap)
+            mvs_pop_scope(inout m)
+            return
         }
-        snap_free(snap)
-        return
-    }
-    if s.kind == NK_FOR() {
-        mvs_check_expr(inout m, env, ar, s.a, inout diag)
-        m.scope_depth += 1
-        mvs_push_local(inout m, ast_name(ar, sid), false, ar.ptr[usize(sid)].ty_id)
-        let snap = mvs_snapshot(m)
-        mvs_check_block(inout m, env, ar, s.b, inout diag)
-        if m.moved_len > snap.len {
-            mvs_check_block(inout m, env, ar, s.b, inout diag)
+        if s.kind == NK_EXPR_STMT() {
+            mvs_check_expr(inout m, env, ar, s.a, inout diag)
+            return
         }
-        snap_free(snap)
-        mvs_pop_scope(inout m)
-        return
-    }
-    if s.kind == NK_EXPR_STMT() {
-        mvs_check_expr(inout m, env, ar, s.a, inout diag)
-        return
-    }
-    if s.kind == NK_WITH() {
-        mvs_check_block(inout m, env, ar, s.c, inout diag)
-        return
+        if s.kind == NK_WITH() {
+            mvs_check_block(inout m, env, ar, s.c, inout diag)
+            return
+        }
     }
 }
 
 fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: i32, diag: inout DiagBuf) {
-    if eid <= 0 {
-        return
-    }
-    let e = ar.ptr[usize(eid)]
-    if e.kind == NK_IDENT() {
-        let p = extract_path(ar, eid)
-        if mvs_is_moved(inout m, p) {
-            diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "use of moved value")
-        }
-        return
-    }
-    if e.kind == NK_UNARY() {
-        if e.a == TK_SINK() {
-            let p = extract_path(ar, e.b)
-            if p.valid and mvs_is_moved(inout m, p) {
-                diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "use of moved value")
-            } else if p.valid and not ty_is_copy(env, e.ty_id) {
-                mvs_mark_moved(inout m, p)
-            }
+    unsafe {
+        if eid <= 0 {
             return
         }
-        mvs_check_expr(inout m, env, ar, e.b, inout diag)
-        return
-    }
-    if e.kind == NK_BINARY() {
-        mvs_check_expr(inout m, env, ar, e.a, inout diag)
-        mvs_check_expr(inout m, env, ar, e.c, inout diag)
-        return
-    }
-    if e.kind == NK_CAST() or e.kind == NK_TRY() {
-        mvs_check_expr(inout m, env, ar, e.a, inout diag)
-        return
-    }
-    if e.kind == NK_FIELD_EXPR() {
-        let p = extract_path(ar, eid)
-        if p.valid {
+        let e = ar.ptr[usize(eid)]
+        if e.kind == NK_IDENT() {
+            let p = extract_path(ar, eid)
             if mvs_is_moved(inout m, p) {
                 diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "use of moved value")
             }
             return
         }
-        mvs_check_expr(inout m, env, ar, e.a, inout diag)
-        return
-    }
-    if e.kind == NK_INDEX() {
-        let p = extract_path(ar, eid)
-        if p.valid {
-            if mvs_is_moved(inout m, p) {
-                diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "use of moved value")
+        if e.kind == NK_UNARY() {
+            if e.a == TK_SINK() {
+                let p = extract_path(ar, e.b)
+                if p.valid and mvs_is_moved(inout m, p) {
+                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "use of moved value")
+                } else if p.valid and not ty_is_copy(env, e.ty_id) {
+                    mvs_mark_moved(inout m, p)
+                }
+                return
             }
-        } else {
+            mvs_check_expr(inout m, env, ar, e.b, inout diag)
+            return
+        }
+        if e.kind == NK_BINARY() {
             mvs_check_expr(inout m, env, ar, e.a, inout diag)
-        }
-        mvs_check_expr(inout m, env, ar, e.b, inout diag)
-        return
-    }
-    if e.kind == NK_SLICE() {
-        mvs_check_expr(inout m, env, ar, e.a, inout diag)
-        mvs_check_expr(inout m, env, ar, e.b, inout diag)
-        mvs_check_expr(inout m, env, ar, e.c, inout diag)
-        return
-    }
-    if e.kind == NK_RANGE() {
-        mvs_check_expr(inout m, env, ar, e.a, inout diag)
-        mvs_check_expr(inout m, env, ar, e.b, inout diag)
-        return
-    }
-    if e.kind == NK_STRUCT_LIT() {
-        var fi: i32 = 0
-        while fi < e.b {
-            let fid = ar.extra.ptr[usize(e.a + fi)]
-            mvs_check_expr(inout m, env, ar, ar.ptr[usize(fid)].a, inout diag)
-            fi += 1
-        }
-        return
-    }
-    if e.kind == NK_BLOCK() {
-        mvs_check_block(inout m, env, ar, eid, inout diag)
-        return
-    }
-    if e.kind == NK_IF() {
-        mvs_check_expr(inout m, env, ar, e.a, inout diag)
-        let before = mvs_snapshot(m)
-        mvs_check_block(inout m, env, ar, e.b, inout diag)
-        let after_then = mvs_snapshot(m)
-        mvs_restore(inout m, before)
-        if e.c > 0 {
             mvs_check_expr(inout m, env, ar, e.c, inout diag)
+            return
         }
-        // Conservative join: union of moved sets from both branches
-        mvs_union_from(inout m, after_then)
-        snap_free(before)
-        snap_free(after_then)
-        return
-    }
-    if e.kind == NK_MATCH() {
-        mvs_check_expr(inout m, env, ar, e.a, inout diag)
-        let before = mvs_snapshot(m)
-        var joined = mvs_snapshot(m)
-        var ai: i32 = 0
-        while ai < e.c {
-            let aid = ar.extra.ptr[usize(e.b + ai)]
-            let arm = ar.ptr[usize(aid)]
+        if e.kind == NK_CAST() or e.kind == NK_TRY() {
+            mvs_check_expr(inout m, env, ar, e.a, inout diag)
+            return
+        }
+        if e.kind == NK_FIELD_EXPR() {
+            let p = extract_path(ar, eid)
+            if p.valid {
+                if mvs_is_moved(inout m, p) {
+                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "use of moved value")
+                }
+                return
+            }
+            mvs_check_expr(inout m, env, ar, e.a, inout diag)
+            return
+        }
+        if e.kind == NK_INDEX() {
+            let p = extract_path(ar, eid)
+            if p.valid {
+                if mvs_is_moved(inout m, p) {
+                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "use of moved value")
+                }
+            } else {
+                mvs_check_expr(inout m, env, ar, e.a, inout diag)
+            }
+            mvs_check_expr(inout m, env, ar, e.b, inout diag)
+            return
+        }
+        if e.kind == NK_SLICE() {
+            mvs_check_expr(inout m, env, ar, e.a, inout diag)
+            mvs_check_expr(inout m, env, ar, e.b, inout diag)
+            mvs_check_expr(inout m, env, ar, e.c, inout diag)
+            return
+        }
+        if e.kind == NK_RANGE() {
+            mvs_check_expr(inout m, env, ar, e.a, inout diag)
+            mvs_check_expr(inout m, env, ar, e.b, inout diag)
+            return
+        }
+        if e.kind == NK_STRUCT_LIT() {
+            var fi: i32 = 0
+            while fi < e.b {
+                let fid = ar.extra.ptr[usize(e.a + fi)]
+                mvs_check_expr(inout m, env, ar, ar.ptr[usize(fid)].a, inout diag)
+                fi += 1
+            }
+            return
+        }
+        if e.kind == NK_BLOCK() {
+            mvs_check_block(inout m, env, ar, eid, inout diag)
+            return
+        }
+        if e.kind == NK_IF() {
+            mvs_check_expr(inout m, env, ar, e.a, inout diag)
+            let before = mvs_snapshot(m)
+            mvs_check_block(inout m, env, ar, e.b, inout diag)
+            let after_then = mvs_snapshot(m)
             mvs_restore(inout m, before)
-            m.scope_depth += 1
-            var bi: i32 = 0
-            while bi < arm.c {
-                let bid = ar.extra.ptr[usize(arm.b + bi)]
-                mvs_push_local(inout m, ast_name(ar, bid), false, -1)
-                bi += 1
+            if e.c > 0 {
+                mvs_check_expr(inout m, env, ar, e.c, inout diag)
             }
-            mvs_check_expr(inout m, env, ar, arm.d, inout diag)
-            mvs_pop_scope(inout m)
-            // Merge arm's moved set into joined
-            var mi: usize = 0
-            while mi < m.moved_len {
-                let arm_p = m.moved[mi]
-                var saved_cur = mvs_snapshot(m)
-                mvs_restore(inout m, joined)
-                mvs_mark_moved(inout m, arm_p)
-                snap_free(joined)
-                joined = mvs_snapshot(m)
-                mvs_restore(inout m, saved_cur)
-                snap_free(saved_cur)
-                mi += 1
-            }
-            ai += 1
+            // Conservative join: union of moved sets from both branches
+            mvs_union_from(inout m, after_then)
+            snap_free(before)
+            snap_free(after_then)
+            return
         }
-        mvs_restore(inout m, joined)
-        snap_free(before)
-        snap_free(joined)
-        return
-    }
-    if e.kind == NK_CALL() {
-        mvs_check_call(inout m, env, ar, eid, inout diag)
-        return
+        if e.kind == NK_MATCH() {
+            mvs_check_expr(inout m, env, ar, e.a, inout diag)
+            let before = mvs_snapshot(m)
+            var joined = mvs_snapshot(m)
+            var ai: i32 = 0
+            while ai < e.c {
+                let aid = ar.extra.ptr[usize(e.b + ai)]
+                let arm = ar.ptr[usize(aid)]
+                mvs_restore(inout m, before)
+                m.scope_depth += 1
+                var bi: i32 = 0
+                while bi < arm.c {
+                    let bid = ar.extra.ptr[usize(arm.b + bi)]
+                    mvs_push_local(inout m, ast_name(ar, bid), false, -1)
+                    bi += 1
+                }
+                mvs_check_expr(inout m, env, ar, arm.d, inout diag)
+                mvs_pop_scope(inout m)
+                // Merge arm's moved set into joined
+                var mi: usize = 0
+                while mi < m.moved_len {
+                    let arm_p = m.moved[mi]
+                    var saved_cur = mvs_snapshot(m)
+                    mvs_restore(inout m, joined)
+                    mvs_mark_moved(inout m, arm_p)
+                    snap_free(joined)
+                    joined = mvs_snapshot(m)
+                    mvs_restore(inout m, saved_cur)
+                    snap_free(saved_cur)
+                    mi += 1
+                }
+                ai += 1
+            }
+            mvs_restore(inout m, joined)
+            snap_free(before)
+            snap_free(joined)
+            return
+        }
+        if e.kind == NK_CALL() {
+            mvs_check_call(inout m, env, ar, eid, inout diag)
+            return
+        }
     }
 }
 
 // Core O(1)-local Exclusivity & Move Check (Section 6.3)
 fn mvs_check_call(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, cid: i32, diag: inout DiagBuf) {
-    m.call_checks += 1
-    let c = ar.ptr[usize(cid)]
-    var active = mem_alloc(usize(32) * (ap_byte_size() + 24)) as *mut ActiveAccess
-    var active_len: usize = 0
-    var active_cap: usize = 32
+    unsafe {
+        m.call_checks += 1
+        let c = ar.ptr[usize(cid)]
+        var active = mem_alloc(usize(32) * (ap_byte_size() + 24)) as *mut ActiveAccess
+        var active_len: usize = 0
+        var active_cap: usize = 32
 
-    var ai: i32 = 0
-    while ai < c.c {
-        let aid = ar.extra.ptr[usize(c.b + ai)]
-        let arg_n = ar.ptr[usize(aid)]
-        let mode = arg_n.a // MODE_LET, MODE_INOUT, MODE_SINK
-        let path = extract_path(ar, arg_n.b)
+        var ai: i32 = 0
+        while ai < c.c {
+            let aid = ar.extra.ptr[usize(c.b + ai)]
+            let arg_n = ar.ptr[usize(aid)]
+            let mode = arg_n.a // MODE_LET, MODE_INOUT, MODE_SINK
+            let path = extract_path(ar, arg_n.b)
 
-        if path.valid {
-            // 1. Check if path was previously consumed (moved)
-            if mvs_is_moved(inout m, path) {
-                diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "use of moved value")
-            }
-
-            // 2. Mutability check for inout arguments
-            if mode == MODE_INOUT() {
-                let lid = mvs_find_local(m, path.root)
-                if lid >= 0 and not m.locals[usize(lid)].is_mut {
-                    diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "exclusivity violation: cannot pass immutable binding as inout")
+            if path.valid {
+                // 1. Check if path was previously consumed (moved)
+                if mvs_is_moved(inout m, path) {
+                    diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "use of moved value")
                 }
-            }
 
-            // 3. Check against all other arguments in this exact call (Law of Exclusivity)
-            var oi: usize = 0
-            while oi < active_len {
-                let other = active[oi]
-                if paths_conflict(path, other.path) {
-                    if mode != MODE_LET() or other.mode != MODE_LET() {
-                        diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "exclusivity violation: conflicting access to overlapping path")
+                // 2. Mutability check for inout arguments
+                if mode == MODE_INOUT() {
+                    let lid = mvs_find_local(m, path.root)
+                    if lid >= 0 and not m.locals[usize(lid)].is_mut {
+                        diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "exclusivity violation: cannot pass immutable binding as inout")
                     }
                 }
-                oi += 1
-            }
 
-            if active_len < active_cap {
-                active[active_len] = ActiveAccess {
-                    path: path, mode: mode, ty_id: ar.ptr[usize(arg_n.b)].ty_id,
-                    line: arg_n.line, col: arg_n.col,
+                // 3. Check against all other arguments in this exact call (Law of Exclusivity)
+                var oi: usize = 0
+                while oi < active_len {
+                    let other = active[oi]
+                    if paths_conflict(path, other.path) {
+                        if mode != MODE_LET() or other.mode != MODE_LET() {
+                            diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "exclusivity violation: conflicting access to overlapping path")
+                        }
+                    }
+                    oi += 1
                 }
-                active_len += 1
-            }
-        } else {
-            // Non-path expression (e.g. nested call, binary expr, struct lit)
-            mvs_check_expr(inout m, env, ar, arg_n.b, inout diag)
-        }
-        ai += 1
-    }
 
-    // 4. Apply post-call move state transitions for `sink` args of non-Copy types
-    var ki: usize = 0
-    while ki < active_len {
-        let act = active[ki]
-        if act.mode == MODE_SINK() and not ty_is_copy(env, act.ty_id) {
-            mvs_mark_moved(inout m, act.path)
+                if active_len < active_cap {
+                    active[active_len] = ActiveAccess {
+                        path: path, mode: mode, ty_id: ar.ptr[usize(arg_n.b)].ty_id,
+                        line: arg_n.line, col: arg_n.col,
+                    }
+                    active_len += 1
+                }
+            } else {
+                // Non-path expression (e.g. nested call, binary expr, struct lit)
+                mvs_check_expr(inout m, env, ar, arg_n.b, inout diag)
+            }
+            ai += 1
         }
-        ki += 1
+
+        // 4. Apply post-call move state transitions for `sink` args of non-Copy types
+        var ki: usize = 0
+        while ki < active_len {
+            let act = active[ki]
+            if act.mode == MODE_SINK() and not ty_is_copy(env, act.ty_id) {
+                mvs_mark_moved(inout m, act.path)
+            }
+            ki += 1
+        }
+        mem_free(active as *mut u8)
     }
-    mem_free(active as *mut u8)
 }

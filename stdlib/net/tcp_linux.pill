@@ -1,23 +1,121 @@
-// stdlib/net/tcp_linux.pill — Zero-libc Linux TCP socket helpers
+// stdlib/net/tcp_linux.pill — Zero-libc Linux TCP socket server & client primitives
 // Automatically selected for `import std.net.tcp` when building with --target=linux.
 
-extern "C" fn syscall(num: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64
+extern "C" fn socket(domain: i32, sock_type: i32, proto: i32) -> i32
+extern "C" fn setsockopt(fd: i32, level: i32, optname: i32, optval: *u8, optlen: u32) -> i32
+extern "C" fn bind(fd: i32, addr: *u8, addrlen: u32) -> i32
+extern "C" fn listen(fd: i32, backlog: i32) -> i32
+extern "C" fn accept(fd: i32, addr: *mut u8, addrlen: *mut u32) -> i32
+extern "C" fn connect(fd: i32, addr: *u8, addrlen: u32) -> i32
+extern "C" fn read(fd: i32, buf: *mut u8, len: usize) -> i64
+extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
 extern "C" fn close(fd: i32) -> i32
 
-pub fn net_htons(v: u16) -> u16 {
+pub struct SockAddrIn {
+    family: u16,
+    port_be: u16,
+    addr_be: u32,
+    zero: u64,
+}
+
+pub pea fn net_htons(v: u16) -> u16 {
     let x = u32(v)
     return u16(((x & 0xFF) << 8) | ((x >> 8) & 0xFF))
 }
 
-pub fn net_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+pub pea fn net_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32 {
     return u32(a) | (u32(b) << 8) | (u32(c) << 16) | (u32(d) << 24)
 }
 
 pub fn tcp_socket_open() -> i64 {
-    // Linux x86-64 SYS_socket = 41, AF_INET = 2, SOCK_STREAM = 1, IPPROTO_TCP = 6
-    return syscall(41, 2, 1, 6, 0, 0, 0)
+    // AF_INET = 2, SOCK_STREAM = 1, IPPROTO_TCP = 6
+    // SAFETY: invokes Linux `socket` syscall.
+    return unsafe { i64(socket(2, 1, 6)) }
 }
 
 pub fn tcp_socket_close(s: i64) -> i32 {
-    return close(i32(s))
+    // SAFETY: invokes Linux `close` syscall on socket fd.
+    return unsafe { close(i32(s)) }
+}
+
+pub fn tcp_listen_ipv4(ip_be: u32, port: u16, backlog: i32) -> i32 {
+    // SAFETY: passes live stack `one` (4 bytes) and `sa` (16-byte `SockAddrIn`) to Linux socket syscalls.
+    unsafe {
+        let fd = socket(2, 1, 6)
+        if fd < 0 {
+            return fd
+        }
+        // SOL_SOCKET = 1, SO_REUSEADDR = 2
+        var one: i32 = 1
+        let _so = setsockopt(fd, 1, 2, (&one) as *u8, 4)
+        var sa = SockAddrIn {
+            family: 2,
+            port_be: net_htons(port),
+            addr_be: ip_be,
+            zero: 0,
+        }
+        let br = bind(fd, (&sa) as *u8, 16)
+        if br < 0 {
+            close(fd)
+            return br
+        }
+        let lr = listen(fd, backlog)
+        if lr < 0 {
+            close(fd)
+            return lr
+        }
+        return fd
+    }
+}
+
+pub fn tcp_accept(listen_fd: i32) -> i32 {
+    // SAFETY: NULL `addr`/`addrlen` is documented as valid by Linux `accept` syscall.
+    return unsafe { accept(listen_fd, 0 as *mut u8, 0 as *mut u32) }
+}
+
+pub fn tcp_connect_ipv4(ip_be: u32, port: u16) -> i32 {
+    // SAFETY: passes live 16-byte stack `SockAddrIn` to Linux `connect` syscall.
+    unsafe {
+        let fd = socket(2, 1, 6)
+        if fd < 0 {
+            return fd
+        }
+        var sa = SockAddrIn {
+            family: 2,
+            port_be: net_htons(port),
+            addr_be: ip_be,
+            zero: 0,
+        }
+        let cr = connect(fd, (&sa) as *u8, 16)
+        if cr < 0 {
+            close(fd)
+            return cr
+        }
+        return fd
+    }
+}
+
+pub fn tcp_read(fd: i32, buf: *mut u8, n: usize) -> i64 {
+    // SAFETY: caller guarantees `buf` is writable for `n` bytes.
+    return unsafe { read(fd, buf, n) }
+}
+
+pub fn tcp_write_all(fd: i32, buf: *u8, n: usize) -> i64 {
+    var sent: usize = 0
+    // SAFETY: caller guarantees `buf` is readable for `n` bytes; `sent < n` bounds pointer offset.
+    unsafe {
+        while sent < n {
+            let w = write(fd, ((buf as usize) + sent) as *u8, n - sent)
+            if w <= 0 {
+                return -1
+            }
+            sent += usize(w)
+        }
+    }
+    return i64(sent)
+}
+
+pub fn tcp_close(fd: i32) -> i32 {
+    // SAFETY: invokes Linux `close` syscall on fd.
+    return unsafe { close(fd) }
 }

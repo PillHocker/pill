@@ -15,7 +15,9 @@ func TestGpuSpirvAndPtxBackends(t *testing.T) {
 
 	src := `@kernel
 fn vec_add_kernel(a: *f64, b: *f64, out: *mut f64, idx: usize) / no_alloc {
-    out[idx] = a[idx] + b[idx]
+    unsafe {
+        out[idx] = a[idx] + b[idx]
+    }
 }
 
 fn main() -> i32 {

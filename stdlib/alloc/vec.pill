@@ -1,45 +1,100 @@
-// stdlib/alloc/vec.pill — Growable contiguous vectors (VecI64, VecI32, VecU8)
-// Zero GC; explicit deterministic memory cleanup.
+// stdlib/alloc/vec.pill — Growable contiguous vectors (VecI64, VecI32)
+// Zero GC; private backing fields, checked indexing, and overflow-safe capacity growth.
 
 extern "C" fn GetProcessHeap() -> i64
 extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
 extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
+extern "C" fn GetStdHandle(nStdHandle: i32) -> i64
+extern "C" fn WriteFile(hFile: i64, lpBuffer: *u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *mut u32, lpOverlapped: *mut u8) -> i32
+extern "C" fn ExitProcess(uExitCode: u32)
+
+fn vec_panic(msg: [u8]) {
+    // SAFETY: `msg.ptr` is valid for `msg.len` readable bytes; ExitProcess terminates with code 101.
+    unsafe {
+        let h = GetStdHandle(-12)
+        var written: u32 = 0
+        WriteFile(h, msg.ptr, u32(msg.len), &written, 0 as *mut u8)
+        ExitProcess(101)
+    }
+}
 
 pub struct VecI64 {
-    ptr: *mut i64,
-    len: usize,
-    cap: usize,
+    priv ptr: *mut i64,
+    priv len: usize,
+    priv cap: usize,
 }
 
 pub fn vec_i64_new(init_cap: usize) -> VecI64 {
     var c = init_cap
     if c < 8 { c = 8 }
+    // Prevent u64 multiplication overflow (c * 8) before calling HeapAlloc.
+    if c > 0x00FFFFFFFFFFFFFF {
+        vec_panic("panic: VecI64 allocation size overflow\n")
+    }
+    // SAFETY: `c * 8` cannot overflow and requests `c` zeroed i64 slots from the process heap.
+    let p = unsafe { HeapAlloc(GetProcessHeap(), 8, u64(c * 8)) as *mut i64 }
+    if (p as usize) == 0 {
+        vec_panic("panic: VecI64 out of memory\n")
+    }
     return VecI64 {
-        ptr: HeapAlloc(GetProcessHeap(), 8, u64(c * 8)) as *mut i64,
+        ptr: p,
         len: 0,
         cap: c,
     }
 }
 
+pub fn vec_i64_len(v: let VecI64) -> usize {
+    return v.len
+}
+
+pub fn vec_i64_cap(v: let VecI64) -> usize {
+    return v.cap
+}
+
 pub fn vec_i64_push(v: inout VecI64, val: i64) {
     if v.len >= v.cap {
-        let ncap = v.cap * 2
-        let np = HeapAlloc(GetProcessHeap(), 8, u64(ncap * 8)) as *mut i64
-        var i: usize = 0
-        while i < v.len {
-            np[i] = v.ptr[i]
-            i += 1
+        var ncap = v.cap * 2
+        if ncap < 8 { ncap = 8 }
+        if v.cap > 0x007FFFFFFFFFFFFF or ncap > 0x00FFFFFFFFFFFFFF {
+            vec_panic("panic: VecI64 capacity overflow\n")
         }
-        HeapFree(GetProcessHeap(), 0, v.ptr as *mut u8)
-        v.ptr = np
-        v.cap = ncap
+        // SAFETY: `ncap * 8` cannot overflow; copies `v.len <= v.cap < ncap` valid elements and frees old buffer.
+        unsafe {
+            let np = HeapAlloc(GetProcessHeap(), 8, u64(ncap * 8)) as *mut i64
+            if (np as usize) == 0 {
+                vec_panic("panic: VecI64 out of memory\n")
+            }
+            var i: usize = 0
+            while i < v.len {
+                np[i] = v.ptr[i]
+                i += 1
+            }
+            if (v.ptr as usize) != 0 {
+                HeapFree(GetProcessHeap(), 0, v.ptr as *mut u8)
+            }
+            v.ptr = np
+            v.cap = ncap
+        }
     }
-    v.ptr[v.len] = val
+    // SAFETY: `v.len < v.cap` and `v.ptr` is allocated for `v.cap` i64 elements.
+    unsafe { v.ptr[v.len] = val }
     v.len += 1
 }
 
 pub fn vec_i64_get(v: let VecI64, idx: usize) -> i64 {
-    return v.ptr[idx]
+    if idx >= v.len {
+        vec_panic("panic: VecI64 index out of bounds\n")
+    }
+    // SAFETY: `idx < v.len <= v.cap`, so `v.ptr[idx]` is in bounds.
+    return unsafe { v.ptr[idx] }
+}
+
+pub fn vec_i64_set(v: inout VecI64, idx: usize, val: i64) {
+    if idx >= v.len {
+        vec_panic("panic: VecI64 index out of bounds\n")
+    }
+    // SAFETY: `idx < v.len <= v.cap`, so `v.ptr[idx]` is in bounds and exclusively borrowed via `inout`.
+    unsafe { v.ptr[idx] = val }
 }
 
 pub fn vec_i64_clear(v: inout VecI64) {
@@ -48,50 +103,101 @@ pub fn vec_i64_clear(v: inout VecI64) {
 
 pub fn vec_i64_free(v: inout VecI64) {
     if (v.ptr as usize) != 0 {
-        HeapFree(GetProcessHeap(), 0, v.ptr as *mut u8)
-        v.ptr = 0 as *mut i64
+        // SAFETY: `v.ptr` was allocated by `HeapAlloc` on `GetProcessHeap()` and is nulled immediately after free.
+        unsafe {
+            HeapFree(GetProcessHeap(), 0, v.ptr as *mut u8)
+            v.ptr = 0 as *mut i64
+        }
     }
     v.len = 0
     v.cap = 0
 }
 
 pub struct VecI32 {
-    ptr: *mut i32,
-    len: usize,
-    cap: usize,
+    priv ptr: *mut i32,
+    priv len: usize,
+    priv cap: usize,
 }
 
 pub fn vec_i32_new(init_cap: usize) -> VecI32 {
     var c = init_cap
     if c < 8 { c = 8 }
+    if c > 0x00FFFFFFFFFFFFFF {
+        vec_panic("panic: VecI32 allocation size overflow\n")
+    }
+    // SAFETY: `c * 4` cannot overflow and requests `c` zeroed i32 slots from the process heap.
+    let p = unsafe { HeapAlloc(GetProcessHeap(), 8, u64(c * 4)) as *mut i32 }
+    if (p as usize) == 0 {
+        vec_panic("panic: VecI32 out of memory\n")
+    }
     return VecI32 {
-        ptr: HeapAlloc(GetProcessHeap(), 8, u64(c * 4)) as *mut i32,
+        ptr: p,
         len: 0,
         cap: c,
     }
 }
 
+pub fn vec_i32_len(v: let VecI32) -> usize {
+    return v.len
+}
+
+pub fn vec_i32_cap(v: let VecI32) -> usize {
+    return v.cap
+}
+
 pub fn vec_i32_push(v: inout VecI32, val: i32) {
     if v.len >= v.cap {
-        let ncap = v.cap * 2
-        let np = HeapAlloc(GetProcessHeap(), 8, u64(ncap * 4)) as *mut i32
-        var i: usize = 0
-        while i < v.len {
-            np[i] = v.ptr[i]
-            i += 1
+        var ncap = v.cap * 2
+        if ncap < 8 { ncap = 8 }
+        if v.cap > 0x007FFFFFFFFFFFFF or ncap > 0x00FFFFFFFFFFFFFF {
+            vec_panic("panic: VecI32 capacity overflow\n")
         }
-        HeapFree(GetProcessHeap(), 0, v.ptr as *mut u8)
-        v.ptr = np
-        v.cap = ncap
+        // SAFETY: `ncap * 4` cannot overflow; copies `v.len <= v.cap < ncap` valid elements and frees old buffer.
+        unsafe {
+            let np = HeapAlloc(GetProcessHeap(), 8, u64(ncap * 4)) as *mut i32
+            if (np as usize) == 0 {
+                vec_panic("panic: VecI32 out of memory\n")
+            }
+            var i: usize = 0
+            while i < v.len {
+                np[i] = v.ptr[i]
+                i += 1
+            }
+            if (v.ptr as usize) != 0 {
+                HeapFree(GetProcessHeap(), 0, v.ptr as *mut u8)
+            }
+            v.ptr = np
+            v.cap = ncap
+        }
     }
-    v.ptr[v.len] = val
+    // SAFETY: `v.len < v.cap` and `v.ptr` is allocated for `v.cap` i32 elements.
+    unsafe { v.ptr[v.len] = val }
     v.len += 1
+}
+
+pub fn vec_i32_get(v: let VecI32, idx: usize) -> i32 {
+    if idx >= v.len {
+        vec_panic("panic: VecI32 index out of bounds\n")
+    }
+    // SAFETY: `idx < v.len <= v.cap`, so `v.ptr[idx]` is in bounds.
+    return unsafe { v.ptr[idx] }
+}
+
+pub fn vec_i32_set(v: inout VecI32, idx: usize, val: i32) {
+    if idx >= v.len {
+        vec_panic("panic: VecI32 index out of bounds\n")
+    }
+    // SAFETY: `idx < v.len <= v.cap`, so `v.ptr[idx]` is in bounds and exclusively borrowed via `inout`.
+    unsafe { v.ptr[idx] = val }
 }
 
 pub fn vec_i32_free(v: inout VecI32) {
     if (v.ptr as usize) != 0 {
-        HeapFree(GetProcessHeap(), 0, v.ptr as *mut u8)
-        v.ptr = 0 as *mut i32
+        // SAFETY: `v.ptr` was allocated by `HeapAlloc` on `GetProcessHeap()` and is nulled immediately after free.
+        unsafe {
+            HeapFree(GetProcessHeap(), 0, v.ptr as *mut u8)
+            v.ptr = 0 as *mut i32
+        }
     }
     v.len = 0
     v.cap = 0

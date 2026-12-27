@@ -1,0 +1,43 @@
+// examples/ply_devirt.pill — Lexical `ply` direct-call devirtualization + `plow` + `pea`
+
+effect Op {
+    fn step(x: i64, i: i64) -> i64
+}
+
+pea fn step_add(x: i64, i: i64) -> i64 {
+    return x + i * 3 + 1
+}
+
+pea fn step_xor(x: i64, i: i64) -> i64 {
+    return x ^ (i + 7)
+}
+
+fn main() -> i32 {
+    // Direct `Op.step(...)` inside lexical `ply` devirtualizes to a direct call
+    // and inlines completely with zero vtable dispatch overhead.
+    let a = ply Op(step_add) {
+        var acc: i64 = 0
+        plow i in 0..10 {
+            acc = Op.step(acc, i64(i))
+        }
+        acc
+    }
+
+    // Nested `ply` shadows the outer handler and restores on block exit.
+    let b = ply Op(step_add) {
+        let inner = ply Op(step_xor) {
+            Op.step(10, 5) // 10 ^ 12 = 6
+        }
+        Op.step(inner, 2) // 6 + 6 + 1 = 13
+    }
+
+    // Inline `pea` capsule guarantees zero heap allocation statically.
+    let total = pea {
+        a + b // 145 + 13 = 158
+    }
+
+    if total != 158 {
+        return 1
+    }
+    return 0
+}

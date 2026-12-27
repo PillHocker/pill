@@ -1,0 +1,237 @@
+// experiments/exp_a_scaling/workloads/arena_graph.pill: scaled pointer-chasing graph walk (base: 16,384 nodes, 10.24M hops)
+extern "C" fn open(path: *u8, flags: i32, mode: i32) -> i32
+extern "C" fn read(fd: i32, buf: *mut u8, len: usize) -> i64
+extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
+extern "C" fn close(fd: i32) -> i32
+extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8
+extern "C" fn munmap(addr: *mut u8, len: u64) -> i32
+extern "C" fn syscall(num: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64
+extern "C" fn exit_group(code: i32)
+
+struct Node {
+    val: i64,
+    next: usize,
+    alt: usize,
+    gen: i64,
+}
+
+fn xalloc(n: u64) -> *mut u8 {
+    unsafe {
+        var sz = n
+        if sz == 0 { sz = 8 }
+        let p = mmap(0, sz, 3, 34, -1, 0)
+        let addr = p as i64
+        if addr == 0 or (addr < 0 and addr >= -4095) {
+            exit_group(42)
+        }
+        return p
+    }
+}
+
+fn now_ns(ts: *mut i64) -> i64 {
+    unsafe {
+        syscall(228, 1, ts as i64, 0, 0, 0, 0)
+        return ts[0] * 1000000000 + ts[1]
+    }
+}
+
+fn write_all(buf: *u8, len: usize) {
+    unsafe {
+        var off: usize = 0
+        while off < len {
+            let n = write(1, ((buf as usize) + off) as *u8, len - off)
+            if n <= 0 { break }
+            off += usize(n)
+        }
+    }
+}
+
+fn write_str(s: [u8]) {
+    unsafe { write_all(s.ptr, s.len) }
+}
+
+fn write_u64(val: u64, tmp: *mut u8) {
+    unsafe {
+        var v = val
+        var pos: usize = 0
+        if v == 0 {
+            tmp[0] = b'0'
+            write_all(tmp as *u8, 1)
+            return
+        }
+        while v > 0 {
+            tmp[pos] = u8(v % 10) + b'0'
+            pos += 1
+            v = v / 10
+        }
+        var lo: usize = 0
+        var hi = pos - 1
+        while lo < hi {
+            let t = tmp[lo]
+            tmp[lo] = tmp[hi]
+            tmp[hi] = t
+            lo += 1
+            hi -= 1
+        }
+        write_all(tmp as *u8, pos)
+    }
+}
+
+fn parse_arg_u64(buf: *u8, len: usize, idx: usize, defv: u64) -> u64 {
+    unsafe {
+        var cur: usize = 0
+        var i: usize = 0
+        while i < len {
+            let start = i
+            while i < len and buf[i] != 0 { i += 1 }
+            if cur == idx {
+                if i == start { return defv }
+                var val: u64 = 0
+                var k = start
+                while k < i {
+                    let c = buf[k]
+                    if c < b'0' or c > b'9' { return defv }
+                    val = val * 10 + u64(c - b'0')
+                    k += 1
+                }
+                return val
+            }
+            cur += 1
+            i += 1
+        }
+        return defv
+    }
+}
+
+fn load_cmdline(buf: *mut u8, cap: usize) -> usize {
+    unsafe {
+        let p = "/proc/self/cmdline"
+        let cp = xalloc(u64(p.len + 1))
+        var i: usize = 0
+        while i < p.len { cp[i] = p[i]; i += 1 }
+        cp[p.len] = 0
+        let fd = open(cp as *u8, 0, 0)
+        munmap(cp, u64(p.len + 1))
+        if fd < 0 { return 0 }
+        var total: usize = 0
+        while total < cap {
+            let n = read(fd, ((buf as usize) + total) as *mut u8, cap - total)
+            if n <= 0 { break }
+            total += usize(n)
+        }
+        close(fd)
+        return total
+    }
+}
+
+fn walk_graph(nodes: *Node, n: usize, starts: usize) -> i64 {
+    unsafe {
+        var acc: i64 = 0
+        var round: usize = 0
+        while round < 20 {
+            var s: usize = 0
+            while s < starts {
+                var cur = (s * 37 + round) % n
+                var hop: i64 = 0
+                while hop < 256 {
+                    let v = nodes[cur].val
+                    acc += v
+                    if (v & 1) == 0 {
+                        cur = nodes[cur].next
+                    } else {
+                        cur = nodes[cur].alt
+                    }
+                    hop += 1
+                }
+                s += 1
+            }
+            round += 1
+        }
+        return acc
+    }
+}
+
+fn main() -> i32 {
+    unsafe {
+        let cmd = xalloc(4096)
+        let cmd_len = load_cmdline(cmd, 4096)
+        let num = parse_arg_u64(cmd as *u8, cmd_len, 1, 1)
+        let den = parse_arg_u64(cmd as *u8, cmd_len, 2, 1)
+        let warmup = parse_arg_u64(cmd as *u8, cmd_len, 3, 0)
+        let iters = parse_arg_u64(cmd as *u8, cmd_len, 4, 1)
+        let seed = parse_arg_u64(cmd as *u8, cmd_len, 5, 0)
+        munmap(cmd, 4096)
+        if den == 0 { exit_group(2) }
+
+        let ts = xalloc(16) as *mut i64
+        let tmp = xalloc(64)
+        var rec_n = iters
+        if rec_n == 0 { rec_n = 1 }
+        let rec_ns = xalloc(rec_n * 8) as *mut i64
+        let rec_chk = xalloc(rec_n * 8) as *mut u64
+
+        let s0 = now_ns(ts)
+        let n_u64 = (16384 * num) / den
+        let n = usize(n_u64)
+        let starts = usize((2000 * num) / den)
+        let nodes = xalloc(n_u64 * 32) as *mut Node
+
+        var i: usize = 0
+        while i < n {
+            let iu = u64(i)
+            let nx = usize((iu * 1103515245 + 12345 + seed) % n_u64)
+            let al = usize((iu * 214013 + 2531011 + seed) % n_u64)
+            nodes[i] = Node {
+                val: i64(i & 255),
+                next: nx,
+                alt: al,
+                gen: i64(i),
+            }
+            i += 1
+        }
+        let setup_ns = now_ns(ts) - s0
+
+        var last_chk: u64 = 0
+        var w: u64 = 0
+        while w < warmup {
+            last_chk = u64(walk_graph(nodes as *Node, n, starts))
+            w += 1
+        }
+
+        var it: u64 = 0
+        while it < iters {
+            let t0 = now_ns(ts)
+            let acc = walk_graph(nodes as *Node, n, starts)
+            let dt = now_ns(ts) - t0
+            rec_ns[usize(it)] = dt
+            rec_chk[usize(it)] = u64(acc)
+            last_chk = u64(acc)
+            it += 1
+        }
+
+        write_str("SETUP_NS ")
+        write_u64(u64(setup_ns), tmp)
+        write_str("\n")
+        it = 0
+        while it < iters {
+            write_str("ITER ")
+            write_u64(it, tmp)
+            write_str(" ")
+            write_u64(u64(rec_ns[usize(it)]), tmp)
+            write_str(" ")
+            write_u64(rec_chk[usize(it)], tmp)
+            write_str("\n")
+            it += 1
+        }
+        write_str("DONE ")
+        write_u64(last_chk, tmp)
+        write_str("\n")
+
+        munmap(nodes as *mut u8, n_u64 * 32)
+        munmap(rec_ns as *mut u8, rec_n * 8)
+        munmap(rec_chk as *mut u8, rec_n * 8)
+        munmap(ts as *mut u8, 16)
+        munmap(tmp, 64)
+        return 0
+    }
+}

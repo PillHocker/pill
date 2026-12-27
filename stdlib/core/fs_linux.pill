@@ -16,76 +16,89 @@ pub struct FsBytes {
 }
 
 fn fs_cstr_alloc(s: [u8]) -> *mut u8 {
-    let p = mmap(0, u64(s.len + 1), 3, 34, -1, 0)
-    var i: usize = 0
-    while i < s.len {
-        p[i] = s[i]
-        i += 1
+    // SAFETY: maps `s.len + 1` zeroed bytes and copies `s` plus NUL terminator.
+    unsafe {
+        let p = mmap(0, u64(s.len + 1), 3, 34, -1, 0)
+        var i: usize = 0
+        while i < s.len {
+            p[i] = s[i]
+            i += 1
+        }
+        p[s.len] = 0
+        return p
     }
-    p[s.len] = 0
-    return p
 }
 
 pub fn fs_free_bytes(b: FsBytes) {
     if b.cap > 0 {
-        munmap(b.data.ptr as *mut u8, u64(b.cap))
+        // SAFETY: `b.data.ptr` was mapped by `fs_read_file` via `mmap` with length `b.cap`.
+        unsafe { munmap(b.data.ptr as *mut u8, u64(b.cap)) }
     }
 }
 
 pub fn fs_exists(path: [u8]) -> bool {
     let cp = fs_cstr_alloc(path)
-    // O_RDONLY = 0
-    let fd = open(cp as *u8, 0, 0)
-    munmap(cp, u64(path.len + 1))
-    if fd < 0 { return false }
-    close(fd)
+    // SAFETY: `cp` is NUL-terminated and unmapped right after `open`; `fd` is closed if valid.
+    unsafe {
+        // O_RDONLY = 0
+        let fd = open(cp as *u8, 0, 0)
+        munmap(cp, u64(path.len + 1))
+        if fd < 0 { return false }
+        close(fd)
+    }
     return true
 }
 
 pub fn fs_read_file(path: [u8]) -> FsBytes {
     let cp = fs_cstr_alloc(path)
-    let fd = open(cp as *u8, 0, 0)
-    munmap(cp, u64(path.len + 1))
-    if fd < 0 {
-        let empty = 0 as *mut u8
-        return FsBytes { ok: false, data: empty[0..0], cap: 0 }
-    }
-    // SEEK_END = 2, SEEK_SET = 0
-    let sz = lseek(fd, 0, 2)
-    lseek(fd, 0, 0)
-    if sz < 0 {
+    // SAFETY: `fd` and `mmap` buffer (`cap = sz + 1`) are bounded by `sz` and cleaned up on every exit path.
+    unsafe {
+        let fd = open(cp as *u8, 0, 0)
+        munmap(cp, u64(path.len + 1))
+        if fd < 0 {
+            let empty = 0 as *mut u8
+            return FsBytes { ok: false, data: empty[0..0], cap: 0 }
+        }
+        // SEEK_END = 2, SEEK_SET = 0
+        let sz = lseek(fd, 0, 2)
+        lseek(fd, 0, 0)
+        if sz < 0 {
+            close(fd)
+            let empty = 0 as *mut u8
+            return FsBytes { ok: false, data: empty[0..0], cap: 0 }
+        }
+        let cap = usize(sz) + 1
+        let buf = mmap(0, u64(cap), 3, 34, -1, 0)
+        var total: usize = 0
+        while total < usize(sz) {
+            let dst = ((buf as usize) + total) as *mut u8
+            let n = read(fd, dst, usize(sz) - total)
+            if n <= 0 { break }
+            total += usize(n)
+        }
         close(fd)
-        let empty = 0 as *mut u8
-        return FsBytes { ok: false, data: empty[0..0], cap: 0 }
+        buf[total] = 0
+        return FsBytes { ok: true, data: buf[0..total], cap: cap }
     }
-    let cap = usize(sz) + 1
-    let buf = mmap(0, u64(cap), 3, 34, -1, 0)
-    var total: usize = 0
-    while total < usize(sz) {
-        let dst = ((buf as usize) + total) as *mut u8
-        let n = read(fd, dst, usize(sz) - total)
-        if n <= 0 { break }
-        total += usize(n)
-    }
-    close(fd)
-    buf[total] = 0
-    return FsBytes { ok: true, data: buf[0..total], cap: cap }
 }
 
 pub fn fs_write_file(path: [u8], data: [u8]) -> bool {
     let cp = fs_cstr_alloc(path)
-    // O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512) = 577; mode 0644 = 420
-    let fd = open(cp as *u8, 577, 420)
-    munmap(cp, u64(path.len + 1))
-    if fd < 0 { return false }
-    var off: usize = 0
-    var ok = true
-    while off < data.len {
-        let src = ((data.ptr as usize) + off) as *u8
-        let n = write(fd, src, data.len - off)
-        if n <= 0 { ok = false; break }
-        off += usize(n)
+    // SAFETY: `cp` is NUL-terminated and unmapped after `open`; `src` stays within `data[off..data.len]`.
+    unsafe {
+        // O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512) = 577; mode 0644 = 420
+        let fd = open(cp as *u8, 577, 420)
+        munmap(cp, u64(path.len + 1))
+        if fd < 0 { return false }
+        var off: usize = 0
+        var ok = true
+        while off < data.len {
+            let src = ((data.ptr as usize) + off) as *u8
+            let n = write(fd, src, data.len - off)
+            if n <= 0 { ok = false; break }
+            off += usize(n)
+        }
+        close(fd)
+        return ok
     }
-    close(fd)
-    return ok
 }

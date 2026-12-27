@@ -31,7 +31,7 @@ Modern systems and AI teams pay a four-language tax: **Python** for iteration sp
 
 Pill aims to collapse those cliffs into a single coherent language:
 
-* **Memory safety without lifetime annotations:** Mutable Value Semantics (`let`, `inout`, `sink`) enforce aliasing-XOR-mutability locally at every call site. No garbage collector, no `'a` lifetime parameters in structs, and no hidden deep copies.
+* **Local aliasing-XOR-mutability without lifetime annotations:** Mutable Value Semantics (`let`, `inout`, `sink`) enforce local exclusivity and move checking at every call site with no garbage collector and no `'a` lifetime parameters. *(Full memory safety — slice bounds checks, use-after-free prevention, and local-pointer escape rejection — is not complete yet and is the next milestone.)*
 * **Algebraic effects without function coloring:** Declare capabilities with `effect` and `/ Effect` clauses, swap handlers lexically with `with` blocks via stack-allocated evidence vtables (real indirect `call` dispatch, zero global state, zero heap allocation), and verify hot paths statically with `/ no_alloc`.
 * **First-class `comptime`:** Compile-time blocks and `@size_of` / `@align_of` execute on an embedded stack-based bytecode VM and fold directly into native machine-code immediates.
 * **Generics & zero-overhead projections:** Built-in `Vec[T]`, `Option[T]`, `Result[T, E]`, user-defined generic `struct` / `enum` / `fn` monomorphization, and inlined `subscript` / `yield` projections.
@@ -41,7 +41,9 @@ Pill aims to collapse those cliffs into a single coherent language:
 
 ## Quick Start
 
-You need Windows x64 and [Go](https://go.dev/dl/) 1.22 or newer to build the first stage.
+You need Windows x64 or Linux x64 and [Go](https://go.dev/dl/) 1.22 or newer to build the first stage.
+
+**Windows:**
 
 ```powershell
 git clone https://github.com/PillHocker/pill.git
@@ -50,13 +52,16 @@ cd pill
 ./pillc.exe run examples/hello.pill
 ```
 
-To build a Linux program from Windows:
+**Linux (native, zero Windows required):**
 
-```powershell
-./pillc.exe build --target linux examples/hello_linux.pill -o hello
+```bash
+git clone https://github.com/PillHocker/pill.git
+cd pill
+bash .github/scripts/bootstrap.sh -o ./pillc
+./pillc run examples/hello.pill
 ```
 
-> Pill is in beta (`0.3.4`); `1.0.0` is reserved for the official launch.
+> Pill is in beta (`0.3.10`); `1.0.0` is reserved for the official launch.
 
 ---
 
@@ -145,13 +150,13 @@ fn main() -> i32 / no_alloc {
 
 ### Linux x86-64: Pill vs C (GCC/Clang), C++ (G++), Rust, Blood, and Go
 
-Across all 25 public benchmarks (20-run interleaved medians, process startup included, all exit codes verified identical), Pill's zero-dependency native compiler (no LLVM) achieves a geometric mean speedup of **1.12× vs C (GCC)**, **1.02× vs C++ (G++)**, **1.10× vs Rust**, **1.42× vs Blood**, and **1.96× vs Go** (within 5% of Clang).
+Across all 25 public benchmarks (20-run interleaved medians on AMD Ryzen 5 5500GT, process startup included, all exit codes verified identical), Pill's zero-dependency native compiler (no LLVM) achieves a geometric mean speedup of **1.04× vs C (GCC)**, **1.04× vs Rust**, **1.39× vs Blood**, and **2.05× vs Go**, while trailing **C++ (G++) by 4.5%** and **C (Clang) by 11.9%** across the full 25-program set (and leading all 6 languages on the 9-program main suite).
 
-![Pill vs C, C++, Rust, Blood and Go on 8 featured Linux benchmarks (Fibonacci, byte counting, matrix integer loops, 2D f64 matrix multiply, dot product, f64 SAXPY, HTTP request parsing, and arena graph traversal). Pill is #1 fastest on 5 of 8 and beats C (GCC), C++ (G++), Rust, Blood, and Go on the 25-benchmark geometric mean.](benchmarks/images/linux-suite.png)
+![Pill vs C, C++, Rust, Blood and Go on 8 featured Linux benchmarks (Fibonacci, byte counting, matrix integer loops, 2D f64 matrix multiply, dot product, f64 SAXPY, HTTP request parsing, and arena graph traversal).](benchmarks/images/linux-suite.png)
 
 ### Altered variants and 16 untuned probes
 
-![On 3 altered suite variants and 16 untuned probes, Pill matches or beats the fastest of C (GCC/Clang), C++ (G++), and Rust on 8 of 16 probes (saxpy, hashmap, mandel, mix, crc32, collatz, nqueens, nbody) and wins both count_bytes variants by over 2x.](benchmarks/images/linux-gaps.png)
+![On 3 altered suite variants and 16 untuned probes, Pill is competitive with C, C++, and Rust across most probes while trailing on base64, tokenize, strsearch, and sieve.](benchmarks/images/linux-gaps.png)
 
 ### Windows x64: Compile time, run time, and binary size vs Rust and Go
 
@@ -218,7 +223,10 @@ pillc version                                   # Print compiler version & suppo
 **Works today**
 
 - The compiler builds itself on both Windows and Linux, and stages 2 and 3 are byte-identical (`pillc.exe` and native Linux ELF64 `pillc`). CI checks this on every change.
-- Windows PE32+, static Linux ELF64 (`x64-linux`, `arm64-linux`), signed macOS ARM64 Mach-O (`arm64-macos`), WebAssembly (`wasm32`), and GPU compute (`spirv`, `ptx`) output, with no external linker or C library, plus `-g` DWARF `.debug_line` debug info on ELF64
+- Windows PE32+, static Linux ELF64 (`x64-linux`, `arm64-linux`, `riscv64-linux`), signed macOS ARM64 Mach-O (`arm64-macos`), WebAssembly (`wasm32`), and GPU compute (`spirv`, `ptx`) output, with no external linker or C library, plus `-g` DWARF `.debug_line` debug info on ELF64
+- ARM64 backend (`arm64-linux`, `arm64-macos`) with `f64`/`f32` FP, structs, `ply` indirect `BLR` dispatch, `.rdata` strings, Linux/macOS syscalls, `x19`–`x28` local promotion, `x12`–`x15` temp allocation, and 2×128-bit AArch64 NEON SIMD vectorization
+- Signature keywords `ply` (lexical algebraic effects with devirtualization and entry-block vtable hoisting), `plow` (alias-free AVX2/NEON SIMD loops), and `pea` (statically verified transitive `/ no_alloc` capsules)
+- Real zero-libc Linux TCP (`std.net.tcp_linux`) and Winsock2 Windows TCP (`std.net.tcp`) + HTTP/1.1 (`std.http.http`) servers verified live over loopback TCP
 - Optimizer: constant folding, copy propagation, load/store forwarding, SROA, cost-based inlining, GVN, LICM, dead code removal, tail calls to loops, linear-scan GPR/XMM/YMM register allocation, and a general 256-bit AVX2/FMA3 loop vectorizer
 - Generics, `for i in lo..hi` / `lo..=hi`, `Option`, `Result` and `?`, effects and handlers, `/ no_alloc`, `comptime`, `subscript`/`yield`, `f32`/`f64`, AVX2 and FMA3 intrinsics
 - Exclusivity and move checking for `let`, `inout` and `sink`

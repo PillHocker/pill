@@ -140,9 +140,11 @@ extern "C" fn GetStdHandle(nStdHandle: i32) -> i64
 extern "C" fn WriteFile(hFile: i64, lpBuffer: *u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *mut u32, lpOverlapped: *mut u8) -> i32
 
 fn write_all(s: [u8]) {
-	let h = GetStdHandle(-11)
-	var written: u32 = 0
-	WriteFile(h, s.ptr, u32(s.len), &written, 0 as *mut u8)
+    unsafe {
+    	let h = GetStdHandle(-11)
+    	var written: u32 = 0
+    	WriteFile(h, s.ptr, u32(s.len), &written, 0 as *mut u8)
+    }
 }
 
 fn main() -> i32 {
@@ -325,23 +327,25 @@ extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
 extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
 
 fn main() -> i32 {
-	let heap = GetProcessHeap()
-	let buf = HeapAlloc(heap, 0, 16)
-	var i: usize = 0
-	while true {
-		if i == 10 {
-			break
-		}
-		buf[i] = u8(i + 1)
-		i += 1
-	}
-	var total: i64 = 0
-	for b in make_slice(buf, 10) {
-		total += i64(b)
-	}
-	HeapFree(heap, 0, buf)
-	// 1+2+...+10 = 55
-	return i32(total)
+    unsafe {
+    	let heap = GetProcessHeap()
+    	let buf = HeapAlloc(heap, 0, 16)
+    	var i: usize = 0
+    	while true {
+    		if i == 10 {
+    			break
+    		}
+    		buf[i] = u8(i + 1)
+    		i += 1
+    	}
+    	var total: i64 = 0
+    	for b in make_slice(buf, 10) {
+    		total += i64(b)
+    	}
+    	HeapFree(heap, 0, buf)
+    	// 1+2+...+10 = 55
+    	return i32(total)
+    }
 }
 `
 	code, _ := buildAndRun(t, src)

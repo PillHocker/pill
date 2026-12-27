@@ -167,9 +167,9 @@ func TestFloatLiteralsExact1000(t *testing.T) {
 			want32 := uint64(math.Float32bits(float32(v32)))
 
 			fmt.Fprintf(&src, "    var d%d: f64 = %s\n", i, lit)
-			fmt.Fprintf(&src, "    if ((&d%d) as *u64)[0] != 0x%x { return %d }\n", i, want64, (i-lo)*2+1)
+			fmt.Fprintf(&src, "    if unsafe { ((&d%d) as *u64)[0] } != 0x%x { return %d }\n", i, want64, (i-lo)*2+1)
 			fmt.Fprintf(&src, "    var s%d: f32 = %s\n", i, lit)
-			fmt.Fprintf(&src, "    if u64(((&s%d) as *u32)[0]) != 0x%x { return %d }\n", i, want32, (i-lo)*2+2)
+			fmt.Fprintf(&src, "    if unsafe { u64(((&s%d) as *u32)[0]) } != 0x%x { return %d }\n", i, want32, (i-lo)*2+2)
 		}
 		src.WriteString("    return 0\n}\n")
 	}
@@ -210,62 +210,68 @@ func TestFloatLiteralUntypedTypingAndMandel(t *testing.T) {
 
 	src := `
 fn take_f32(x: f32) -> u32 {
-    var v = x
-    return ((&v) as *u32)[0]
+    unsafe {
+        var v = x
+        return ((&v) as *u32)[0]
+    }
 }
 fn take_f64(x: f64) -> u64 {
-    var v = x
-    return ((&v) as *u64)[0]
+    unsafe {
+        var v = x
+        return ((&v) as *u64)[0]
+    }
 }
 fn ret_f32() -> f32 { return 0.1 }
 fn ret_f64() -> f64 { return 0.1 }
 fn main() -> i32 {
-    // Default untyped float is f64
-    let d = 0.0075
-    var dv = d
-    if ((&dv) as *u64)[0] != 0x3f7eb851eb851eb8 { return 1 }
+    unsafe {
+        // Default untyped float is f64
+        let d = 0.0075
+        var dv = d
+        if ((&dv) as *u64)[0] != 0x3f7eb851eb851eb8 { return 1 }
 
-    // Untyped division stays f64
-    let div = 75.0 / 10000.0
-    var divv = div
-    if ((&divv) as *u64)[0] != 0x3f7eb851eb851eb8 { return 2 }
+        // Untyped division stays f64
+        let div = 75.0 / 10000.0
+        var divv = div
+        if ((&divv) as *u64)[0] != 0x3f7eb851eb851eb8 { return 2 }
 
-    // Untyped 1.0 + 1e-8 is f64 (distinct from 1.0)
-    let small = 1.0 + 1e-8
-    if small == 1.0 { return 3 }
+        // Untyped 1.0 + 1e-8 is f64 (distinct from 1.0)
+        let small = 1.0 + 1e-8
+        if small == 1.0 { return 3 }
 
-    // f32 * literal and literal * f32 stay f32 (1.0 + 1e-8 rounds to 1.0 in f32)
-    let one32: f32 = 1.0
-    let p1 = one32 * (1.0 + 1e-8)
-    let p2 = (1.0 + 1e-8) * one32
-    var p1v = p1
-    var p2v = p2
-    if ((&p1v) as *u32)[0] != 0x3f800000 { return 4 }
-    if ((&p2v) as *u32)[0] != 0x3f800000 { return 5 }
+        // f32 * literal and literal * f32 stay f32 (1.0 + 1e-8 rounds to 1.0 in f32)
+        let one32: f32 = 1.0
+        let p1 = one32 * (1.0 + 1e-8)
+        let p2 = (1.0 + 1e-8) * one32
+        var p1v = p1
+        var p2v = p2
+        if ((&p1v) as *u32)[0] != 0x3f800000 { return 4 }
+        if ((&p2v) as *u32)[0] != 0x3f800000 { return 5 }
 
-    // f32 + literal stays f32
-    let s1 = one32 + 1e-8
-    let s2 = 1e-8 + one32
-    var s1v = s1
-    var s2v = s2
-    if ((&s1v) as *u32)[0] != 0x3f800000 { return 6 }
-    if ((&s2v) as *u32)[0] != 0x3f800000 { return 7 }
+        // f32 + literal stays f32
+        let s1 = one32 + 1e-8
+        let s2 = 1e-8 + one32
+        var s1v = s1
+        var s2v = s2
+        if ((&s1v) as *u32)[0] != 0x3f800000 { return 6 }
+        if ((&s2v) as *u32)[0] != 0x3f800000 { return 7 }
 
-    // Argument and return context propagation
-    if take_f32(0.1) != 0x3dcccccd { return 8 }
-    if take_f64(0.1) != 0x3fb999999999999a { return 9 }
-    var r32 = ret_f32()
-    var r64 = ret_f64()
-    if ((&r32) as *u32)[0] != 0x3dcccccd { return 10 }
-    if ((&r64) as *u64)[0] != 0x3fb999999999999a { return 11 }
+        // Argument and return context propagation
+        if take_f32(0.1) != 0x3dcccccd { return 8 }
+        if take_f64(0.1) != 0x3fb999999999999a { return 9 }
+        var r32 = ret_f32()
+        var r64 = ret_f64()
+        if ((&r32) as *u32)[0] != 0x3dcccccd { return 10 }
+        if ((&r64) as *u64)[0] != 0x3fb999999999999a { return 11 }
 
-    // Direct cast avoids double rounding
-    var dr: f32 = f32(1.0000000596046447753906250000000000000001)
-    if ((&dr) as *u32)[0] != 0x3f800001 { return 12 }
-    var dr2: f32 = 1.0000000596046447753906250000000000000001 as f32
-    if ((&dr2) as *u32)[0] != 0x3f800001 { return 13 }
+        // Direct cast avoids double rounding
+        var dr: f32 = f32(1.0000000596046447753906250000000000000001)
+        if ((&dr) as *u32)[0] != 0x3f800001 { return 12 }
+        var dr2: f32 = 1.0000000596046447753906250000000000000001 as f32
+        if ((&dr2) as *u32)[0] != 0x3f800001 { return 13 }
 
-    return 0
+        return 0
+    }
 }
 `
 	pillPath := filepath.Join(dir, "float_typing.pill")
@@ -315,44 +321,46 @@ func TestFloatSpecialValuesNaNInfNegZero(t *testing.T) {
 
 	src := `
 fn main() -> i32 {
-    let z64: f64 = 0.0
-    let o64: f64 = 1.0
-    let nan64: f64 = z64 / z64
-    let pinf64: f64 = o64 / z64
-    let ninf64: f64 = -o64 / z64
-    var nz64: f64 = -z64
+    unsafe {
+        let z64: f64 = 0.0
+        let o64: f64 = 1.0
+        let nan64: f64 = z64 / z64
+        let pinf64: f64 = o64 / z64
+        let ninf64: f64 = -o64 / z64
+        var nz64: f64 = -z64
 
-    // IEEE-754 NaN comparisons (both setcc and branch paths)
-    if nan64 == nan64 { return 1 }
-    if nan64 == o64 { return 2 }
-    if not (nan64 != nan64) { return 3 }
-    if not (nan64 != o64) { return 4 }
-    if nan64 < o64 or nan64 <= o64 or nan64 > o64 or nan64 >= o64 { return 5 }
-    if o64 < nan64 or o64 <= nan64 or o64 > nan64 or o64 >= nan64 { return 6 }
+        // IEEE-754 NaN comparisons (both setcc and branch paths)
+        if nan64 == nan64 { return 1 }
+        if nan64 == o64 { return 2 }
+        if not (nan64 != nan64) { return 3 }
+        if not (nan64 != o64) { return 4 }
+        if nan64 < o64 or nan64 <= o64 or nan64 > o64 or nan64 >= o64 { return 5 }
+        if o64 < nan64 or o64 <= nan64 or o64 > nan64 or o64 >= nan64 { return 6 }
 
-    // Value-returning comparisons (not fused into branches)
-    let eq_nan = nan64 == nan64
-    let ne_nan = nan64 != nan64
-    if eq_nan { return 7 }
-    if not ne_nan { return 8 }
+        // Value-returning comparisons (not fused into branches)
+        let eq_nan = nan64 == nan64
+        let ne_nan = nan64 != nan64
+        if eq_nan { return 7 }
+        if not ne_nan { return 8 }
 
-    // Infinities and -0.0
-    if not (pinf64 > o64 and ninf64 < o64 and pinf64 == pinf64 and pinf64 != ninf64) { return 9 }
-    if not (nz64 == z64) { return 10 }
-    if ((&nz64) as *u64)[0] != 0x8000000000000000 { return 11 }
+        // Infinities and -0.0
+        if not (pinf64 > o64 and ninf64 < o64 and pinf64 == pinf64 and pinf64 != ninf64) { return 9 }
+        if not (nz64 == z64) { return 10 }
+        if ((&nz64) as *u64)[0] != 0x8000000000000000 { return 11 }
 
-    // f32 NaN and -0.0
-    let z32: f32 = 0.0
-    let o32: f32 = 1.0
-    let nan32: f32 = z32 / z32
-    var nz32: f32 = -z32
-    if nan32 == nan32 { return 12 }
-    if not (nan32 != nan32) { return 13 }
-    if nan32 < o32 or nan32 <= o32 or nan32 > o32 or nan32 >= o32 { return 14 }
-    if not (nz32 == z32) { return 15 }
-    if ((&nz32) as *u32)[0] != 0x80000000 { return 16 }
+        // f32 NaN and -0.0
+        let z32: f32 = 0.0
+        let o32: f32 = 1.0
+        let nan32: f32 = z32 / z32
+        var nz32: f32 = -z32
+        if nan32 == nan32 { return 12 }
+        if not (nan32 != nan32) { return 13 }
+        if nan32 < o32 or nan32 <= o32 or nan32 > o32 or nan32 >= o32 { return 14 }
+        if not (nz32 == z32) { return 15 }
+        if ((&nz32) as *u32)[0] != 0x80000000 { return 16 }
 
-    return 0
+        return 0
+    }
 }
 `
 	pillPath := filepath.Join(dir, "float_specials.pill")

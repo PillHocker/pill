@@ -2,6 +2,21 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.10] - 2026-12-26 (beta)
+
+### Added
+
+- Signature keywords `ply` (lexical algebraic effect handlers as statements and expressions, multi-effect clauses, frameless leaf handlers, entry-block vtable hoisting, and lexical direct-call devirtualization), `plow` (non-aliasing data-parallel loops vectorized without runtime alias checks), and `pea` (`pea fn` and inline `pea { ... }` blocks with transitive static `/ no_alloc` enforcement).
+- Native Linux 3-stage self-hosting bootstrap directly from Go (`bootstrap/elf.go`, `.github/scripts/bootstrap.sh`, and `linux-selfhost` GitHub Actions CI job) with zero Windows dependency.
+- Full-featured ARM64 backend (`compiler/backend/arm64.pill`, `compiler/backend/mir_arm64.pill`): `f64`/`f32` FP arithmetic/comparisons/casts, `MOP_MEMCOPY`/`MOP_MEMZERO` + 2-register struct returns, `ply` indirect `BLR` effect calls, inline `.rdata` strings, Linux & macOS ARM64 syscall trampolines, `x19`–`x28` local promotion, `x12`–`x15` temp register allocation, and 2×128-bit AArch64 NEON SIMD lowering (`PASS_VEC` enabled for ARM64), verified live on `qemu-aarch64`.
+- Real TCP + HTTP/1.1 servers on both Linux (`compiler/backend/elf.pill` socket syscalls + `stdlib/net/tcp_linux.pill` + `examples/http_server_linux.pill`) and Windows (`ws2_32.dll` Winsock2 in `stdlib/net/tcp.pill` + `examples/http_server_win.pill`), verified live over loopback TCP.
+- Zero-allocation stdlib modules: `stdlib/math/vec.pill`, `stdlib/ds/ringbuf.pill`, `stdlib/ml/kernels.pill`, `stdlib/crypto/chacha20.pill`, and `examples/ply_devirt.pill`.
+- General x86-64 backend optimizations (`compiler/backend/x64.pill`, `compiler/backend/mir_x64.pill`): in-place `cb_cast_reg`, fused `add+gep+store` and direct-`RAX` byte-array stores, unlocked dead incoming-parameter volatile GPRs for linear-scan temps, and `val_zext_sz` redundant cast elision.
+
+### Removed
+
+- Pruned early non-production prototype modules (`hot_patch.pill`, `trace_matrix.pill`, `stdlib/cluster/*`, `stdlib/gpu/device.pill`) to keep the codebase strictly auditable and production-real.
+
 ## [0.3.4] - 2026-12-26 (beta)
 
 ### Added

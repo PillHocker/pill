@@ -64,3 +64,55 @@ echo "IDENTICAL:$h3"
 		t.Fatalf("unexpected output: %s", string(out))
 	}
 }
+
+// TestGoBootstrapLinuxELF64SelfHost verifies that the Go stage-0 compiler itself
+// can bootstrap compiler/main.pill directly to a native Linux ELF64 binary (no Windows PE needed),
+// and that the resulting stage-1 binary produces byte-identical stage-2 and stage-3 Linux compilers.
+func TestGoBootstrapLinuxELF64SelfHost(t *testing.T) {
+	if _, err := exec.LookPath("wsl"); err != nil {
+		t.Skip("wsl not available")
+	}
+	root := filepath.Dir(mustGetwd(t))
+	dir := t.TempDir()
+
+	stage1 := filepath.Join(dir, "stage1_linux")
+	if err := compileFileTarget(filepath.Join(root, "compiler", "main.pill"), stage1, true); err != nil {
+		t.Fatalf("Go stage-0 CompileToELF failed: %v", err)
+	}
+
+	wslBinBytes, err := exec.Command("wsl", "wslpath", "-a", strings.ReplaceAll(stage1, "\\", "/")).Output()
+	if err != nil {
+		t.Skip("wsl not responding")
+	}
+	wslRootBytes, err := exec.Command("wsl", "wslpath", "-a", strings.ReplaceAll(root, "\\", "/")).Output()
+	if err != nil {
+		t.Skip("wsl not responding")
+	}
+	wslBin := strings.TrimSpace(string(wslBinBytes))
+	wslRoot := strings.TrimSpace(string(wslRootBytes))
+
+	script := `set -euo pipefail
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cp '` + wslBin + `' "$tmp/stage1"
+chmod +x "$tmp/stage1"
+cd '` + wslRoot + `'
+"$tmp/stage1" build compiler/main.pill -o "$tmp/stage2"
+chmod +x "$tmp/stage2"
+"$tmp/stage2" build compiler/main.pill -o "$tmp/stage3"
+chmod +x "$tmp/stage3"
+h2=$(sha256sum "$tmp/stage2" | awk '{print $1}')
+h3=$(sha256sum "$tmp/stage3" | awk '{print $1}')
+[[ "$h2" == "$h3" ]]
+echo "GO_LINUX_SELFHOST_OK:$h3"
+`
+	runCmd := exec.Command("wsl", "bash", "-s")
+	runCmd.Stdin = strings.NewReader(script)
+	out, err := runCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Go stage-0 Linux bootstrap test failed: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "GO_LINUX_SELFHOST_OK:") {
+		t.Fatalf("unexpected output: %s", string(out))
+	}
+}

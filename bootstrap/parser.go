@@ -55,6 +55,10 @@ func (p *Parser) expect(k TokenKind, what string) (Token, error) {
 }
 
 func LoadProgram(entryPath string) (*Program, error) {
+	return LoadProgramTarget(entryPath, false)
+}
+
+func LoadProgramTarget(entryPath string, targetLinux bool) (*Program, error) {
 	prog := &Program{}
 	visited := make(map[string]bool)
 	var loadFile func(path string) error
@@ -81,7 +85,11 @@ func LoadProgram(entryPath string) (*Program, error) {
 		}
 		dir := filepath.Dir(abs)
 		for _, imp := range fileProg.Imports {
-			rel := strings.ReplaceAll(imp, ".", string(filepath.Separator)) + ".pill"
+			mod := imp
+			if targetLinux && mod == "support.core" {
+				mod = "support.core_linux"
+			}
+			rel := strings.ReplaceAll(mod, ".", string(filepath.Separator)) + ".pill"
 			impPath := filepath.Join(dir, rel)
 			if err := loadFile(impPath); err != nil {
 				return fmt.Errorf("import %s: %w", imp, err)
@@ -239,6 +247,8 @@ func (p *Parser) parseStruct(isPub bool) (*StructDecl, error) {
 	}
 	var fields []FieldDecl
 	for !p.check(TokRBrace) && !p.check(TokEOF) {
+		p.match(TokPriv)
+		p.match(TokPub)
 		fname, err := p.expect(TokIdent, "field name")
 		if err != nil {
 			return nil, err
@@ -467,7 +477,7 @@ func (p *Parser) parseStmt() (Stmt, error) {
 
 func isStmtStarter(k TokenKind) bool {
 	switch k {
-	case TokLet, TokVar, TokReturn, TokBreak, TokContinue, TokWhile, TokFor:
+	case TokLet, TokVar, TokReturn, TokBreak, TokContinue, TokWhile, TokFor, TokUnsafe:
 		return true
 	}
 	return false
@@ -651,6 +661,9 @@ func (p *Parser) parsePrimary() (Expr, error) {
 	case TokMatch:
 		return p.parseMatch()
 	case TokLBrace:
+		return p.parseBlock()
+	case TokUnsafe:
+		p.advance()
 		return p.parseBlock()
 	case TokInt:
 		p.advance()

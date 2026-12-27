@@ -1,0 +1,208 @@
+// stdlib/alloc/vec_linux.pill — Growable contiguous vectors (VecI64, VecI32) for Linux x86-64/ARM64
+// Automatically selected for `import std.alloc.vec` when building with --target=linux.
+// Zero GC, zero libc; private backing fields, checked indexing, and overflow-safe mmap/munmap growth.
+
+extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8
+extern "C" fn munmap(addr: *mut u8, len: u64) -> i32
+extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
+extern "C" fn exit_group(code: i32)
+
+fn vec_panic(msg: [u8]) {
+    // SAFETY: `msg.ptr` is valid for `msg.len` readable bytes; exit_group terminates with code 101.
+    unsafe {
+        write(2, msg.ptr, msg.len)
+        exit_group(101)
+    }
+}
+
+pub struct VecI64 {
+    priv ptr: *mut i64,
+    priv len: usize,
+    priv cap: usize,
+}
+
+pub fn vec_i64_new(init_cap: usize) -> VecI64 {
+    var c = init_cap
+    if c < 8 { c = 8 }
+    if c > 0x00FFFFFFFFFFFFFF {
+        vec_panic("panic: VecI64 allocation size overflow\n")
+    }
+    // SAFETY: `c * 8` cannot overflow; anonymous private mmap returns zeroed memory or MAP_FAILED (-1).
+    let raw = unsafe { mmap(0, u64(c * 8), 3, 34, -1, 0) }
+    if (raw as usize) == 0 or i64(raw as usize) < 0 {
+        vec_panic("panic: VecI64 out of memory\n")
+    }
+    // SAFETY: `raw` is a page-aligned valid mapping of `c * 8` bytes.
+    let p = unsafe { raw as *mut i64 }
+    return VecI64 {
+        ptr: p,
+        len: 0,
+        cap: c,
+    }
+}
+
+pub fn vec_i64_len(v: let VecI64) -> usize {
+    return v.len
+}
+
+pub fn vec_i64_cap(v: let VecI64) -> usize {
+    return v.cap
+}
+
+pub fn vec_i64_push(v: inout VecI64, val: i64) {
+    if v.len >= v.cap {
+        let old_bytes = u64(v.cap * 8)
+        var ncap = v.cap * 2
+        if ncap < 8 { ncap = 8 }
+        if v.cap > 0x007FFFFFFFFFFFFF or ncap > 0x00FFFFFFFFFFFFFF {
+            vec_panic("panic: VecI64 capacity overflow\n")
+        }
+        // SAFETY: `ncap * 8` cannot overflow; copies `v.len <= v.cap < ncap` valid elements and unmaps old buffer.
+        unsafe {
+            let raw = mmap(0, u64(ncap * 8), 3, 34, -1, 0)
+            if (raw as usize) == 0 or i64(raw as usize) < 0 {
+                vec_panic("panic: VecI64 out of memory\n")
+            }
+            let np = raw as *mut i64
+            var i: usize = 0
+            while i < v.len {
+                np[i] = v.ptr[i]
+                i += 1
+            }
+            if (v.ptr as usize) != 0 and old_bytes > 0 {
+                munmap(v.ptr as *mut u8, old_bytes)
+            }
+            v.ptr = np
+            v.cap = ncap
+        }
+    }
+    // SAFETY: `v.len < v.cap` and `v.ptr` maps `v.cap` i64 elements.
+    unsafe { v.ptr[v.len] = val }
+    v.len += 1
+}
+
+pub fn vec_i64_get(v: let VecI64, idx: usize) -> i64 {
+    if idx >= v.len {
+        vec_panic("panic: VecI64 index out of bounds\n")
+    }
+    // SAFETY: `idx < v.len <= v.cap`, so `v.ptr[idx]` is in bounds.
+    return unsafe { v.ptr[idx] }
+}
+
+pub fn vec_i64_set(v: inout VecI64, idx: usize, val: i64) {
+    if idx >= v.len {
+        vec_panic("panic: VecI64 index out of bounds\n")
+    }
+    // SAFETY: `idx < v.len <= v.cap`, so `v.ptr[idx]` is in bounds and exclusively borrowed via `inout`.
+    unsafe { v.ptr[idx] = val }
+}
+
+pub fn vec_i64_clear(v: inout VecI64) {
+    v.len = 0
+}
+
+pub fn vec_i64_free(v: inout VecI64) {
+    if (v.ptr as usize) != 0 {
+        // SAFETY: `v.ptr` was mapped with size `v.cap * 8` and is nulled immediately after munmap.
+        unsafe {
+            munmap(v.ptr as *mut u8, u64(v.cap * 8))
+            v.ptr = 0 as *mut i64
+        }
+    }
+    v.len = 0
+    v.cap = 0
+}
+
+pub struct VecI32 {
+    priv ptr: *mut i32,
+    priv len: usize,
+    priv cap: usize,
+}
+
+pub fn vec_i32_new(init_cap: usize) -> VecI32 {
+    var c = init_cap
+    if c < 8 { c = 8 }
+    if c > 0x00FFFFFFFFFFFFFF {
+        vec_panic("panic: VecI32 allocation size overflow\n")
+    }
+    // SAFETY: `c * 4` cannot overflow; anonymous private mmap returns zeroed memory or MAP_FAILED (-1).
+    let raw = unsafe { mmap(0, u64(c * 4), 3, 34, -1, 0) }
+    if (raw as usize) == 0 or i64(raw as usize) < 0 {
+        vec_panic("panic: VecI32 out of memory\n")
+    }
+    // SAFETY: `raw` is a page-aligned valid mapping of `c * 4` bytes.
+    let p = unsafe { raw as *mut i32 }
+    return VecI32 {
+        ptr: p,
+        len: 0,
+        cap: c,
+    }
+}
+
+pub fn vec_i32_len(v: let VecI32) -> usize {
+    return v.len
+}
+
+pub fn vec_i32_cap(v: let VecI32) -> usize {
+    return v.cap
+}
+
+pub fn vec_i32_push(v: inout VecI32, val: i32) {
+    if v.len >= v.cap {
+        let old_bytes = u64(v.cap * 4)
+        var ncap = v.cap * 2
+        if ncap < 8 { ncap = 8 }
+        if v.cap > 0x007FFFFFFFFFFFFF or ncap > 0x00FFFFFFFFFFFFFF {
+            vec_panic("panic: VecI32 capacity overflow\n")
+        }
+        // SAFETY: `ncap * 4` cannot overflow; copies `v.len <= v.cap < ncap` valid elements and unmaps old buffer.
+        unsafe {
+            let raw = mmap(0, u64(ncap * 4), 3, 34, -1, 0)
+            if (raw as usize) == 0 or i64(raw as usize) < 0 {
+                vec_panic("panic: VecI32 out of memory\n")
+            }
+            let np = raw as *mut i32
+            var i: usize = 0
+            while i < v.len {
+                np[i] = v.ptr[i]
+                i += 1
+            }
+            if (v.ptr as usize) != 0 and old_bytes > 0 {
+                munmap(v.ptr as *mut u8, old_bytes)
+            }
+            v.ptr = np
+            v.cap = ncap
+        }
+    }
+    // SAFETY: `v.len < v.cap` and `v.ptr` maps `v.cap` i32 elements.
+    unsafe { v.ptr[v.len] = val }
+    v.len += 1
+}
+
+pub fn vec_i32_get(v: let VecI32, idx: usize) -> i32 {
+    if idx >= v.len {
+        vec_panic("panic: VecI32 index out of bounds\n")
+    }
+    // SAFETY: `idx < v.len <= v.cap`, so `v.ptr[idx]` is in bounds.
+    return unsafe { v.ptr[idx] }
+}
+
+pub fn vec_i32_set(v: inout VecI32, idx: usize, val: i32) {
+    if idx >= v.len {
+        vec_panic("panic: VecI32 index out of bounds\n")
+    }
+    // SAFETY: `idx < v.len <= v.cap`, so `v.ptr[idx]` is in bounds and exclusively borrowed via `inout`.
+    unsafe { v.ptr[idx] = val }
+}
+
+pub fn vec_i32_free(v: inout VecI32) {
+    if (v.ptr as usize) != 0 {
+        // SAFETY: `v.ptr` was mapped with size `v.cap * 4` and is nulled immediately after munmap.
+        unsafe {
+            munmap(v.ptr as *mut u8, u64(v.cap * 4))
+            v.ptr = 0 as *mut i32
+        }
+    }
+    v.len = 0
+    v.cap = 0
+}

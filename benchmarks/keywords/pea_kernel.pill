@@ -1,4 +1,4 @@
-// benchmarks/keywords/pea_kernel.pill — `pea fn` + `pea { ... }` pure / no_alloc ARX mix (20M rounds)
+// benchmarks/keywords/pea_kernel.pill — `pea fn` + `pea { ... }` zero-allocation (/ no_alloc) ARX mix (20M rounds)
 pea fn rotl64(v: u64, n: u64) -> u64 {
     return (v << n) | (v >> (64 - n))
 }

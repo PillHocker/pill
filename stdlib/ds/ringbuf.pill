@@ -1,0 +1,59 @@
+// stdlib/ds/ringbuf.pill — Zero-allocation `pea` bounded ring buffer for i64 values
+
+pub struct RingBufI64 {
+    buf: *mut i64,
+    cap: usize,
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+pub pea fn ring_new(buf: *mut i64, cap: usize) -> RingBufI64 {
+    return RingBufI64 {
+        buf: buf,
+        cap: cap,
+        head: 0,
+        tail: 0,
+        len: 0,
+    }
+}
+
+pub pea fn ring_len(rb: let RingBufI64) -> usize {
+    return rb.len
+}
+
+pub pea fn ring_is_empty(rb: let RingBufI64) -> bool {
+    return rb.len == 0
+}
+
+pub pea fn ring_is_full(rb: let RingBufI64) -> bool {
+    return rb.len >= rb.cap
+}
+
+pub pea fn ring_push(rb: inout RingBufI64, val: i64) -> bool {
+    if rb.cap == 0 or rb.len >= rb.cap {
+        return false
+    }
+    // SAFETY: `rb.tail < rb.cap` is maintained as a ring invariant and `rb.len < rb.cap` was checked above.
+    unsafe { rb.buf[rb.tail] = val }
+    rb.tail += 1
+    if rb.tail >= rb.cap {
+        rb.tail = 0
+    }
+    rb.len += 1
+    return true
+}
+
+pub pea fn ring_pop(rb: inout RingBufI64, out: inout i64) -> bool {
+    if rb.len == 0 {
+        return false
+    }
+    // SAFETY: `rb.len > 0` and `rb.head < rb.cap` is maintained as a ring invariant.
+    unsafe { out = rb.buf[rb.head] }
+    rb.head += 1
+    if rb.head >= rb.cap {
+        rb.head = 0
+    }
+    rb.len -= 1
+    return true
+}

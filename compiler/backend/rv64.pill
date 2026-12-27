@@ -30,11 +30,13 @@ pub fn rv_new() -> RvBuf {
 }
 
 pub fn rv_free(b: inout RvBuf) {
-    mem_free(b.code.ptr)
-    mem_free(b.lbl_pos.ptr as *mut u8)
-    mem_free(b.fix_off.ptr as *mut u8)
-    mem_free(b.fix_lbl.ptr as *mut u8)
-    mem_free(b.fix_kind.ptr as *mut u8)
+    unsafe {
+        mem_free(b.code.ptr)
+        mem_free(b.lbl_pos.ptr as *mut u8)
+        mem_free(b.fix_off.ptr as *mut u8)
+        mem_free(b.fix_lbl.ptr as *mut u8)
+        mem_free(b.fix_kind.ptr as *mut u8)
+    }
 }
 
 fn rv_emit(b: inout RvBuf, ins: u32) {
@@ -120,7 +122,9 @@ pub fn rv_new_label(b: inout RvBuf) -> i32 {
 }
 
 pub fn rv_bind_label(b: inout RvBuf, lbl: i32) {
-    b.lbl_pos.ptr[usize(lbl)] = i32(b.code.len)
+    unsafe {
+        b.lbl_pos.ptr[usize(lbl)] = i32(b.code.len)
+    }
 }
 
 pub fn rv_j_lbl(b: inout RvBuf, lbl: i32) {
@@ -146,27 +150,29 @@ pub fn rv_bnz_t0_lbl(b: inout RvBuf, lbl: i32) {
 }
 
 pub fn rv_patch(b: inout RvBuf) -> bool {
-    var i: usize = 0
-    while i < b.fix_off.len {
-        let off = b.fix_off.ptr[i]
-        let lbl = b.fix_lbl.ptr[i]
-        let kind = b.fix_kind.ptr[i]
-        let tgt = b.lbl_pos.ptr[usize(lbl)]
-        if tgt < 0 { return false }
-        let disp = u32(tgt - off)
-        var rd: u32 = 0
-        if kind == 1 { rd = 1 }
-        let b20 = (disp >> 20) & 1
-        let b10_1 = (disp >> 1) & 0x3FF
-        let b11 = (disp >> 11) & 1
-        let b19_12 = (disp >> 12) & 0xFF
-        let w = (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | (rd << 7) | 0x6F
-        let u = usize(off)
-        b.code.ptr[u] = u8(w & 255)
-        b.code.ptr[u + 1] = u8((w >> 8) & 255)
-        b.code.ptr[u + 2] = u8((w >> 16) & 255)
-        b.code.ptr[u + 3] = u8((w >> 24) & 255)
-        i += 1
+    unsafe {
+        var i: usize = 0
+        while i < b.fix_off.len {
+            let off = b.fix_off.ptr[i]
+            let lbl = b.fix_lbl.ptr[i]
+            let kind = b.fix_kind.ptr[i]
+            let tgt = b.lbl_pos.ptr[usize(lbl)]
+            if tgt < 0 { return false }
+            let disp = u32(tgt - off)
+            var rd: u32 = 0
+            if kind == 1 { rd = 1 }
+            let b20 = (disp >> 20) & 1
+            let b10_1 = (disp >> 1) & 0x3FF
+            let b11 = (disp >> 11) & 1
+            let b19_12 = (disp >> 12) & 0xFF
+            let w = (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | (rd << 7) | 0x6F
+            let u = usize(off)
+            b.code.ptr[u] = u8(w & 255)
+            b.code.ptr[u + 1] = u8((w >> 8) & 255)
+            b.code.ptr[u + 2] = u8((w >> 16) & 255)
+            b.code.ptr[u + 3] = u8((w >> 24) & 255)
+            i += 1
+        }
+        return true
     }
-    return true
 }

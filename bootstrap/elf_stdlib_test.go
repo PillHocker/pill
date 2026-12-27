@@ -26,19 +26,21 @@ fn fib(n: i64) -> i64 {
 }
 
 fn main() -> i32 {
-    let msg = "hello linux elf64\n"
-    let _w = write(1, msg.ptr, msg.len)
-    var x: i64 = 0xFF
-    x &= 0x0F
-    x |= 0x20
-    x ^= 0x05
-    // 15 | 32 = 47; 47 ^ 5 = 42
-    var y = fib(10) // 55
-    y %= 100
-    if x == 42 and y == 55 {
-        return 42
+    unsafe {
+        let msg = "hello linux elf64\n"
+        let _w = write(1, msg.ptr, msg.len)
+        var x: i64 = 0xFF
+        x &= 0x0F
+        x |= 0x20
+        x ^= 0x05
+        // 15 | 32 = 47; 47 ^ 5 = 42
+        var y = fib(10) // 55
+        y %= 100
+        if x == 42 and y == 55 {
+            return 42
+        }
+        return 1
     }
-    return 1
 }
 `
 	srcPath := filepath.Join(dir, "linux_hello.pill")
@@ -116,58 +118,60 @@ import std.core.sort
 import std.alloc.hashmap
 
 fn main() -> i32 {
-    var score: i32 = 0
-    // str utilities
-    if str_eq(str_trim("  pill lang\r\n"), "pill lang") { score += 1 }
-    if str_starts_with("hello.pill", "hello") and str_ends_with("hello.pill", ".pill") { score += 2 }
-    if str_contains("alpha beta gamma", "beta") and str_find_byte("abc", b'b') == 1 { score += 4 }
-    if str_parse_i64("  -12345 ") == -12345 { score += 8 }
-    let buf = HeapAlloc(GetProcessHeap(), 8, 32)
-    let n = str_format_i64(-9876, buf, 32)
-    if str_eq(make_slice(buf, n), "-9876") { score += 16 }
-    HeapFree(GetProcessHeap(), 0, buf)
+    unsafe {
+        var score: i32 = 0
+        // str utilities
+        if str_eq(str_trim("  pill lang\r\n"), "pill lang") { score += 1 }
+        if str_starts_with("hello.pill", "hello") and str_ends_with("hello.pill", ".pill") { score += 2 }
+        if str_contains("alpha beta gamma", "beta") and str_find_byte("abc", b'b') == 1 { score += 4 }
+        if str_parse_i64("  -12345 ") == -12345 { score += 8 }
+        let buf = HeapAlloc(GetProcessHeap(), 8, 32)
+        let n = str_format_i64(-9876, buf, 32)
+        if str_eq(make_slice(buf, n), "-9876") { score += 16 }
+        HeapFree(GetProcessHeap(), 0, buf)
 
-    // math utilities
-    if gcd_i64(48, 18) == 6 and pow_i64(3, 5) == 243 and clamp_i64(99, 0, 10) == 10 { score += 32 }
-    if is_pow2_usize(64) and next_pow2_usize(19) == 32 and abs_f64(-3.5) == 3.5 { score += 64 }
+        // math utilities
+        if gcd_i64(48, 18) == 6 and pow_i64(3, 5) == 243 and clamp_i64(99, 0, 10) == 10 { score += 32 }
+        if is_pow2_usize(64) and next_pow2_usize(19) == 32 and abs_f64(-3.5) == 3.5 { score += 64 }
 
-    // hashmap + compound bitwise/mod assignments
-    var hm = map_i64_new(8)
-    var k: i64 = 0
-    while k < 30 {
-        map_i64_set(inout hm, k * 7, k * 11)
-        k += 1
+        // hashmap + compound bitwise/mod assignments
+        var hm = map_i64_new(8)
+        var k: i64 = 0
+        while k < 30 {
+            map_i64_set(inout hm, k * 7, k * 11)
+            k += 1
+        }
+        var ok_map = map_i64_get(hm, 14, -1) == 22 and map_i64_get(hm, 203, -1) == 319 and hm.len == 30
+        ok_map = ok_map and map_i64_remove(inout hm, 14) and not map_i64_contains(hm, 14) and hm.len == 29
+        map_i64_free(inout hm)
+        if ok_map { score += 128 }
+
+        // sort & binary_search
+        let arr = HeapAlloc(GetProcessHeap(), 8, 24 * 8) as *mut i64
+        var si: usize = 0
+        while si < 24 {
+            arr[si] = i64((si * 17 + 13) % 24) - 10
+            si += 1
+        }
+        sort_i64(arr, 24)
+        var ok_sort = is_sorted_i64(arr, 24) and arr[0] == -10 and arr[23] == 13
+        ok_sort = ok_sort and binary_search_i64(arr, 24, 5) == 15
+        reverse_i64(arr, 24)
+        ok_sort = ok_sort and arr[0] == 13 and arr[23] == -10
+        HeapFree(GetProcessHeap(), 0, arr as *mut u8)
+        if ok_sort { score += 256 }
+
+        var b: i64 = 0xFF
+        b &= 0x3C
+        b |= 0x03
+        b ^= 0x0F
+        b %= 100
+        // 0x3C = 60; 60|3=63; 63^15=48; 48%100=48
+        if b == 48 and score == 511 {
+            return 0
+        }
+        return score
     }
-    var ok_map = map_i64_get(hm, 14, -1) == 22 and map_i64_get(hm, 203, -1) == 319 and hm.len == 30
-    ok_map = ok_map and map_i64_remove(inout hm, 14) and not map_i64_contains(hm, 14) and hm.len == 29
-    map_i64_free(inout hm)
-    if ok_map { score += 128 }
-
-    // sort & binary_search
-    let arr = HeapAlloc(GetProcessHeap(), 8, 24 * 8) as *mut i64
-    var si: usize = 0
-    while si < 24 {
-        arr[si] = i64((si * 17 + 13) % 24) - 10
-        si += 1
-    }
-    sort_i64(arr, 24)
-    var ok_sort = is_sorted_i64(arr, 24) and arr[0] == -10 and arr[23] == 13
-    ok_sort = ok_sort and binary_search_i64(arr, 24, 5) == 15
-    reverse_i64(arr, 24)
-    ok_sort = ok_sort and arr[0] == 13 and arr[23] == -10
-    HeapFree(GetProcessHeap(), 0, arr as *mut u8)
-    if ok_sort { score += 256 }
-
-    var b: i64 = 0xFF
-    b &= 0x3C
-    b |= 0x03
-    b ^= 0x0F
-    b %= 100
-    // 0x3C = 60; 60|3=63; 63^15=48; 48%100=48
-    if b == 48 and score == 511 {
-        return 0
-    }
-    return score
 }
 `
 	srcPath := filepath.Join(dir, "stdlib_test.pill")
