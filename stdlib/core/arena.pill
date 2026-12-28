@@ -1,23 +1,39 @@
 // stdlib/core/arena.pill — Zero-GC bump Arena & generational Handle[T]
-// Solves graph/DOM/ECS ownership cleanly under Mutable Value Semantics:
-//   - O(1) allocation & O(1) reset
-//   - Generational handles catch use-after-free statically/dynamically without lifetimes
+// Private backing fields, overflow-checked alignment/allocation, and affine destruction.
 
-extern "C" fn GetProcessHeap() -> i64
-extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
-extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
+import std.core.alloc
+
+extern "C" fn GetStdHandle(nStdHandle: i32) -> i64
+extern "C" fn WriteFile(hFile: i64, lpBuffer: *u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *mut u32, lpOverlapped: *mut u8) -> i32
+extern "C" fn ExitProcess(uExitCode: u32)
+
+fn arena_panic(msg: [u8]) {
+    // SAFETY: `msg.ptr` is valid for `msg.len` readable bytes; ExitProcess terminates with code 101.
+    unsafe {
+        let h = GetStdHandle(-12)
+        var written: u32 = 0
+        WriteFile(h, msg.ptr, u32(msg.len), &written, 0 as *mut u8)
+        ExitProcess(101)
+    }
+}
 
 pub struct Arena {
-    base: *mut u8,
-    offset: usize,
-    cap: usize,
+    priv base: *mut u8,
+    priv offset: usize,
+    priv cap: usize,
 }
 
 pub fn arena_new(capacity: usize) -> Arena {
     var cap = capacity
     if cap < 64 { cap = 64 }
+    if cap > 0x7FFFFFFFFFFFFFFF {
+        arena_panic("panic: Arena allocation size overflow\n")
+    }
     // SAFETY: allocates `cap` zeroed bytes from the Win32 process heap.
-    let base = unsafe { HeapAlloc(GetProcessHeap(), 8, u64(cap)) }
+    let base = pill_alloc_zeroed(cap, 8)
+    if (base as usize) == 0 {
+        arena_panic("panic: Arena out of memory\n")
+    }
     return Arena {
         base: base,
         offset: 0,
@@ -25,12 +41,26 @@ pub fn arena_new(capacity: usize) -> Arena {
     }
 }
 
+pub fn arena_used(a: let Arena) -> usize {
+    return a.offset
+}
+
+pub fn arena_cap(a: let Arena) -> usize {
+    return a.cap
+}
+
 pub fn arena_alloc_aligned(a: inout Arena, size: usize, align: usize) -> *mut u8 {
-    var mask: usize = 0
-    if align > 1 { mask = align - 1 }
+    if align == 0 or (align & (align - 1)) != 0 or (a.base as usize) == 0 {
+        // SAFETY: null pointer sentinel signals invalid alignment or uninitialized arena.
+        return unsafe { 0 as *mut u8 }
+    }
+    let mask = align - 1
+    if a.offset > usize(0) - mask {
+        return unsafe { 0 as *mut u8 }
+    }
     let aligned = (a.offset + mask) & (usize(0) - align)
-    if aligned + size > a.cap {
-        // SAFETY: null pointer sentinel signals allocation failure to caller.
+    if aligned < a.offset or aligned > a.cap or size > a.cap - aligned {
+        // SAFETY: null pointer sentinel signals allocation failure without integer wrap-around.
         return unsafe { 0 as *mut u8 }
     }
     // SAFETY: `aligned + size <= a.cap`, so `a.base + aligned` lies within the arena buffer.
@@ -43,16 +73,14 @@ pub fn arena_reset(a: inout Arena) {
     a.offset = 0
 }
 
-pub fn arena_destroy(a: inout Arena) {
+@drop
+pub fn arena_destroy(a: sink Arena) {
     if (a.base as usize) != 0 {
-        // SAFETY: `a.base` was allocated by `HeapAlloc` and is nulled immediately after free.
+        // SAFETY: `a.base` was allocated with `(a.cap, 8)`; `sink` ownership prevents double-free/UAF.
         unsafe {
-            HeapFree(GetProcessHeap(), 0, a.base)
-            a.base = 0 as *mut u8
+            pill_alloc_free(a.base, a.cap, 8)
         }
     }
-    a.offset = 0
-    a.cap = 0
 }
 
 // Generational handle (64-bit value: 32-bit slot index + 32-bit generation)
@@ -69,22 +97,32 @@ pub struct SlotEntryI64 {
 }
 
 pub struct HandlePoolI64 {
-    slots: *mut SlotEntryI64,
-    len: usize,
-    cap: usize,
+    priv slots: *mut SlotEntryI64,
+    priv len: usize,
+    priv cap: usize,
 }
 
 pub fn pool_i64_new(cap: usize) -> HandlePoolI64 {
     var c = cap
     if c < 16 { c = 16 }
+    if c > 0x07FFFFFFFFFFFFFF {
+        arena_panic("panic: HandlePoolI64 allocation size overflow\n")
+    }
     // sizeof(SlotEntryI64) = 16 bytes
-    // SAFETY: allocates `c` zeroed 16-byte `SlotEntryI64` slots from the process heap.
-    let slots = unsafe { HeapAlloc(GetProcessHeap(), 8, u64(c * 16)) as *mut SlotEntryI64 }
+    // SAFETY: `c * 16` cannot overflow; allocates `c` zeroed 16-byte `SlotEntryI64` slots.
+    let slots = unsafe { pill_alloc_zeroed(c * 16, 8) as *mut SlotEntryI64 }
+    if (slots as usize) == 0 {
+        arena_panic("panic: HandlePoolI64 out of memory\n")
+    }
     return HandlePoolI64 {
         slots: slots,
         len: 0,
         cap: c,
     }
+}
+
+pub fn pool_i64_len(p: let HandlePoolI64) -> usize {
+    return p.len
 }
 
 pub fn pool_i64_insert(p: inout HandlePoolI64, val: i64) -> Handle {
@@ -136,14 +174,12 @@ pub fn pool_i64_remove(p: inout HandlePoolI64, h: Handle) -> bool {
     return true
 }
 
-pub fn pool_i64_destroy(p: inout HandlePoolI64) {
+@drop
+pub fn pool_i64_destroy(p: sink HandlePoolI64) {
     if (p.slots as usize) != 0 {
-        // SAFETY: `p.slots` was allocated by `HeapAlloc` and is nulled immediately after free.
+        // SAFETY: `p.slots` was allocated with `(p.cap * 16, 8)`; `sink` ownership prevents double-free/UAF.
         unsafe {
-            HeapFree(GetProcessHeap(), 0, p.slots as *mut u8)
-            p.slots = 0 as *mut SlotEntryI64
+            pill_alloc_free(p.slots as *mut u8, p.cap * 16, 8)
         }
     }
-    p.len = 0
-    p.cap = 0
 }

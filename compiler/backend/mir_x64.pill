@@ -100,7 +100,7 @@ fn mx_ty_size(env: let TypeEnv, tid: i32) -> i32 {
     unsafe {
         if tid < 0 or usize(tid) >= env.types_len { return 8 }
         let k = env.types[usize(tid)].kind
-        if k == TY_STRUCT() or k == TY_ENUM() or k == TY_SLICE() { return 8 }
+        if k == TY_STRUCT() or k == TY_ENUM() or k == TY_SLICE() or k == TY_ARRAY() { return 8 }
         let s = env.types[usize(tid)].size
         if s < 1 { return 8 }
         return s
@@ -215,11 +215,25 @@ fn mx_is_noop_cast(env: let TypeEnv, ins: let MirInst) -> bool {
 }
 
 fn mx_copy_mem(cb: inout CodeBuf, dst: i32, src: i32, n: i32) {
+    if n <= 0 { return }
     var off: i32 = 0
-    while n - off >= 8 {
-        cb_load(inout cb, REG_R10(), src, off, 8, false)
-        cb_store(inout cb, dst, off, REG_R10(), 8)
-        off += 8
+    if n > 64 {
+        let n8 = (n / 8) * 8
+        let lbl_loop = cb_new_label(inout cb)
+        cb_mov_ri64(inout cb, REG_R11(), 0)
+        cb_bind_label(inout cb, lbl_loop)
+        cb_load_sib_s(inout cb, REG_R10(), src, REG_R11(), 0, 0, 8, false)
+        cb_store_sib_s(inout cb, dst, REG_R11(), 0, 0, REG_R10(), 8)
+        cb_add_ri(inout cb, REG_R11(), 8)
+        cb_cmp_ri(inout cb, REG_R11(), n8)
+        cb_jcc(inout cb, CC_B(), lbl_loop)
+        off = n8
+    } else {
+        while n - off >= 8 {
+            cb_load(inout cb, REG_R10(), src, off, 8, false)
+            cb_store(inout cb, dst, off, REG_R10(), 8)
+            off += 8
+        }
     }
     while n - off >= 4 {
         cb_load(inout cb, REG_R10(), src, off, 4, false)
@@ -238,11 +252,24 @@ fn mx_copy_mem(cb: inout CodeBuf, dst: i32, src: i32, n: i32) {
 }
 
 fn mx_zero_mem(cb: inout CodeBuf, dst: i32, n: i32) {
+    if n <= 0 { return }
     cb_mov_ri64(inout cb, REG_R10(), 0)
     var off: i32 = 0
-    while n - off >= 8 {
-        cb_store(inout cb, dst, off, REG_R10(), 8)
-        off += 8
+    if n > 64 {
+        let n8 = (n / 8) * 8
+        let lbl_loop = cb_new_label(inout cb)
+        cb_mov_ri64(inout cb, REG_R11(), 0)
+        cb_bind_label(inout cb, lbl_loop)
+        cb_store_sib_s(inout cb, dst, REG_R11(), 0, 0, REG_R10(), 8)
+        cb_add_ri(inout cb, REG_R11(), 8)
+        cb_cmp_ri(inout cb, REG_R11(), n8)
+        cb_jcc(inout cb, CC_B(), lbl_loop)
+        off = n8
+    } else {
+        while n - off >= 8 {
+            cb_store(inout cb, dst, off, REG_R10(), 8)
+            off += 8
+        }
     }
     while off < n {
         cb_store(inout cb, dst, off, REG_R10(), 1)
@@ -4893,8 +4920,10 @@ fn mx_emit_func(
         let saved_regs = i32(fa.used_regs.len)
         let saved_xmms = i32(fa.used_xmms.len)
 
-        // Estimate worst-case stack frame size to decide if Windows stack probing (__chkstk) is needed
-        var est_stack: i32 = mx_align_up(saved_regs * 8, 16) + saved_xmms * 16 + (fa.num_spill + fa.num_xmm_spill + fa.num_promo_stack) * 8 + 64
+        // Estimate worst-case stack frame size to decide if descending stack probing (__chkstk) is needed
+        var est_xmm_ssz: i32 = 8
+        if fa.has_vec_inst { est_xmm_ssz = 32 }
+        var est_stack: i32 = mx_align_up(saved_regs * 8, 16) + saved_xmms * 16 + fa.num_spill * 8 + (fa.num_xmm_spill + fa.num_promo_stack) * est_xmm_ssz + 64
         var has_unpromo_alloca = false
         var has_calls = false
         var max_out_pre: i32 = 0
@@ -4938,7 +4967,8 @@ fn mx_emit_func(
             }
             ebi += 1
         }
-        let use_chkstk = not is_linux and est_stack >= 4096
+        est_stack += max_out_pre * 8 + 64
+        let use_chkstk = chkstk_lbl >= 0 and est_stack >= 4096
         let no_locals = not use_chkstk and saved_xmms == 0 and fa.num_spill == 0 and fa.num_xmm_spill == 0 and fa.num_promo_stack == 0 and not has_unpromo_alloca and (not has_calls or (is_linux and max_out_stack_pre == 0))
         // Nothing is addressed through RBP: skip the frame. RBP is still pushed if calls need the 8-byte padding.
         let omit_rbp = no_locals and not fa.has_stack_params
@@ -6856,6 +6886,29 @@ fn mx_emit_avx2_startup_check(cb: inout CodeBuf, rdata: inout ByteBuf, imp: inou
     cb_pop(inout cb, REG_RBX())
 }
 
+// Signal-safe descending 4 KB stack-probe helper (__chkstk) for frames >= 4096 bytes.
+// Input: RAX = frame_sz. Clobbers ONLY RAX, R10, R11 (preserves all Win64 & SysV arg regs and callee-saved GPRs).
+fn mx_emit_chkstk(cb: inout CodeBuf) -> i32 {
+    let chkstk_lbl = cb_new_label(inout cb)
+    let probe_loop = cb_new_label(inout cb)
+    let probe_done = cb_new_label(inout cb)
+    cb_bind_label(inout cb, chkstk_lbl)
+    cb_pop(inout cb, REG_R11())
+    cb_mov_rr(inout cb, REG_R10(), REG_RSP())
+    cb_sub_rr(inout cb, REG_R10(), REG_RAX())
+    cb_bind_label(inout cb, probe_loop)
+    cb_sub_rsp_imm(inout cb, 4096)
+    cb_cmp_rr(inout cb, REG_RSP(), REG_R10())
+    cb_jcc(inout cb, CC_BE(), probe_done)
+    cb_load(inout cb, REG_RAX(), REG_RSP(), 0, 8, false)
+    cb_jmp(inout cb, probe_loop)
+    cb_bind_label(inout cb, probe_done)
+    cb_mov_rr(inout cb, REG_RSP(), REG_R10())
+    cb_load(inout cb, REG_RAX(), REG_RSP(), 0, 8, false)
+    cb_emit3(inout cb, x64_rex(0, 0, 0, 1), 0xFF, x64_modrm(3, 4, REG_R11()))
+    return chkstk_lbl
+}
+
 pub fn backend_compile_mir_pe(
     m: let MirModule,
     env: let TypeEnv,
@@ -6903,24 +6956,7 @@ pub fn backend_compile_mir_pe(
         cb_mov_rr(inout cb, REG_RCX(), REG_RAX())
         cb_call_iat(inout cb, pe_imp_add(inout imp, "kernel32.dll", "ExitProcess"))
 
-        // Shared Windows x64 stack-probe helper (__chkstk) for frames >= 4096 bytes.
-        // Input: RAX = frame_sz. Preserves RCX, RDX, R8, R9 and all callee-saved GPRs.
-        let chkstk_lbl = cb_new_label(inout cb)
-        let probe_loop = cb_new_label(inout cb)
-        let probe_done = cb_new_label(inout cb)
-        cb_bind_label(inout cb, chkstk_lbl)
-        cb_pop(inout cb, REG_R11())
-        cb_mov_rr(inout cb, REG_R10(), REG_RSP())
-        cb_sub_rr(inout cb, REG_RSP(), REG_RAX())
-        cb_bind_label(inout cb, probe_loop)
-        cb_sub_ri(inout cb, REG_R10(), 4096)
-        cb_cmp_rr(inout cb, REG_R10(), REG_RSP())
-        cb_jcc(inout cb, CC_BE(), probe_done)
-        cb_load(inout cb, REG_RAX(), REG_R10(), 0, 8, false)
-        cb_jmp(inout cb, probe_loop)
-        cb_bind_label(inout cb, probe_done)
-        cb_load(inout cb, REG_RAX(), REG_RSP(), 0, 8, false)
-        cb_emit3(inout cb, x64_rex(0, 0, 0, 1), 0xFF, x64_modrm(3, 4, REG_R11()))
+        let chkstk_lbl = mx_emit_chkstk(inout cb)
 
         var panic_bounds_lbl: i32 = -1
         var panic_div_lbl: i32 = -1
@@ -7020,6 +7056,7 @@ pub fn backend_compile_mir_elf_debug(
             fi += 1
         }
 
+        let chkstk_lbl = mx_emit_chkstk(inout cb)
         var panic_bounds_lbl: i32 = -1
         var panic_div_lbl: i32 = -1
         mx_emit_panic_helpers(inout cb, inout rdata, inout imp, true, inout panic_bounds_lbl, inout panic_div_lbl)
@@ -7042,7 +7079,7 @@ pub fn backend_compile_mir_elf_debug(
                 intpool_push(inout dbg_pcs, fn_pc)
                 intpool_push(inout dbg_lines, ln)
             }
-            mx_emit_func(inout cb, m, env, i32(mi), fn_lbls, mir_fn_lbls, -1, panic_bounds_lbl, panic_div_lbl, inout imp, inout cp, inout rdata, true)
+            mx_emit_func(inout cb, m, env, i32(mi), fn_lbls, mir_fn_lbls, chkstk_lbl, panic_bounds_lbl, panic_div_lbl, inout imp, inout cp, inout rdata, true)
             mi += 1
         }
         pe_imp_free(inout imp)
@@ -7052,7 +7089,7 @@ pub fn backend_compile_mir_elf_debug(
 
         var ok = false
         if emit_debug {
-            let dbg_line = dwarf_encode_debug_line(entry_file, 0x400000, 0x1000, u64(cb.bytes.len), dbg_pcs, dbg_lines)
+            let dbg_line = dwarf_encode_debug_line(entry_file, 0, 0x1000, u64(cb.bytes.len), dbg_pcs, dbg_lines)
             ok = elf_write_exe_ex(out_path, inout cb, rdata, 0x3E, dbg_line, dbg_names, dbg_pcs)
             mem_free(dbg_line.ptr)
         } else {

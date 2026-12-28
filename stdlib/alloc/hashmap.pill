@@ -1,8 +1,20 @@
-// stdlib/alloc/hashmap.pill — Open-addressing hash map (i64 -> i64) with explicit cleanup
+// stdlib/alloc/hashmap.pill — Open-addressing hash map (i64 -> i64) with private fields, overflow checks, and affine free
 
-extern "C" fn GetProcessHeap() -> i64
-extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
-extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
+import std.core.alloc
+
+extern "C" fn GetStdHandle(nStdHandle: i32) -> i64
+extern "C" fn WriteFile(hFile: i64, lpBuffer: *u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *mut u32, lpOverlapped: *mut u8) -> i32
+extern "C" fn ExitProcess(uExitCode: u32)
+
+fn map_panic(msg: [u8]) {
+    // SAFETY: `msg.ptr` is valid for `msg.len` readable bytes; ExitProcess terminates with code 101.
+    unsafe {
+        let h = GetStdHandle(-12)
+        var written: u32 = 0
+        WriteFile(h, msg.ptr, u32(msg.len), &written, 0 as *mut u8)
+        ExitProcess(101)
+    }
+}
 
 // state: 0 = empty, 1 = occupied, 2 = tombstone
 pub struct MapEntryI64 {
@@ -12,9 +24,9 @@ pub struct MapEntryI64 {
 }
 
 pub struct HashMapI64 {
-    entries: *mut MapEntryI64,
-    len: usize,
-    cap: usize,
+    priv entries: *mut MapEntryI64,
+    priv len: usize,
+    priv cap: usize,
 }
 
 fn map_hash_i64(key: i64) -> usize {
@@ -26,11 +38,20 @@ fn map_hash_i64(key: i64) -> usize {
 }
 
 pub fn map_i64_new(init_cap: usize) -> HashMapI64 {
+    if init_cap > 0x0200000000000000 {
+        map_panic("panic: HashMapI64 allocation size overflow\n")
+    }
     var c: usize = 16
     while c < init_cap { c = c << 1 }
+    if c > 0x0200000000000000 {
+        map_panic("panic: HashMapI64 allocation size overflow\n")
+    }
     // sizeof(MapEntryI64) = 24 bytes
-    // SAFETY: allocates `c` zeroed 24-byte `MapEntryI64` slots from the process heap.
-    let entries = unsafe { HeapAlloc(GetProcessHeap(), 8, u64(c * 24)) as *mut MapEntryI64 }
+    // SAFETY: `c * 24` cannot overflow; allocates `c` zeroed 24-byte `MapEntryI64` slots.
+    let entries = unsafe { pill_alloc_zeroed(c * 24, 8) as *mut MapEntryI64 }
+    if (entries as usize) == 0 {
+        map_panic("panic: HashMapI64 out of memory\n")
+    }
     return HashMapI64 {
         entries: entries,
         len: 0,
@@ -38,13 +59,23 @@ pub fn map_i64_new(init_cap: usize) -> HashMapI64 {
     }
 }
 
+pub fn map_i64_len(m: let HashMapI64) -> usize {
+    return m.len
+}
+
 fn map_i64_grow(m: inout HashMapI64) {
     let old_ptr = m.entries
     let old_cap = m.cap
+    if old_cap == 0 or old_cap > 0x0100000000000000 {
+        map_panic("panic: HashMapI64 capacity overflow\n")
+    }
     let new_cap = old_cap << 1
-    // SAFETY: allocates `new_cap` zeroed entries, rehashes all `old_cap` slots with power-of-two mask, and frees `old_ptr`.
+    // SAFETY: `new_cap * 24` cannot overflow; rehashes all `old_cap` slots with power-of-two mask and frees `old_ptr`.
     unsafe {
-        let new_ptr = HeapAlloc(GetProcessHeap(), 8, u64(new_cap * 24)) as *mut MapEntryI64
+        let new_ptr = pill_alloc_zeroed(new_cap * 24, 8) as *mut MapEntryI64
+        if (new_ptr as usize) == 0 {
+            map_panic("panic: HashMapI64 out of memory\n")
+        }
         let mask = new_cap - 1
         var i: usize = 0
         while i < old_cap {
@@ -58,13 +89,16 @@ fn map_i64_grow(m: inout HashMapI64) {
             }
             i += 1
         }
-        HeapFree(GetProcessHeap(), 0, old_ptr as *mut u8)
+        pill_alloc_free(old_ptr as *mut u8, old_cap * 24, 8)
         m.entries = new_ptr
     }
     m.cap = new_cap
 }
 
 pub fn map_i64_set(m: inout HashMapI64, key: i64, val: i64) {
+    if m.cap == 0 or (m.entries as usize) == 0 {
+        map_panic("panic: HashMapI64 uninitialized\n")
+    }
     if (m.len + 1) * 10 >= m.cap * 7 {
         map_i64_grow(inout m)
     }
@@ -72,7 +106,7 @@ pub fn map_i64_set(m: inout HashMapI64, key: i64, val: i64) {
     var idx = map_hash_i64(key) & mask
     var first_tomb: i64 = -1
     var step: usize = 0
-    // SAFETY: `m.cap` is a power of two, so `idx & mask` and `target` are always `< m.cap`.
+    // SAFETY: `m.cap` is a non-zero power of two, so `idx & mask` and `target` are always `< m.cap`.
     unsafe {
         while step < m.cap {
             let st = m.entries[idx].state
@@ -97,6 +131,9 @@ pub fn map_i64_set(m: inout HashMapI64, key: i64, val: i64) {
 }
 
 pub fn map_i64_contains(m: let HashMapI64, key: i64) -> bool {
+    if m.cap == 0 or (m.entries as usize) == 0 {
+        return false
+    }
     let mask = m.cap - 1
     var idx = map_hash_i64(key) & mask
     var step: usize = 0
@@ -114,6 +151,9 @@ pub fn map_i64_contains(m: let HashMapI64, key: i64) -> bool {
 }
 
 pub fn map_i64_get(m: let HashMapI64, key: i64, fallback: i64) -> i64 {
+    if m.cap == 0 or (m.entries as usize) == 0 {
+        return fallback
+    }
     let mask = m.cap - 1
     var idx = map_hash_i64(key) & mask
     var step: usize = 0
@@ -131,6 +171,9 @@ pub fn map_i64_get(m: let HashMapI64, key: i64, fallback: i64) -> i64 {
 }
 
 pub fn map_i64_remove(m: inout HashMapI64, key: i64) -> bool {
+    if m.cap == 0 or (m.entries as usize) == 0 {
+        return false
+    }
     let mask = m.cap - 1
     var idx = map_hash_i64(key) & mask
     var step: usize = 0
@@ -151,14 +194,12 @@ pub fn map_i64_remove(m: inout HashMapI64, key: i64) -> bool {
     return false
 }
 
-pub fn map_i64_free(m: inout HashMapI64) {
+@drop
+pub fn map_i64_free(m: sink HashMapI64) {
     if (m.entries as usize) != 0 {
-        // SAFETY: `m.entries` was allocated by `HeapAlloc` and is nulled immediately after free.
+        // SAFETY: `m.entries` was allocated with `(m.cap * 24, 8)`; `sink` ownership prevents double-free/UAF.
         unsafe {
-            HeapFree(GetProcessHeap(), 0, m.entries as *mut u8)
-            m.entries = 0 as *mut MapEntryI64
+            pill_alloc_free(m.entries as *mut u8, m.cap * 24, 8)
         }
     }
-    m.len = 0
-    m.cap = 0
 }

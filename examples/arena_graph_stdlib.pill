@@ -56,8 +56,8 @@ fn main() -> i32 {
         }
 
         let ok_val = pool_i64_get(pool, h2) + pool_i64_get(pool, h3) + fma_sum // 100 + 77 + 40 = 217
-        pool_i64_destroy(inout pool)
-        arena_destroy(inout arena)
+        pool_i64_destroy(sink pool)
+        arena_destroy(sink arena)
         return i32(ok_val)
     }
 }

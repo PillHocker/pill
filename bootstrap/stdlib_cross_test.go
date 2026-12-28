@@ -42,13 +42,13 @@ fn main() -> i32 {
 
     let text = fmt_slice(f)
     if not fs_write_file("` + outPath + `", text) { return 3 }
-    fs_free_bytes(tmp)
+    fs_free_bytes(sink tmp)
 
     if not fs_exists("` + outPath + `") { return 4 }
     let rd = fs_read_file("` + outPath + `")
     if not rd.ok { return 5 }
     println(rd.data)
-    fs_free_bytes(rd)
+    fs_free_bytes(sink rd)
     return 0
 }
 `

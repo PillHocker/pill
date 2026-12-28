@@ -58,8 +58,8 @@ fn main() -> i32 {
 	print_u64_digits(18446744073709551615)
 	print(" ")
 	println_bool(vec_i64_len(a) == vec_i32_len(b))
-	vec_i64_free(inout a)
-	vec_i32_free(inout b)
+	vec_i64_free(sink a)
+	vec_i32_free(sink b)
 	return 0
 }
 `), 0644); err != nil {

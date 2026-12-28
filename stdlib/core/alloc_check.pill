@@ -1,0 +1,53 @@
+// stdlib/core/alloc_check.pill — Windows `--check-memory` guard-page allocator
+// Wraps every allocation in PAGE_NOACCESS leading/trailing 4 KB guard pages,
+// right-aligns the buffer against the trailing guard page to trap 1-byte overflows,
+// and marks freed pages PAGE_NOACCESS forever (quarantine) to trap use-after-free.
+
+extern "C" fn VirtualAlloc(lpAddress: i64, dwSize: u64, flAllocationType: u32, flProtect: u32) -> *mut u8
+extern "C" fn VirtualProtect(lpAddress: *mut u8, dwSize: u64, flNewProtect: u32, lpflOldProtect: *mut u32) -> i32
+
+pub fn pill_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
+    var req = size
+    if req == 0 { req = 1 }
+    var al = align
+    if al == 0 or (al & (al - 1)) != 0 { al = 1 }
+    if al > 4096 { al = 4096 }
+    if req > 0x7FFFFFFFFFFFC000 {
+        // SAFETY: null pointer sentinel signals overflow to caller.
+        return unsafe { 0 as *mut u8 }
+    }
+    let aligned_sz = (req + (al - 1)) & (usize(0) - al)
+    let payload_pages = (aligned_sz + 4095) & (usize(0) - 4096)
+    let total = 4096 + payload_pages + 4096
+    // SAFETY: reserves and commits zeroed RW pages flanked by two 4 KB PAGE_NOACCESS guard pages.
+    unsafe {
+        // MEM_COMMIT (0x1000) | MEM_RESERVE (0x2000) = 0x3000; PAGE_READWRITE = 0x04; PAGE_NOACCESS = 0x01
+        let base = VirtualAlloc(0, u64(total), 0x3000, 0x04)
+        if (base as usize) == 0 {
+            return 0 as *mut u8
+        }
+        var old_prot: u32 = 0
+        VirtualProtect(base, 4096, 1, &old_prot)
+        let tail_guard = ((base as usize) + 4096 + payload_pages) as *mut u8
+        VirtualProtect(tail_guard, 4096, 1, &old_prot)
+        return ((base as usize) + 4096 + payload_pages - aligned_sz) as *mut u8
+    }
+}
+
+pub fn pill_alloc_free(ptr: *mut u8, size: usize, align: usize) {
+    if (ptr as usize) == 0 { return }
+    var req = size
+    if req == 0 { req = 1 }
+    var al = align
+    if al == 0 or (al & (al - 1)) != 0 { al = 1 }
+    if al > 4096 { al = 4096 }
+    if req > 0x7FFFFFFFFFFFC000 { return }
+    let aligned_sz = (req + (al - 1)) & (usize(0) - al)
+    let payload_pages = (aligned_sz + 4095) & (usize(0) - 4096)
+    // SAFETY: `payload_start` equals `base + 4096`; marking PAGE_NOACCESS quarantines freed pages permanently.
+    unsafe {
+        let payload_start = ((ptr as usize) + aligned_sz - payload_pages) as *mut u8
+        var old_prot: u32 = 0
+        VirtualProtect(payload_start, u64(payload_pages), 1, &old_prot)
+    }
+}

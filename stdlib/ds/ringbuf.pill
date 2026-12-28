@@ -1,17 +1,21 @@
 // stdlib/ds/ringbuf.pill — Zero-allocation `pea` bounded ring buffer for i64 values
 
 pub struct RingBufI64 {
-    buf: *mut i64,
-    cap: usize,
-    head: usize,
-    tail: usize,
-    len: usize,
+    priv buf: *mut i64,
+    priv cap: usize,
+    priv head: usize,
+    priv tail: usize,
+    priv len: usize,
 }
 
 pub pea fn ring_new(buf: *mut i64, cap: usize) -> RingBufI64 {
+    var safe_cap = cap
+    if (buf as usize) == 0 {
+        safe_cap = 0
+    }
     return RingBufI64 {
         buf: buf,
-        cap: cap,
+        cap: safe_cap,
         head: 0,
         tail: 0,
         len: 0,

@@ -60,6 +60,7 @@ fn load_and_parse_target(
     total_toks: inout i64,
     diag: inout DiagBuf,
     target_linux: bool,
+    check_memory: bool,
 ) {
     unsafe {
         if has_visited(visited, path) {
@@ -133,20 +134,50 @@ fn load_and_parse_target(
                     mem_free(test_fd.data.ptr)
                 }
             }
-            if target_linux and imp_path.len > 5 and bytes_eq(imp_path[(imp_path.len - 5)..imp_path.len], ".pill") {
-                var lbuf = bytebuf_new(imp_path.len + 8)
-                bytebuf_append(inout lbuf, imp_path[0..(imp_path.len - 5)])
-                bytebuf_append(inout lbuf, "_linux.pill")
-                let lpath = bytebuf_slice(lbuf)
-                let ltest = read_file_all(lpath)
-                if ltest.ok {
-                    mem_free(ltest.data.ptr)
-                    imp_path = lpath
-                } else {
-                    mem_free(lbuf.ptr)
+            if imp_path.len > 5 and bytes_eq(imp_path[(imp_path.len - 5)..imp_path.len], ".pill") {
+                var picked = false
+                if check_memory and target_linux {
+                    var cbuf = bytebuf_new(imp_path.len + 16)
+                    bytebuf_append(inout cbuf, imp_path[0..(imp_path.len - 5)])
+                    bytebuf_append(inout cbuf, "_check_linux.pill")
+                    let cpath = bytebuf_slice(cbuf)
+                    let ctest = read_file_all(cpath)
+                    if ctest.ok {
+                        mem_free(ctest.data.ptr)
+                        imp_path = cpath
+                        picked = true
+                    } else {
+                        mem_free(cbuf.ptr)
+                    }
+                } else if check_memory {
+                    var cbuf = bytebuf_new(imp_path.len + 12)
+                    bytebuf_append(inout cbuf, imp_path[0..(imp_path.len - 5)])
+                    bytebuf_append(inout cbuf, "_check.pill")
+                    let cpath = bytebuf_slice(cbuf)
+                    let ctest = read_file_all(cpath)
+                    if ctest.ok {
+                        mem_free(ctest.data.ptr)
+                        imp_path = cpath
+                        picked = true
+                    } else {
+                        mem_free(cbuf.ptr)
+                    }
+                }
+                if not picked and target_linux {
+                    var lbuf = bytebuf_new(imp_path.len + 8)
+                    bytebuf_append(inout lbuf, imp_path[0..(imp_path.len - 5)])
+                    bytebuf_append(inout lbuf, "_linux.pill")
+                    let lpath = bytebuf_slice(lbuf)
+                    let ltest = read_file_all(lpath)
+                    if ltest.ok {
+                        mem_free(ltest.data.ptr)
+                        imp_path = lpath
+                    } else {
+                        mem_free(lbuf.ptr)
+                    }
                 }
             }
-            load_and_parse_target(imp_path, inout ar, inout decls, inout visited, inout total_toks, inout diag, target_linux)
+            load_and_parse_target(imp_path, inout ar, inout decls, inout visited, inout total_toks, inout diag, target_linux, check_memory)
             i += 1
         }
         mem_free(imports.ptr as *mut u8)
@@ -162,7 +193,7 @@ fn load_and_parse(
     total_toks: inout i64,
     diag: inout DiagBuf,
 ) {
-    load_and_parse_target(path, inout ar, inout decls, inout visited, inout total_toks, inout diag, false)
+    load_and_parse_target(path, inout ar, inout decls, inout visited, inout total_toks, inout diag, false, false)
 }
 
 fn run_phase2_demo() -> i32 {
@@ -365,9 +396,9 @@ fn main() -> i32 {
         if args.len < 3 {
             err_str("pillc — Pill Compiler (frontend + comptime VM + effects + SSA MIR + native x86-64/AVX2/PE32+/ELF64)\n")
             err_str("usage:\n")
-            err_str("  pillc build     [--target windows|linux] [--ast|--mir] [--no-pass=<name>] <file.pill> [-o <output>]\n")
-            err_str("  pillc run       [--no-pass=<name>] <file.pill>\n")
-            err_str("  pillc test      [--no-pass=<name>] <file.pill>\n")
+            err_str("  pillc build     [--target windows|linux] [--ast|--mir] [--check-memory] [--no-pass=<name>] <file.pill> [-o <output>]\n")
+            err_str("  pillc run       [--check-memory] [--no-pass=<name>] <file.pill>\n")
+            err_str("  pillc test      [--check-memory] [--no-pass=<name>] <file.pill>\n")
             err_str("  pillc check     [--json] [--unsafe-report] <file.pill>\n")
             err_str("  pillc lsp\n")
             err_str("  pillc fmt       <file.pill>\n")
@@ -417,6 +448,7 @@ fn main() -> i32 {
         var target_linux = host_is_linux()
         var target_arch: i32 = 0 // 0=x64, 1=arm64-linux, 2=arm64-macos
         var emit_debug = false
+        var check_memory = false
         var show_loops = false
         var explain_vec = false
         var disabled_passes: u64 = 0
@@ -489,6 +521,9 @@ fn main() -> i32 {
                 } else if do_build and bytes_eq(a, "--target=riscv64-linux") {
                     target_linux = true; target_arch = 6
                     ai += 1
+                } else if (do_build or do_run or do_test) and bytes_eq(a, "--check-memory") {
+                    check_memory = true
+                    ai += 1
                 } else if do_build and (bytes_eq(a, "-g") or bytes_eq(a, "--debug")) {
                     emit_debug = true
                     ai += 1
@@ -518,7 +553,7 @@ fn main() -> i32 {
         var visited = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
         var total_toks: i64 = 0
 
-        load_and_parse_target(entry, inout ar, inout decls, inout visited, inout total_toks, inout diag, target_linux)
+        load_and_parse_target(entry, inout ar, inout decls, inout visited, inout total_toks, inout diag, target_linux, check_memory)
 
         var env = ty_env_new()
         var mvs_state = mvs_new()

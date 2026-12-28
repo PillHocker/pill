@@ -1,0 +1,184 @@
+// stdlib/core/arena_linux.pill — Zero-GC bump Arena & generational Handle[T] for Linux x86-64/ARM64
+// Automatically selected for `import std.core.arena` when building with --target=linux.
+
+import std.core.alloc
+
+extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
+extern "C" fn exit_group(code: i32)
+
+fn arena_panic(msg: [u8]) {
+    // SAFETY: `msg.ptr` is valid for `msg.len` readable bytes; exit_group terminates with code 101.
+    unsafe {
+        write(2, msg.ptr, msg.len)
+        exit_group(101)
+    }
+}
+
+pub struct Arena {
+    priv base: *mut u8,
+    priv offset: usize,
+    priv cap: usize,
+}
+
+pub fn arena_new(capacity: usize) -> Arena {
+    var cap = capacity
+    if cap < 64 { cap = 64 }
+    if cap > 0x7FFFFFFFFFFFFFFF {
+        arena_panic("panic: Arena allocation size overflow\n")
+    }
+    // SAFETY: anonymous private mmap returns zeroed page-aligned memory or MAP_FAILED (-1).
+    let base = pill_alloc_zeroed(cap, 8)
+    if (base as usize) == 0 or i64(base as usize) < 0 {
+        arena_panic("panic: Arena out of memory\n")
+    }
+    return Arena {
+        base: base,
+        offset: 0,
+        cap: cap,
+    }
+}
+
+pub fn arena_used(a: let Arena) -> usize {
+    return a.offset
+}
+
+pub fn arena_cap(a: let Arena) -> usize {
+    return a.cap
+}
+
+pub fn arena_alloc_aligned(a: inout Arena, size: usize, align: usize) -> *mut u8 {
+    if align == 0 or (align & (align - 1)) != 0 or (a.base as usize) == 0 {
+        // SAFETY: null pointer sentinel signals invalid alignment or uninitialized arena.
+        return unsafe { 0 as *mut u8 }
+    }
+    let mask = align - 1
+    if a.offset > usize(0) - mask {
+        return unsafe { 0 as *mut u8 }
+    }
+    let aligned = (a.offset + mask) & (usize(0) - align)
+    if aligned < a.offset or aligned > a.cap or size > a.cap - aligned {
+        // SAFETY: null pointer sentinel signals allocation failure without integer wrap-around.
+        return unsafe { 0 as *mut u8 }
+    }
+    // SAFETY: `aligned + size <= a.cap`, so `a.base + aligned` lies within the arena buffer.
+    let ptr = unsafe { ((a.base as usize) + aligned) as *mut u8 }
+    a.offset = aligned + size
+    return ptr
+}
+
+pub fn arena_reset(a: inout Arena) {
+    a.offset = 0
+}
+
+@drop
+pub fn arena_destroy(a: sink Arena) {
+    if (a.base as usize) != 0 and a.cap > 0 {
+        // SAFETY: `a.base` was allocated with `(a.cap, 8)`; `sink` ownership prevents double-free/UAF.
+        unsafe {
+            pill_alloc_free(a.base, a.cap, 8)
+        }
+    }
+}
+
+// Generational handle (64-bit value: 32-bit slot index + 32-bit generation)
+pub struct Handle {
+    idx: u32,
+    gen: u32,
+}
+
+// Slot pool for generational i64 nodes (zero GC, zero lifetimes, O(1) validation)
+pub struct SlotEntryI64 {
+    val: i64,
+    gen: u32,
+    alive: u32,
+}
+
+pub struct HandlePoolI64 {
+    priv slots: *mut SlotEntryI64,
+    priv len: usize,
+    priv cap: usize,
+}
+
+pub fn pool_i64_new(cap: usize) -> HandlePoolI64 {
+    var c = cap
+    if c < 16 { c = 16 }
+    if c > 0x07FFFFFFFFFFFFFF {
+        arena_panic("panic: HandlePoolI64 allocation size overflow\n")
+    }
+    // sizeof(SlotEntryI64) = 16 bytes
+    // SAFETY: `c * 16` cannot overflow; allocates `c` zeroed 16-byte slots via configured allocator.
+    let raw = pill_alloc_zeroed(c * 16, 8)
+    if (raw as usize) == 0 or i64(raw as usize) < 0 {
+        arena_panic("panic: HandlePoolI64 out of memory\n")
+    }
+    // SAFETY: `raw` is a page-aligned valid mapping of `c * 16` bytes.
+    let slots = unsafe { raw as *mut SlotEntryI64 }
+    return HandlePoolI64 {
+        slots: slots,
+        len: 0,
+        cap: c,
+    }
+}
+
+pub fn pool_i64_len(p: let HandlePoolI64) -> usize {
+    return p.len
+}
+
+pub fn pool_i64_insert(p: inout HandlePoolI64, val: i64) -> Handle {
+    // Reuse a dead slot if one exists (bumping its generation)
+    var i: usize = 0
+    // SAFETY: all accesses satisfy `i < p.len <= p.cap` or `p.len < p.cap`.
+    unsafe {
+        while i < p.len {
+            if p.slots[i].alive == 0 {
+                let ng = p.slots[i].gen + 1
+                p.slots[i] = SlotEntryI64 { val: val, gen: ng, alive: 1 }
+                return Handle { idx: u32(i), gen: ng }
+            }
+            i += 1
+        }
+        if p.len >= p.cap {
+            return Handle { idx: 0, gen: 0 }
+        }
+        let idx = p.len
+        p.slots[idx] = SlotEntryI64 { val: val, gen: 1, alive: 1 }
+        p.len += 1
+        return Handle { idx: u32(idx), gen: 1 }
+    }
+}
+
+pub fn pool_i64_is_valid(p: let HandlePoolI64, h: Handle) -> bool {
+    if h.gen == 0 or usize(h.idx) >= p.len {
+        return false
+    }
+    // SAFETY: `usize(h.idx) < p.len <= p.cap` was checked above.
+    let s = unsafe { p.slots[usize(h.idx)] }
+    return s.alive != 0 and s.gen == h.gen
+}
+
+pub fn pool_i64_get(p: let HandlePoolI64, h: Handle) -> i64 {
+    if not pool_i64_is_valid(p, h) {
+        return 0
+    }
+    // SAFETY: `pool_i64_is_valid` verified `usize(h.idx) < p.len <= p.cap` and live generation.
+    return unsafe { p.slots[usize(h.idx)].val }
+}
+
+pub fn pool_i64_remove(p: inout HandlePoolI64, h: Handle) -> bool {
+    if not pool_i64_is_valid(p, h) {
+        return false
+    }
+    // SAFETY: `pool_i64_is_valid` verified `usize(h.idx) < p.len <= p.cap`.
+    unsafe { p.slots[usize(h.idx)].alive = 0 }
+    return true
+}
+
+@drop
+pub fn pool_i64_destroy(p: sink HandlePoolI64) {
+    if (p.slots as usize) != 0 and p.cap > 0 {
+        // SAFETY: `p.slots` was allocated with `(p.cap * 16, 8)`; `sink` ownership prevents double-free/UAF.
+        unsafe {
+            pill_alloc_free(p.slots as *mut u8, p.cap * 16, 8)
+        }
+    }
+}

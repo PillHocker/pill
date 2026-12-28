@@ -157,9 +157,40 @@ fn ra_scan_block(ra: inout RegAlloc, env: let TypeEnv, ar: let AstArena, blk_id:
     }
 }
 
+fn ra_ban_pat_binds(ra: inout RegAlloc, ar: let AstArena, pat_id: i32) {
+    unsafe {
+        if pat_id <= 0 { return }
+        let pn = ar.ptr[usize(pat_id)]
+        let pk = pn.pad
+        if pk == PAT_BIND() {
+            ra_ban(inout ra, ast_name(ar, pat_id))
+            return
+        }
+        if pk == PAT_VARIANT() or pk == PAT_ARRAY() or pk == PAT_OR() {
+            var i: i32 = 0
+            while i < pn.b {
+                ra_ban_pat_binds(inout ra, ar, ar.extra.ptr[usize(pn.a + i)])
+                i += 1
+            }
+            return
+        }
+        if pk == PAT_STRUCT() {
+            var i: i32 = 0
+            while i < pn.b {
+                let fid = ar.extra.ptr[usize(pn.a + i)]
+                ra_ban_pat_binds(inout ra, ar, ar.ptr[usize(fid)].a)
+                i += 1
+            }
+        }
+    }
+}
+
 fn ra_scan_stmt(ra: inout RegAlloc, env: let TypeEnv, ar: let AstArena, sid: i32, depth: i32) {
     unsafe {
         let s = ar.ptr[usize(sid)]
+        if s.kind == NK_CONST() {
+            return
+        }
         if s.kind == NK_VAR() {
             ra_scan_expr(inout ra, env, ar, s.c, depth)
             ra_decl(inout ra, env, ast_name(ar, sid), s.ty_id)
@@ -237,6 +268,14 @@ fn ra_scan_expr(ra: inout RegAlloc, env: let TypeEnv, ar: let AstArena, eid: i32
         } else if e.kind == NK_RANGE() {
             ra_scan_expr(inout ra, env, ar, e.a, depth)
             ra_scan_expr(inout ra, env, ar, e.b, depth)
+        } else if e.kind == NK_ARRAY_LIT() {
+            var i: i32 = 0
+            while i < e.b {
+                ra_scan_expr(inout ra, env, ar, ar.extra.ptr[usize(e.a + i)], depth)
+                i += 1
+            }
+        } else if e.kind == NK_ARRAY_REPEAT() {
+            ra_scan_expr(inout ra, env, ar, e.a, depth)
         } else if e.kind == NK_STRUCT_LIT() {
             var i: i32 = 0
             while i < e.b {
@@ -256,12 +295,8 @@ fn ra_scan_expr(ra: inout RegAlloc, env: let TypeEnv, ar: let AstArena, eid: i32
             while i < e.c {
                 let aid = ar.extra.ptr[usize(e.b + i)]
                 let arm = ar.ptr[usize(aid)]
-                var bi: i32 = 0
-                while bi < arm.c {
-                    let bid = ar.extra.ptr[usize(arm.b + bi)]
-                    ra_ban(inout ra, ast_name(ar, bid))
-                    bi += 1
-                }
+                ra_ban_pat_binds(inout ra, ar, arm.a)
+                if arm.b > 0 { ra_scan_expr(inout ra, env, ar, arm.b, depth) }
                 ra_scan_expr(inout ra, env, ar, arm.d, depth)
                 i += 1
             }

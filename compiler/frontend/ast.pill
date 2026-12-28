@@ -11,6 +11,7 @@ pub fn NK_STRUCT() -> i32       { return 5 }
 pub fn NK_FIELD() -> i32        { return 6 }
 pub fn NK_ENUM() -> i32         { return 7 }
 pub fn NK_VARIANT() -> i32      { return 8 }
+pub fn NK_CONST() -> i32        { return 9 }
 
 // TypeRef nodes (10..19)
 pub fn NK_TY_NAMED() -> i32     { return 10 }
@@ -20,6 +21,7 @@ pub fn NK_TY_GENERIC() -> i32   { return 13 }
 pub fn NK_EFFECT() -> i32       { return 14 }
 pub fn NK_GENERIC_FN() -> i32   { return 15 }
 pub fn NK_SUBSCRIPT() -> i32    { return 16 }
+pub fn NK_TY_ARRAY() -> i32     { return 17 }
 
 // Statement nodes (20..39)
 pub fn NK_VAR() -> i32          { return 20 }
@@ -42,6 +44,9 @@ pub fn NK_TRY() -> i32          { return 61 }
 pub fn NK_COMPTIME() -> i32     { return 62 }
 pub fn NK_TYPE_QUERY() -> i32   { return 63 }
 pub fn NK_YIELD() -> i32        { return 64 }
+pub fn NK_ARRAY_LIT() -> i32    { return 65 }
+pub fn NK_ARRAY_REPEAT() -> i32 { return 66 }
+pub fn NK_PAT() -> i32          { return 67 }
 pub fn NK_IDENT() -> i32        { return 44 }
 pub fn NK_UNARY() -> i32        { return 45 }
 pub fn NK_BINARY() -> i32       { return 46 }
@@ -69,6 +74,12 @@ pub fn PAT_WILD() -> i32        { return 0 }
 pub fn PAT_INT() -> i32         { return 1 }
 pub fn PAT_BOOL() -> i32        { return 2 }
 pub fn PAT_VARIANT() -> i32     { return 3 }
+pub fn PAT_BIND() -> i32        { return 4 }
+pub fn PAT_RANGE() -> i32       { return 5 }
+pub fn PAT_OR() -> i32          { return 6 }
+pub fn PAT_STRUCT() -> i32      { return 7 }
+pub fn PAT_IDENT() -> i32       { return 8 }
+pub fn PAT_ARRAY() -> i32       { return 9 }
 
 // Flat AST node (56 bytes: 12 * i32 = 48 + u64 = 8)
 pub struct AstNode {
@@ -270,6 +281,26 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
             ar.ptr[usize(cid)].a = na
             return cid
         }
+        if k == NK_TY_ARRAY() or k == NK_CONST() or k == NK_ARRAY_REPEAT() {
+            let na = ast_clone_sub(inout ar, orig.a, sub_names, sub_nodes)
+            let nb = ast_clone_sub(inout ar, orig.b, sub_names, sub_nodes)
+            ar.ptr[usize(cid)].a = na
+            ar.ptr[usize(cid)].b = nb
+            return cid
+        }
+        if k == NK_ARRAY_LIT() {
+            var tmp = intpool_new(4)
+            var i: i32 = 0
+            while i < orig.b {
+                let child = ar.extra.ptr[usize(orig.a + i)]
+                intpool_push(inout tmp, ast_clone_sub(inout ar, child, sub_names, sub_nodes))
+                i += 1
+            }
+            let nstart = ast_copy_list(inout ar, tmp)
+            mem_free(tmp.ptr as *mut u8)
+            ar.ptr[usize(cid)].a = nstart
+            return cid
+        }
         if k == NK_TY_GENERIC() {
             var tmp = intpool_new(4)
             var i: i32 = 0
@@ -416,8 +447,40 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
             return cid
         }
         if k == NK_MATCH_ARM() {
+            let na = ast_clone_sub(inout ar, orig.a, sub_names, sub_nodes)
+            let nb = ast_clone_sub(inout ar, orig.b, sub_names, sub_nodes)
             let nd = ast_clone_sub(inout ar, orig.d, sub_names, sub_nodes)
+            ar.ptr[usize(cid)].a = na
+            ar.ptr[usize(cid)].b = nb
             ar.ptr[usize(cid)].d = nd
+            return cid
+        }
+        if k == NK_PAT() {
+            let pk = orig.pad
+            if pk == PAT_VARIANT() or pk == PAT_OR() or pk == PAT_STRUCT() or pk == PAT_ARRAY() {
+                var tmp = intpool_new(4)
+                var i: i32 = 0
+                while i < orig.b {
+                    let child = ar.extra.ptr[usize(orig.a + i)]
+                    intpool_push(inout tmp, ast_clone_sub(inout ar, child, sub_names, sub_nodes))
+                    i += 1
+                }
+                let nstart = ast_copy_list(inout ar, tmp)
+                mem_free(tmp.ptr as *mut u8)
+                ar.ptr[usize(cid)].a = nstart
+                if pk == PAT_VARIANT() and orig.d > 0 {
+                    let nd = ast_clone_sub(inout ar, orig.d, sub_names, sub_nodes)
+                    ar.ptr[usize(cid)].d = nd
+                }
+                return cid
+            }
+            if pk == PAT_RANGE() {
+                let na = ast_clone_sub(inout ar, orig.a, sub_names, sub_nodes)
+                let nb = ast_clone_sub(inout ar, orig.b, sub_names, sub_nodes)
+                ar.ptr[usize(cid)].a = na
+                ar.ptr[usize(cid)].b = nb
+                return cid
+            }
             return cid
         }
         return cid

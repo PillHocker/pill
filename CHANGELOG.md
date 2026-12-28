@@ -2,6 +2,34 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Stage 2 Milestone 1: compile-time `const` declarations (top-level and block-local, lazy dependency evaluation with cycle detection, narrow-integer wrap-around, `f32`/`f64` software IEEE-754 const arithmetic, string/array constants, `@size_of`/`@align_of` layout-readiness checks, and `comptime` VM `INT64_MIN / -1` + step-limit guards).
+- Stage 2 Milestone 1: fixed-size arrays `[T; N]` (literals, empty `[T; 0]`, single-eval repeat syntax `[v; N]`, nested arrays, struct/enum fields, by-value/`inout` params & returns, `.len`, `for x in arr`, `for i in 0..arr.len` BCE elimination, safe slicing `arr[lo..hi]` with Stage 1 escape/view invalidation, reverse-order `@drop`, loop-based `mx_copy_mem`/`cg_copy_mem` for `> 64B` aggregates, and `--ast` backend parity).
+- Stage 2 Milestone 1: exhaustive `match` with Maranget witness-finding diagnostics (including multiple missing variants and nested `Some(false)` / struct / array / overflow-safe signed & unsigned integer range gaps), negative integer patterns, exclusive/inclusive ranges (`..`/`..=`), OR-patterns (`|`) with binding-parity checks, nested variant/struct/array patterns (shorthand fields and `..` rest), `const` patterns, `if` guards (excluded from exhaustiveness), diverging arms, and `--ast` backend parity.
+- Added LSP `const` support (`documentSymbol` kind 14, `hover`, `definition`, `completion`), updated `editors/tree-sitter-pill/grammar.js` and `editors/vscode-pill/syntaxes/pill.tmLanguage.json`, added `examples/stage2_const_arrays_match.pill`, `bootstrap/stage2_m1_test.go`, and `tools/fuzz/stage2_m1_fuzz.py`.
+
+### Security
+
+- Fixed two BCE soundness bugs in `compiler/mir/ir.pill`: storing to an index or slice local now invalidates matching cached same-block bounds checks, and signed counter non-negativity proofs are restricted to 64-bit `i64`/`isize` counters initialized to `0` under strict `<` (preventing narrow signed wrap-around bypasses).
+- Hardened descending 4 KB stack probing (`mx_emit_chkstk`) in `compiler/backend/mir_x64.pill` to probe page-by-page before advancing `RSP`, corrected `est_stack` for vector spills/outgoing stack args, and enabled probing on both Windows and Linux.
+- Upgraded Linux ELF64 (`compiler/backend/elf.pill`, `bootstrap/elf.go`) to static PIE (`ET_DYN`, entry `0x1000`) with strict W^X segments (read-only headers, `R|X` `.text`, `R` `.rodata`) and `PT_GNU_STACK` (`PF_R|PF_W`, keeping stack and `mmap` heap NX); updated DWARF `.debug_line` base address to `0`.
+- Upgraded Windows PE32+ (`compiler/backend/pe.pill`, `bootstrap/pe.go`) with `HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | NO_SEH | TERMINAL_SERVER_AWARE` (`0x8560`) and a discardable read-only `.reloc` section (`DataDirectory[5]`).
+- Upgraded `compiler/sema/types.pill` and `compiler/sema/mvs.pill` with `ty_is_owned` / `ty_is_view` tracking: affine move enforcement for types owning private raw pointer/slice fields (blocking use-after-free, double-free, implicit aliasing, and moves out of borrowed `let`/`inout` parameters), explicit `inout`/`sink` call-mode mismatch errors, view provenance with NLL invalidation on source mutation/move, and indirect local-pointer escape rejection (struct literals, `make_slice`, enum variant payloads, `inout` parameter stores, and inner-to-outer assignments).
+- Hardened `stdlib/` containers (`vec`, `hashmap`, `arena`, `fs`, `ringbuf`) with private backing fields, `sink` destructors, `vec_i64_as_slice` / `vec_i32_as_slice`, integer-overflow and OOM checks, bounded Win32 `ReadFile`/`WriteFile` chunks, and Linux `mmap` parity (`stdlib/alloc/hashmap_linux.pill`, `stdlib/core/arena_linux.pill`).
+- Added Windows and Linux regression tests in `bootstrap/safety_test.go` covering BCE soundness, UAF/double-free/alias rejection, view invalidation/escape, indirect local-pointer escapes, container privacy/overflow, stack overflow/large-frame probing, and PE32+/ELF64 binary hardening (including live Linux `/proc/self/maps` NX and PIE ASLR checks).
+
+- Added automatic RAII `@drop` destructors (`compiler/frontend/parser.pill`, `compiler/sema/types.pill`, `compiler/mir/ir.pill`) with hidden branch-aware drop flags across scope exits, early `return`, `break`, `continue`, `?`, and reassignment, plus deterministic reverse-declaration field drop order on composite structs. Marked `VecI64`/`VecI32`/`HashMapI64`/`Arena`/`HandlePoolI64`/`FsBytes` destructors with `@drop`.
+- Added pre-header hoisted whole-range bounds checks for safe slice `plow` loops in `compiler/mir/vectorize.pill`, falling back to scalar execution for exact panic reporting on negative/wrap-around/out-of-bounds ranges.
+- Improved Part D view diagnostics in `compiler/sema/mvs.pill` to name both the invalidated view and its source variable with concrete fix guidance.
+- Added `--check-memory` guard-page allocator mode (`compiler/main.pill`, `stdlib/core/alloc{,_linux,_check,_check_linux}.pill`, Linux `mprotect` syscall #10 in `compiler/backend/elf.pill` and `bootstrap/elf.go`) flanking allocations with `PAGE_NOACCESS`/`PROT_NONE` pages, right-aligning buffers to trap 1-byte overflows, and quarantining freed pages permanently to trap use-after-free.
+- Added deterministic safety fuzzer `tools/fuzz/safety_fuzz.py` and 4 new Go regression suites in `bootstrap/safety_test.go` (`TestStage1AutomaticDropWinAndLinux`, `TestStage1VectorLoopHoistedBoundsCheckWinAndLinux`, `TestStage1ViewRules40Pass40Reject`, `TestStage1CheckMemoryCatchesOobAndUafWinAndLinux`).
+- Verified: `10,000/10,000` random safe scenarios on Windows + `400/400` on Linux under `--check-memory` (`0` faults), `500/500` single-rule-breaker attacks caught (`346` compile-time, `154` runtime exit `101`, `0` escapes), and `4,608`-byte PE32+ hello-world binary. *(Note: `subprocess.run` startup latency of `7.46 ms` dominated the `7.62 ms` checked vs `7.65 ms` unchecked slice-sum micro-loop in `tools/fuzz/safety_fuzz.py`, so pure kernel bounds-check overhead was not isolated yet.)*
+
+*Note:* Open follow-ups remaining: `defer` for non-memory cleanup, an independent external third-party security audit, rewriting raw-pointer benchmarks to slices to measure pure kernel bounds-check overhead, and Stage 4 thread-safety (`Mutex`, channels, `Send`/`Sync`).
+
 ## [0.3.10] - 2026-12-26 (beta)
 
 ### Added

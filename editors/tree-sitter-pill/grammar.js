@@ -65,6 +65,7 @@ module.exports = grammar({
 
     _item: $ => choice(
       $.import_declaration,
+      $.const_declaration,
       $.function_declaration,
       $.extern_function_declaration,
       $.struct_declaration,
@@ -73,6 +74,16 @@ module.exports = grammar({
     ),
 
     // ---------------------------------------------------------------- items
+
+    const_declaration: $ => seq(
+      optional($.visibility_modifier),
+      'const',
+      field('name', $.identifier),
+      optional(seq(':', field('type', $._type))),
+      '=',
+      field('value', $._expression),
+      optional(';'),
+    ),
 
     import_declaration: $ => seq(
       'import',
@@ -154,11 +165,14 @@ module.exports = grammar({
     _type: $ => choice(
       $.primitive_type,
       alias($.identifier, $.type_identifier),
+      $.array_type,
       $.slice_type,
       $.pointer_type,
     ),
 
     primitive_type: _ => choice(...PRIMITIVE_TYPES),
+
+    array_type: $ => seq('[', field('element', $._type), ';', field('length', $._expression), ']'),
 
     slice_type: $ => seq('[', field('element', $._type), ']'),
 
@@ -176,6 +190,7 @@ module.exports = grammar({
 
     _statement: $ => choice(
       ';',
+      $.const_declaration,
       $.let_declaration,
       $.var_declaration,
       $.return_statement,
@@ -246,6 +261,7 @@ module.exports = grammar({
       $.if_expression,
       $.match_expression,
       $.struct_literal,
+      $.array_literal,
       $.call_expression,
       $.index_expression,
       $.field_expression,
@@ -314,7 +330,7 @@ module.exports = grammar({
 
     range_expression: $ => prec.left(PREC.range, seq(
       field('start', $._expression),
-      '..',
+      choice('..', '..='),
       field('end', $._expression),
     )),
 
@@ -338,17 +354,50 @@ module.exports = grammar({
 
     match_arm: $ => prec.right(seq(
       field('pattern', $._pattern),
+      optional(seq('if', field('guard', $._expression))),
       '=>',
       field('value', $._expression),
       optional(','),
     )),
 
     _pattern: $ => choice(
-      $.integer_literal,
+      $.or_pattern,
+      $._single_pattern,
+    ),
+
+    or_pattern: $ => prec.left(1, seq($._single_pattern, repeat1(seq('|', $._single_pattern)))),
+
+    _single_pattern: $ => choice(
+      $.range_pattern,
+      $.integer_pattern,
       $.byte_literal,
       $.boolean_literal,
       $.wildcard_pattern,
+      $.array_pattern,
+      $.struct_pattern,
       $.variant_pattern,
+    ),
+
+    integer_pattern: $ => seq(optional('-'), $.integer_literal),
+
+    range_pattern: $ => prec(2, seq(
+      field('start', choice($.integer_pattern, $.byte_literal, $.identifier)),
+      choice('..', '..='),
+      field('end', choice($.integer_pattern, $.byte_literal, $.identifier)),
+    )),
+
+    array_pattern: $ => seq('[', commaSep($._pattern), ']'),
+
+    struct_pattern: $ => seq(
+      field('name', alias($.identifier, $.type_identifier)),
+      '{',
+      commaSep(choice('..', $.field_pattern)),
+      '}',
+    ),
+
+    field_pattern: $ => seq(
+      field('field', alias($.identifier, $.field_identifier)),
+      optional(seq(':', field('pattern', $._pattern))),
     ),
 
     wildcard_pattern: _ => '_',
@@ -356,7 +405,16 @@ module.exports = grammar({
     variant_pattern: $ => seq(
       optional(seq(field('type', alias($.identifier, $.type_identifier)), '.')),
       field('name', $.identifier),
-      optional(seq('(', commaSep($.identifier), ')')),
+      optional(seq('(', commaSep($._pattern), ')')),
+    ),
+
+    array_literal: $ => seq(
+      '[',
+      optional(choice(
+        seq(field('value', $._expression), ';', field('count', $._expression)),
+        commaSep1($._expression),
+      )),
+      ']',
     ),
 
     struct_literal: $ => seq(

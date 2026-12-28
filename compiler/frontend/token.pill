@@ -43,6 +43,7 @@ pub fn TK_SUBSCRIPT() -> i32 { return 39 }
 pub fn TK_YIELD() -> i32     { return 40 }
 pub fn TK_UNSAFE() -> i32    { return 41 }
 pub fn TK_PRIV() -> i32      { return 42 }
+pub fn TK_CONST() -> i32     { return 43 }
 
 // Delimiters (50..69)
 pub fn TK_LPAREN() -> i32    { return 50 }
@@ -175,5 +176,6 @@ pub fn lookup_keyword(lex: [u8]) -> i32 {
     if bytes_eq(lex, "pea") { return TK_PEA() }
     if bytes_eq(lex, "unsafe") { return TK_UNSAFE() }
     if bytes_eq(lex, "priv") { return TK_PRIV() }
+    if bytes_eq(lex, "const") { return TK_CONST() }
     return TK_IDENT()
 }

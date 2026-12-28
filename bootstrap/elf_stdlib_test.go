@@ -58,14 +58,26 @@ fn main() -> i32 {
 		t.Fatalf("invalid ELF64 output: %v", err)
 	}
 	defer ef.Close()
-	if ef.Class != elf.ELFCLASS64 || ef.Machine != elf.EM_X86_64 || ef.Type != elf.ET_EXEC {
+	if ef.Class != elf.ELFCLASS64 || ef.Machine != elf.EM_X86_64 || ef.Type != elf.ET_DYN {
 		t.Fatalf("unexpected ELF64 header: class=%v machine=%v type=%v", ef.Class, ef.Machine, ef.Type)
 	}
-	if ef.Entry != 0x401000 {
-		t.Fatalf("expected entry 0x401000, got 0x%x", ef.Entry)
+	if ef.Entry != 0x1000 {
+		t.Fatalf("expected PIE entry 0x1000, got 0x%x", ef.Entry)
 	}
-	if len(ef.Progs) < 2 {
-		t.Fatalf("expected >= 2 PT_LOAD program headers, got %d", len(ef.Progs))
+	if len(ef.Progs) < 4 {
+		t.Fatalf("expected >= 4 program headers (3 PT_LOAD + PT_GNU_STACK), got %d", len(ef.Progs))
+	}
+	hasGnuStackNX := false
+	for _, p := range ef.Progs {
+		if p.Type == elf.PT_LOAD && (p.Flags&elf.PF_W) != 0 && (p.Flags&elf.PF_X) != 0 {
+			t.Fatalf("found W|X PT_LOAD segment: %+v", p)
+		}
+		if p.Type == elf.ProgType(0x6474e551) && p.Flags == (elf.PF_R|elf.PF_W) {
+			hasGnuStackNX = true
+		}
+	}
+	if !hasGnuStackNX {
+		t.Fatalf("missing PT_GNU_STACK (PF_R|PF_W) header")
 	}
 	fi, _ := os.Stat(elfPath)
 	t.Logf("ELF64 structure PASS: entry=0x%x phdrs=%d size=%d B", ef.Entry, len(ef.Progs), fi.Size())
@@ -141,9 +153,9 @@ fn main() -> i32 {
             map_i64_set(inout hm, k * 7, k * 11)
             k += 1
         }
-        var ok_map = map_i64_get(hm, 14, -1) == 22 and map_i64_get(hm, 203, -1) == 319 and hm.len == 30
-        ok_map = ok_map and map_i64_remove(inout hm, 14) and not map_i64_contains(hm, 14) and hm.len == 29
-        map_i64_free(inout hm)
+        var ok_map = map_i64_get(hm, 14, -1) == 22 and map_i64_get(hm, 203, -1) == 319 and map_i64_len(hm) == 30
+        ok_map = ok_map and map_i64_remove(inout hm, 14) and not map_i64_contains(hm, 14) and map_i64_len(hm) == 29
+        map_i64_free(sink hm)
         if ok_map { score += 128 }
 
         // sort & binary_search

@@ -230,7 +230,7 @@
         { "name": "keyword.control.flow.pill", "match": "\\b(return|yield|pea)\\b" },
         { "name": "keyword.control.import.pill", "match": "\\bimport\\b" },
         { "name": "keyword.other.effect.pill", "match": "\\b(with|comptime|subscript)\\b" },
-        { "name": "storage.type.pill", "match": "\\b(fn|struct|enum|effect|let|var)\\b" },
+        { "name": "storage.type.pill", "match": "\\b(fn|struct|enum|effect|let|var|const)\\b" },
         { "name": "storage.modifier.pill", "match": "\\b(pub|extern|mut|inout|sink)\\b" },
         { "name": "keyword.operator.logical.pill", "match": "\\b(and|or|not)\\b" },
         { "name": "keyword.operator.cast.pill", "match": "\\bas\\b" },
@@ -298,7 +298,7 @@
     "operators": {
       "patterns": [
         { "name": "keyword.operator.arrow.pill", "match": "->|=>" },
-        { "name": "keyword.operator.range.pill", "match": "\\.\\." },
+        { "name": "keyword.operator.range.pill", "match": "\\.\\.=|\\.\\." },
         { "name": "keyword.operator.comparison.pill", "match": "==|!=|<=|>=" },
         { "name": "keyword.operator.bitwise.shift.pill", "match": "<<|>>" },
         { "name": "keyword.operator.comparison.pill", "match": "<|>" },

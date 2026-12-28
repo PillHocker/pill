@@ -11,8 +11,10 @@
 //   7. Branch-aware move state (if/else and match join by union)
 
 // Path segment: kind 0 = field (name slice), kind 1 = wildcard [*]
+// reason: 0 = moved, 1 = view invalidated by source mutation or move
 pub struct AccessPath {
     valid: bool,
+    reason: i32,
     root: [u8],
     depth: i32,
     s0_kind: i32,
@@ -27,7 +29,7 @@ pub struct AccessPath {
 
 fn ap_empty() -> AccessPath {
     return AccessPath {
-        valid: false, root: "", depth: 0,
+        valid: false, reason: 0, root: "", depth: 0,
         s0_kind: 0, s0_name: "", s1_kind: 0, s1_name: "",
         s2_kind: 0, s2_name: "", s3_kind: 0, s3_name: "",
     }
@@ -166,14 +168,19 @@ pub struct ActiveAccess {
     col: i32,
 }
 
-// Live local binding state (mutability + escape tracking + scope depth)
+// Live local binding state (mutability + escape + view provenance + scope depth)
 pub struct MvsLocal {
     name: [u8],
     is_mut: bool,
     is_local_ptr: bool,
     is_inout_param: bool,
+    is_let_param: bool,
     ty_id: i32,
     scope_depth: i32,
+    local_ptr_scope: i32,
+    view_src: [u8],
+    view_src_scope: i32,
+    pad0: i32,
 }
 
 // MVS Checker state
@@ -189,8 +196,12 @@ pub struct MvsChecker {
     move_checks: i32,
 }
 
-// sizeof(MvsLocal) = 32 bytes (16 + 1 + pad3 + 4 + 4 -> 32)
-// sizeof(AccessPath) = 120 bytes (1+pad7+16+4+4+16+4+pad4+16+4+pad4+16+4+pad4+16)
+// sizeof(MvsLocal) = 56 bytes (16 + 4*1 + 3*4 + 16 + 2*4 -> 56)
+fn mvs_local_byte_size() -> usize {
+    return 56
+}
+
+// sizeof(AccessPath) = 120 bytes (1+pad3+4+16+4+4+16+4+pad4+16+4+pad4+16+4+pad4+16)
 fn ap_byte_size() -> usize {
     return 120
 }
@@ -198,7 +209,7 @@ fn ap_byte_size() -> usize {
 pub fn mvs_new() -> MvsChecker {
     unsafe {
         return MvsChecker {
-            locals: mem_alloc(usize(256 * 32)) as *mut MvsLocal,
+            locals: mem_alloc(usize(256) * mvs_local_byte_size()) as *mut MvsLocal,
             locals_len: 0,
             locals_cap: 256,
             moved: mem_alloc(usize(128) * ap_byte_size()) as *mut AccessPath,
@@ -211,33 +222,60 @@ pub fn mvs_new() -> MvsChecker {
     }
 }
 
-fn mvs_push_local_ex(m: inout MvsChecker, name: [u8], is_mut: bool, is_local_ptr: bool, is_inout_param: bool, ty_id: i32) {
+fn mvs_push_local_full(
+    m: inout MvsChecker,
+    name: [u8],
+    is_mut: bool,
+    is_local_ptr: bool,
+    is_inout_param: bool,
+    is_let_param: bool,
+    ty_id: i32,
+    local_ptr_scope: i32,
+    view_src: [u8],
+    view_src_scope: i32,
+) {
     unsafe {
         if m.locals_len >= m.locals_cap {
             let ncap = m.locals_cap * 2
-            let np = mem_alloc(ncap * 32) as *mut MvsLocal
-            mem_copy(np as *mut u8, m.locals as *u8, m.locals_len * 32)
+            let np = mem_alloc(ncap * mvs_local_byte_size()) as *mut MvsLocal
+            mem_copy(np as *mut u8, m.locals as *u8, m.locals_len * mvs_local_byte_size())
             mem_free(m.locals as *mut u8)
             m.locals = np
             m.locals_cap = ncap
         }
         m.locals[m.locals_len] = MvsLocal {
-            name: name, is_mut: is_mut, is_local_ptr: is_local_ptr, is_inout_param: is_inout_param,
-            ty_id: ty_id, scope_depth: m.scope_depth,
+            name: name,
+            is_mut: is_mut,
+            is_local_ptr: is_local_ptr,
+            is_inout_param: is_inout_param,
+            is_let_param: is_let_param,
+            ty_id: ty_id,
+            scope_depth: m.scope_depth,
+            local_ptr_scope: local_ptr_scope,
+            view_src: view_src,
+            view_src_scope: view_src_scope,
+            pad0: 0,
         }
         m.locals_len += 1
     }
 }
 
-fn mvs_push_local(m: inout MvsChecker, name: [u8], is_mut: bool, ty_id: i32) {
-    mvs_push_local_ex(inout m, name, is_mut, false, false, ty_id)
+fn mvs_push_local_ex(m: inout MvsChecker, name: [u8], is_mut: bool, is_local_ptr: bool, is_inout_param: bool, ty_id: i32) {
+    var lps: i32 = 0
+    if is_local_ptr { lps = m.scope_depth }
+    mvs_push_local_full(inout m, name, is_mut, is_local_ptr, is_inout_param, false, ty_id, lps, "", 0)
 }
 
-// True if expression evaluates to a pointer or slice rooted in THIS function's stack frame.
-fn mvs_expr_is_local_ptr(m: let MvsChecker, env: let TypeEnv, ar: let AstArena, eid: i32) -> bool {
+fn mvs_push_local(m: inout MvsChecker, name: [u8], is_mut: bool, ty_id: i32) {
+    mvs_push_local_full(inout m, name, is_mut, false, false, false, ty_id, 0, "", 0)
+}
+
+// Returns 0 if expression cannot carry a pointer rooted in this function's stack frame;
+// otherwise returns the deepest local scope_depth (>= 1) referenced.
+fn mvs_expr_local_ptr_scope(m: let MvsChecker, env: let TypeEnv, ar: let AstArena, eid: i32) -> i32 {
     unsafe {
         if eid <= 0 {
-            return false
+            return 0
         }
         let e = ar.ptr[usize(eid)]
         if e.kind == NK_UNARY() and e.a == TK_AMP() {
@@ -247,39 +285,318 @@ fn mvs_expr_is_local_ptr(m: let MvsChecker, env: let TypeEnv, ar: let AstArena, 
                 if lid >= 0 {
                     let loc = m.locals[usize(lid)]
                     if loc.is_inout_param {
-                        return false
+                        return 0
                     }
                     if p.depth > 0 and loc.ty_id >= 0 and usize(loc.ty_id) < env.types_len {
                         let lk = env.types[usize(loc.ty_id)].kind
                         if lk == TY_PTR() or lk == TY_SLICE() {
-                            return false
+                            return 0
                         }
                     }
-                    return true
+                    return loc.scope_depth
                 }
             }
-            return false
+            return 0
         }
         if e.kind == NK_IDENT() {
             let lid = mvs_find_local(m, ast_name(ar, eid))
             if lid >= 0 and m.locals[usize(lid)].is_local_ptr {
-                return true
+                var lps = m.locals[usize(lid)].local_ptr_scope
+                if lps <= 0 { lps = m.locals[usize(lid)].scope_depth }
+                return lps
             }
-            return false
+            return 0
         }
-        if e.kind == NK_CAST() or e.kind == NK_SLICE() {
-            return mvs_expr_is_local_ptr(m, env, ar, e.a)
+        if e.kind == NK_CAST() {
+            return mvs_expr_local_ptr_scope(m, env, ar, e.a)
+        }
+        if e.kind == NK_SLICE() {
+            let at = ar.ptr[usize(e.a)].ty_id
+            if at >= 0 and usize(at) < env.types_len and env.types[usize(at)].kind == TY_ARRAY() {
+                let p = extract_path(ar, e.a)
+                if p.valid {
+                    let lid = mvs_find_local(m, p.root)
+                    if lid >= 0 {
+                        let loc = m.locals[usize(lid)]
+                        if loc.is_inout_param { return 0 }
+                        if p.depth > 0 and loc.ty_id >= 0 and usize(loc.ty_id) < env.types_len {
+                            let lk = env.types[usize(loc.ty_id)].kind
+                            if lk == TY_PTR() or lk == TY_SLICE() { return 0 }
+                        }
+                        return loc.scope_depth
+                    }
+                }
+                return m.scope_depth
+            }
+            return mvs_expr_local_ptr_scope(m, env, ar, e.a)
+        }
+        if e.kind == NK_ARRAY_LIT() {
+            var best: i32 = 0
+            var ai: i32 = 0
+            while ai < e.b {
+                let s = mvs_expr_local_ptr_scope(m, env, ar, ar.extra.ptr[usize(e.a + ai)])
+                if s > best { best = s }
+                ai += 1
+            }
+            return best
+        }
+        if e.kind == NK_ARRAY_REPEAT() {
+            return mvs_expr_local_ptr_scope(m, env, ar, e.a)
         }
         if e.kind == NK_BINARY() and (e.b == TK_PLUS() or e.b == TK_MINUS()) {
-            return mvs_expr_is_local_ptr(m, env, ar, e.a)
+            return mvs_expr_local_ptr_scope(m, env, ar, e.a)
         }
         if e.kind == NK_IF() {
-            return mvs_expr_is_local_ptr(m, env, ar, e.b) or mvs_expr_is_local_ptr(m, env, ar, e.c)
+            let ts = mvs_expr_local_ptr_scope(m, env, ar, e.b)
+            let es = mvs_expr_local_ptr_scope(m, env, ar, e.c)
+            if es > ts { return es }
+            return ts
         }
         if e.kind == NK_BLOCK() {
-            return mvs_expr_is_local_ptr(m, env, ar, e.c)
+            return mvs_expr_local_ptr_scope(m, env, ar, e.c)
         }
-        return false
+        if e.kind == NK_MATCH() {
+            var best: i32 = 0
+            var ai: i32 = 0
+            while ai < e.c {
+                let aid = ar.extra.ptr[usize(e.b + ai)]
+                let arm = ar.ptr[usize(aid)]
+                let s = mvs_expr_local_ptr_scope(m, env, ar, arm.d)
+                if s > best { best = s }
+                ai += 1
+            }
+            return best
+        }
+        if e.kind == NK_STRUCT_LIT() {
+            var best: i32 = 0
+            var fi: i32 = 0
+            while fi < e.b {
+                let fid = ar.extra.ptr[usize(e.a + fi)]
+                let s = mvs_expr_local_ptr_scope(m, env, ar, ar.ptr[usize(fid)].a)
+                if s > best { best = s }
+                fi += 1
+            }
+            return best
+        }
+        if e.kind == NK_CALL() {
+            let callee = ar.ptr[usize(e.a)]
+            var check_args = false
+            if callee.kind == NK_IDENT() {
+                let cname = ast_name(ar, e.a)
+                if bytes_eq(cname, "make_slice") and e.c >= 1 {
+                    let a0 = ar.ptr[usize(ar.extra.ptr[usize(e.b)])].b
+                    return mvs_expr_local_ptr_scope(m, env, ar, a0)
+                }
+                if ty_find_fn(env, cname) < 0 and ty_find_variant_for(env, cname, e.ty_id) >= 0 {
+                    check_args = true
+                }
+            } else if callee.kind == NK_FIELD_EXPR() and e.pad == 0 {
+                check_args = true
+            }
+            if check_args {
+                var best: i32 = 0
+                var ai: i32 = 0
+                while ai < e.c {
+                    let ax = ar.ptr[usize(ar.extra.ptr[usize(e.b + ai)])].b
+                    let s = mvs_expr_local_ptr_scope(m, env, ar, ax)
+                    if s > best { best = s }
+                    ai += 1
+                }
+                return best
+            }
+        }
+        return 0
+    }
+}
+
+fn mvs_expr_view_src(m: let MvsChecker, env: let TypeEnv, ar: let AstArena, eid: i32, out_src: inout [u8], out_scope: inout i32) {
+    unsafe {
+        if eid <= 0 {
+            return
+        }
+        let e = ar.ptr[usize(eid)]
+        if e.kind == NK_STRING() {
+            return
+        }
+        if e.kind == NK_UNARY() and e.a == TK_AMP() {
+            let p = extract_path(ar, e.b)
+            if p.valid {
+                let lid = mvs_find_local(m, p.root)
+                if lid >= 0 {
+                    let loc = m.locals[usize(lid)]
+                    if loc.is_inout_param {
+                        return
+                    }
+                    if p.depth > 0 and loc.ty_id >= 0 and usize(loc.ty_id) < env.types_len {
+                        let lk = env.types[usize(loc.ty_id)].kind
+                        if lk == TY_PTR() or lk == TY_SLICE() {
+                            return
+                        }
+                    }
+                    if loc.scope_depth > out_scope {
+                        out_src = loc.name
+                        out_scope = loc.scope_depth
+                    }
+                }
+            }
+            return
+        }
+        if e.kind == NK_IDENT() {
+            let lid = mvs_find_local(m, ast_name(ar, eid))
+            if lid >= 0 {
+                let loc = m.locals[usize(lid)]
+                if loc.view_src.len > 0 {
+                    if loc.view_src_scope > out_scope {
+                        out_src = loc.view_src
+                        out_scope = loc.view_src_scope
+                    }
+                } else if ty_is_owned(env, ar, loc.ty_id) {
+                    if loc.scope_depth > out_scope {
+                        out_src = loc.name
+                        out_scope = loc.scope_depth
+                    }
+                } else if loc.is_local_ptr {
+                    var lps = loc.local_ptr_scope
+                    if lps <= 0 { lps = loc.scope_depth }
+                    if lps > out_scope {
+                        out_src = loc.name
+                        out_scope = lps
+                    }
+                }
+            }
+            return
+        }
+        if e.kind == NK_FIELD_EXPR() or e.kind == NK_CAST() or e.kind == NK_TRY() {
+            mvs_expr_view_src(m, env, ar, e.a, inout out_src, inout out_scope)
+            return
+        }
+        if e.kind == NK_SLICE() {
+            let at = ar.ptr[usize(e.a)].ty_id
+            if at >= 0 and usize(at) < env.types_len and env.types[usize(at)].kind == TY_ARRAY() {
+                let p = extract_path(ar, e.a)
+                if p.valid {
+                    let lid = mvs_find_local(m, p.root)
+                    if lid >= 0 {
+                        let loc = m.locals[usize(lid)]
+                        if not loc.is_inout_param {
+                            var through_ref = false
+                            if p.depth > 0 and loc.ty_id >= 0 and usize(loc.ty_id) < env.types_len {
+                                let lk = env.types[usize(loc.ty_id)].kind
+                                if lk == TY_PTR() or lk == TY_SLICE() { through_ref = true }
+                            }
+                            if not through_ref and loc.scope_depth > out_scope {
+                                out_src = loc.name
+                                out_scope = loc.scope_depth
+                            }
+                        }
+                    }
+                } else if m.scope_depth > out_scope {
+                    out_src = "<temporary>"
+                    out_scope = m.scope_depth
+                }
+                return
+            }
+            mvs_expr_view_src(m, env, ar, e.a, inout out_src, inout out_scope)
+            return
+        }
+        if e.kind == NK_ARRAY_LIT() {
+            var ai: i32 = 0
+            while ai < e.b {
+                mvs_expr_view_src(m, env, ar, ar.extra.ptr[usize(e.a + ai)], inout out_src, inout out_scope)
+                ai += 1
+            }
+            return
+        }
+        if e.kind == NK_ARRAY_REPEAT() {
+            mvs_expr_view_src(m, env, ar, e.a, inout out_src, inout out_scope)
+            return
+        }
+        if e.kind == NK_BLOCK() {
+            mvs_expr_view_src(m, env, ar, e.c, inout out_src, inout out_scope)
+            return
+        }
+        if e.kind == NK_IF() {
+            mvs_expr_view_src(m, env, ar, e.b, inout out_src, inout out_scope)
+            mvs_expr_view_src(m, env, ar, e.c, inout out_src, inout out_scope)
+            return
+        }
+        if e.kind == NK_MATCH() {
+            var ai: i32 = 0
+            while ai < e.c {
+                let aid = ar.extra.ptr[usize(e.b + ai)]
+                let arm = ar.ptr[usize(aid)]
+                mvs_expr_view_src(m, env, ar, arm.d, inout out_src, inout out_scope)
+                ai += 1
+            }
+            return
+        }
+        if e.kind == NK_STRUCT_LIT() {
+            var fi: i32 = 0
+            while fi < e.b {
+                let fid = ar.extra.ptr[usize(e.a + fi)]
+                mvs_expr_view_src(m, env, ar, ar.ptr[usize(fid)].a, inout out_src, inout out_scope)
+                fi += 1
+            }
+            return
+        }
+        if e.kind == NK_CALL() {
+            // Fresh owned return value (e.g., fs_read_file, vec_i64_new) does not borrow from its arguments.
+            if ty_is_owned(env, ar, e.ty_id) {
+                return
+            }
+            if not ty_is_view(env, e.ty_id) {
+                return
+            }
+            var ai: i32 = 0
+            while ai < e.c {
+                let ax = ar.ptr[usize(ar.extra.ptr[usize(e.b + ai)])].b
+                mvs_expr_view_src(m, env, ar, ax, inout out_src, inout out_scope)
+                ai += 1
+            }
+            return
+        }
+    }
+}
+
+fn mvs_invalidate_views_of(m: inout MvsChecker, src_name: [u8]) {
+    unsafe {
+        if src_name.len == 0 {
+            return
+        }
+        var i: usize = 0
+        while i < m.locals_len {
+            let loc = m.locals[i]
+            if loc.view_src.len > 0 and bytes_eq(loc.view_src, src_name) {
+                var vp = ap_empty()
+                vp.valid = true
+                vp.root = loc.name
+                mvs_mark_moved_ex(inout m, vp, 1)
+            }
+            i += 1
+        }
+    }
+}
+
+fn mvs_consume_owned_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: i32, diag: inout DiagBuf) {
+    unsafe {
+        if eid <= 0 {
+            return
+        }
+        let e = ar.ptr[usize(eid)]
+        if not ty_is_owned(env, ar, e.ty_id) {
+            return
+        }
+        let p = extract_path(ar, eid)
+        if not p.valid {
+            return
+        }
+        let lid = mvs_find_local(m, p.root)
+        if lid >= 0 and (m.locals[usize(lid)].is_let_param or m.locals[usize(lid)].is_inout_param) {
+            diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot move owned value out of borrowed parameter")
+            return
+        }
+        mvs_mark_moved_ex(inout m, p, 0)
+        mvs_invalidate_views_of(inout m, p.root)
     }
 }
 
@@ -305,24 +622,72 @@ fn mvs_find_local(m: let MvsChecker, name: [u8]) -> i32 {
     }
 }
 
-fn mvs_is_moved(m: inout MvsChecker, p: let AccessPath) -> bool {
+fn mvs_is_moved_reason(m: inout MvsChecker, p: let AccessPath) -> i32 {
     unsafe {
         m.move_checks += 1
         if not p.valid {
-            return false
+            return -1
         }
         var i: usize = 0
         while i < m.moved_len {
             if paths_conflict(p, m.moved[i]) {
-                return true
+                return m.moved[i].reason
             }
             i += 1
         }
-        return false
+        return -1
     }
 }
 
-fn mvs_mark_moved(m: inout MvsChecker, p: AccessPath) {
+fn mvs_emit_view_invalid_diag(m: let MvsChecker, ar: let AstArena, nid: i32, line: i32, col: i32, p: let AccessPath, diag: inout DiagBuf) {
+    var src_name: [u8] = ""
+    let lid = mvs_find_local(m, p.root)
+    if lid >= 0 {
+        unsafe { src_name = m.locals[usize(lid)].view_src }
+    }
+    var buf = bytebuf_new(192)
+    bytebuf_append(inout buf, "cannot use view ")
+    bytebuf_push(inout buf, 39)
+    bytebuf_append(inout buf, p.root)
+    bytebuf_append(inout buf, "' after its source ")
+    if src_name.len > 0 {
+        bytebuf_push(inout buf, 39)
+        bytebuf_append(inout buf, src_name)
+        bytebuf_append(inout buf, "' ")
+    }
+    bytebuf_append(inout buf, "was mutated or moved (finish using the view first, or copy the needed data before mutating)")
+    diag_error(inout diag, ast_file(ar, nid), line, col, bytebuf_slice(buf))
+    mem_free(buf.ptr)
+}
+
+fn mvs_emit_view_escape_diag(ar: let AstArena, nid: i32, line: i32, col: i32, prefix: [u8], src_name: [u8], diag: inout DiagBuf) {
+    var buf = bytebuf_new(192)
+    bytebuf_append(inout buf, prefix)
+    if src_name.len > 0 {
+        bytebuf_push(inout buf, 32)
+        bytebuf_push(inout buf, 39)
+        bytebuf_append(inout buf, src_name)
+        bytebuf_push(inout buf, 39)
+    }
+    bytebuf_append(inout buf, ": source does not live long enough (return an owned value or copy the data instead)")
+    diag_error(inout diag, ast_file(ar, nid), line, col, bytebuf_slice(buf))
+    mem_free(buf.ptr)
+}
+
+fn mvs_check_not_invalid(m: inout MvsChecker, ar: let AstArena, nid: i32, line: i32, col: i32, p: let AccessPath, diag: inout DiagBuf) {
+    let reason = mvs_is_moved_reason(inout m, p)
+    if reason == 1 {
+        mvs_emit_view_invalid_diag(m, ar, nid, line, col, p, inout diag)
+    } else if reason >= 0 {
+        diag_error(inout diag, ast_file(ar, nid), line, col, "use of moved value")
+    }
+}
+
+fn mvs_is_moved(m: inout MvsChecker, p: let AccessPath) -> bool {
+    return mvs_is_moved_reason(inout m, p) >= 0
+}
+
+fn mvs_mark_moved_ex(m: inout MvsChecker, p: AccessPath, reason: i32) {
     unsafe {
         if not p.valid {
             return
@@ -331,6 +696,9 @@ fn mvs_mark_moved(m: inout MvsChecker, p: AccessPath) {
         var i: usize = 0
         while i < m.moved_len {
             if path_covers(m.moved[i], p) {
+                if reason == 0 {
+                    m.moved[i].reason = 0
+                }
                 return
             }
             i += 1
@@ -343,9 +711,15 @@ fn mvs_mark_moved(m: inout MvsChecker, p: AccessPath) {
             m.moved = np
             m.moved_cap = ncap
         }
-        m.moved[m.moved_len] = p
+        var entry = p
+        entry.reason = reason
+        m.moved[m.moved_len] = entry
         m.moved_len += 1
     }
+}
+
+fn mvs_mark_moved(m: inout MvsChecker, p: AccessPath) {
+    mvs_mark_moved_ex(inout m, p, 0)
 }
 
 fn mvs_clear_moved(m: inout MvsChecker, target: let AccessPath) {
@@ -425,7 +799,7 @@ pub fn mvs_check_program(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena
                 while pi < fe.params_count {
                     let pe = env.params[usize(fe.params_start + pi)]
                     let can_mut = pe.mode == MODE_INOUT() or pe.mode == MODE_SINK()
-                    mvs_push_local_ex(inout m, pe.name, can_mut, false, pe.mode == MODE_INOUT(), pe.ty_id)
+                    mvs_push_local_full(inout m, pe.name, can_mut, false, pe.mode == MODE_INOUT(), pe.mode == MODE_LET(), pe.ty_id, 0, "", 0)
                     pi += 1
                 }
                 mvs_check_block_ex(inout m, env, ar, fn_node.d, true, inout diag)
@@ -454,9 +828,19 @@ fn mvs_check_block_ex(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, b
         }
         if blk.c > 0 {
             mvs_check_expr(inout m, env, ar, blk.c, inout diag)
-            if is_fn_body and mvs_expr_is_local_ptr(m, env, ar, blk.c) {
+            if is_fn_body {
                 let tn = ar.ptr[usize(blk.c)]
-                diag_error(inout diag, ast_file(ar, blk.c), tn.line, tn.col, "cannot return pointer to local variable: local escapes function scope")
+                if mvs_expr_local_ptr_scope(m, env, ar, blk.c) > 0 {
+                    diag_error(inout diag, ast_file(ar, blk.c), tn.line, tn.col, "cannot return pointer to local variable: local escapes function scope")
+                } else if ty_is_view(env, tn.ty_id) and not ty_is_owned(env, ar, tn.ty_id) {
+                    var vs: [u8] = ""
+                    var vsc: i32 = 0
+                    mvs_expr_view_src(m, env, ar, blk.c, inout vs, inout vsc)
+                    if vsc > 1 {
+                        mvs_emit_view_escape_diag(ar, blk.c, tn.line, tn.col, "cannot return view referencing local variable", vs, inout diag)
+                    }
+                }
+                mvs_consume_owned_expr(inout m, env, ar, blk.c, inout diag)
             }
         }
         mvs_pop_scope(inout m)
@@ -472,13 +856,19 @@ fn mvs_check_stmt(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, sid: 
         if s.kind == NK_VAR() {
             mvs_check_expr(inout m, env, ar, s.c, inout diag)
             let name = ast_name(ar, sid)
-            // Shadowing / rebinding starts fresh (clear any prior moved entries with same name)
+            let lps = mvs_expr_local_ptr_scope(m, env, ar, s.c)
+            var vs: [u8] = ""
+            var vsc: i32 = 0
+            if ty_is_view(env, s.ty_id) and not ty_is_owned(env, ar, s.ty_id) {
+                mvs_expr_view_src(m, env, ar, s.c, inout vs, inout vsc)
+            }
+            mvs_consume_owned_expr(inout m, env, ar, s.c, inout diag)
+            // Shadowing / rebinding starts fresh (clear any prior moved/invalidated entries with same name)
             var vp = ap_empty()
             vp.valid = true
             vp.root = name
             mvs_clear_moved(inout m, vp)
-            let is_lp = mvs_expr_is_local_ptr(m, env, ar, s.c)
-            mvs_push_local_ex(inout m, name, s.a != 0, is_lp, false, s.ty_id)
+            mvs_push_local_full(inout m, name, s.a != 0, lps > 0, false, false, s.ty_id, lps, vs, vsc)
             return
         }
         if s.kind == NK_ASSIGN() {
@@ -486,10 +876,10 @@ fn mvs_check_stmt(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, sid: 
             let tp = extract_path(ar, s.a)
             if tp.valid {
                 let lid = mvs_find_local(m, tp.root)
+                var mut_via_ptr = false
                 if lid >= 0 and not m.locals[usize(lid)].is_mut {
                     // Writing through a raw mutable pointer (`let buf: *mut u8 = ...; buf[i] = x`)
                     // mutates pointee heap memory, not the pointer binding itself.
-                    var mut_via_ptr = false
                     let ltid = m.locals[usize(lid)].ty_id
                     if tp.depth > 0 and ltid >= 0 and usize(ltid) < env.types_len {
                         let lt = env.types[usize(ltid)]
@@ -501,16 +891,62 @@ fn mvs_check_stmt(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, sid: 
                         diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "exclusivity violation: cannot mutate immutable binding")
                     }
                 }
+                let ps = mvs_expr_local_ptr_scope(m, env, ar, s.c)
+                if ps > 0 {
+                    if lid >= 0 and (m.locals[usize(lid)].is_inout_param or (m.locals[usize(lid)].scope_depth == 1 and tp.depth > 0)) {
+                        diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "cannot store pointer to local variable into parameter: local escapes function scope")
+                    } else if lid >= 0 and ps > m.locals[usize(lid)].scope_depth {
+                        diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "cannot assign pointer to inner-scope local variable to outer-scope binding")
+                    }
+                }
+                var vs: [u8] = ""
+                var vsc: i32 = 0
+                let rhs_ty = ar.ptr[usize(s.c)].ty_id
+                let is_pure_view_rhs = ty_is_view(env, rhs_ty) and not ty_is_owned(env, ar, rhs_ty)
+                if is_pure_view_rhs {
+                    mvs_expr_view_src(m, env, ar, s.c, inout vs, inout vsc)
+                    if vsc > 0 {
+                        if lid >= 0 and m.locals[usize(lid)].is_inout_param and vsc > 1 {
+                            mvs_emit_view_escape_diag(ar, sid, s.line, s.col, "cannot store view referencing local variable into parameter", vs, inout diag)
+                        } else if lid >= 0 and vsc > m.locals[usize(lid)].scope_depth {
+                            mvs_emit_view_escape_diag(ar, sid, s.line, s.col, "cannot store view into longer-lived binding; references local", vs, inout diag)
+                        }
+                    }
+                }
                 if s.b == TK_EQ() {
-                    // Plain assignment re-initializes the target path
+                    mvs_consume_owned_expr(inout m, env, ar, s.c, inout diag)
+                    // Plain assignment re-initializes the target path and invalidates views of the mutated source
                     mvs_clear_moved(inout m, tp)
-                    if lid >= 0 and tp.depth == 0 {
-                        m.locals[usize(lid)].is_local_ptr = mvs_expr_is_local_ptr(m, env, ar, s.c)
+                    if lid >= 0 {
+                        mvs_invalidate_views_of(inout m, tp.root)
+                        if tp.depth == 0 {
+                            m.locals[usize(lid)].is_local_ptr = ps > 0
+                            m.locals[usize(lid)].local_ptr_scope = ps
+                            if is_pure_view_rhs {
+                                m.locals[usize(lid)].view_src = vs
+                                m.locals[usize(lid)].view_src_scope = vsc
+                            } else {
+                                m.locals[usize(lid)].view_src = ""
+                                m.locals[usize(lid)].view_src_scope = 0
+                            }
+                        } else {
+                            if ps > 0 {
+                                m.locals[usize(lid)].is_local_ptr = true
+                                if ps > m.locals[usize(lid)].local_ptr_scope {
+                                    m.locals[usize(lid)].local_ptr_scope = ps
+                                }
+                            }
+                            if is_pure_view_rhs and vsc > m.locals[usize(lid)].view_src_scope {
+                                m.locals[usize(lid)].view_src = vs
+                                m.locals[usize(lid)].view_src_scope = vsc
+                            }
+                        }
                     }
                 } else {
                     // Compound assignment reads target first
-                    if mvs_is_moved(inout m, tp) {
-                        diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "use of moved value")
+                    mvs_check_not_invalid(inout m, ar, sid, s.line, s.col, tp, inout diag)
+                    if lid >= 0 {
+                        mvs_invalidate_views_of(inout m, tp.root)
                     }
                 }
             } else {
@@ -521,9 +957,20 @@ fn mvs_check_stmt(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, sid: 
         if s.kind == NK_RETURN() {
             if s.a > 0 {
                 mvs_check_expr(inout m, env, ar, s.a, inout diag)
-                if mvs_expr_is_local_ptr(m, env, ar, s.a) {
+                if mvs_expr_local_ptr_scope(m, env, ar, s.a) > 0 {
                     diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "cannot return pointer to local variable: local escapes function scope")
+                } else {
+                    let rt = ar.ptr[usize(s.a)].ty_id
+                    if ty_is_view(env, rt) and not ty_is_owned(env, ar, rt) {
+                        var vs: [u8] = ""
+                        var vsc: i32 = 0
+                        mvs_expr_view_src(m, env, ar, s.a, inout vs, inout vsc)
+                        if vsc > 1 {
+                            mvs_emit_view_escape_diag(ar, sid, s.line, s.col, "cannot return view referencing local variable", vs, inout diag)
+                        }
+                    }
                 }
+                mvs_consume_owned_expr(inout m, env, ar, s.a, inout diag)
             }
             return
         }
@@ -563,6 +1010,38 @@ fn mvs_check_stmt(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, sid: 
     }
 }
 
+fn mvs_push_pat_binds(m: inout MvsChecker, ar: let AstArena, pat_id: i32) {
+    unsafe {
+        if pat_id <= 0 { return }
+        let pn = ar.ptr[usize(pat_id)]
+        let pk = pn.pad
+        if pk == PAT_BIND() {
+            mvs_push_local(inout m, ast_name(ar, pat_id), false, pn.ty_id)
+            return
+        }
+        if pk == PAT_VARIANT() or pk == PAT_ARRAY() {
+            var i: i32 = 0
+            while i < pn.b {
+                mvs_push_pat_binds(inout m, ar, ar.extra.ptr[usize(pn.a + i)])
+                i += 1
+            }
+            return
+        }
+        if pk == PAT_STRUCT() {
+            var i: i32 = 0
+            while i < pn.b {
+                let fid = ar.extra.ptr[usize(pn.a + i)]
+                mvs_push_pat_binds(inout m, ar, ar.ptr[usize(fid)].a)
+                i += 1
+            }
+            return
+        }
+        if pk == PAT_OR() and pn.b > 0 {
+            mvs_push_pat_binds(inout m, ar, ar.extra.ptr[usize(pn.a)])
+        }
+    }
+}
+
 fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: i32, diag: inout DiagBuf) {
     unsafe {
         if eid <= 0 {
@@ -571,18 +1050,31 @@ fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: 
         let e = ar.ptr[usize(eid)]
         if e.kind == NK_IDENT() {
             let p = extract_path(ar, eid)
-            if mvs_is_moved(inout m, p) {
-                diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "use of moved value")
-            }
+            mvs_check_not_invalid(inout m, ar, eid, e.line, e.col, p, inout diag)
             return
         }
         if e.kind == NK_UNARY() {
             if e.a == TK_SINK() {
                 let p = extract_path(ar, e.b)
-                if p.valid and mvs_is_moved(inout m, p) {
-                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "use of moved value")
-                } else if p.valid and not ty_is_copy(env, e.ty_id) {
-                    mvs_mark_moved(inout m, p)
+                if p.valid {
+                    let reason = mvs_is_moved_reason(inout m, p)
+                    if reason >= 0 {
+                        if reason == 1 {
+                            mvs_emit_view_invalid_diag(m, ar, eid, e.line, e.col, p, inout diag)
+                        } else {
+                            diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "use of moved value")
+                        }
+                    } else if ty_is_owned(env, ar, e.ty_id) {
+                        let lid = mvs_find_local(m, p.root)
+                        if lid >= 0 and (m.locals[usize(lid)].is_let_param or m.locals[usize(lid)].is_inout_param) {
+                            diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot move owned value out of borrowed parameter")
+                        } else {
+                            mvs_mark_moved_ex(inout m, p, 0)
+                            mvs_invalidate_views_of(inout m, p.root)
+                        }
+                    } else if not ty_is_copy(env, e.ty_id) {
+                        mvs_mark_moved_ex(inout m, p, 0)
+                    }
                 }
                 return
             }
@@ -601,9 +1093,7 @@ fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: 
         if e.kind == NK_FIELD_EXPR() {
             let p = extract_path(ar, eid)
             if p.valid {
-                if mvs_is_moved(inout m, p) {
-                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "use of moved value")
-                }
+                mvs_check_not_invalid(inout m, ar, eid, e.line, e.col, p, inout diag)
                 return
             }
             mvs_check_expr(inout m, env, ar, e.a, inout diag)
@@ -612,9 +1102,7 @@ fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: 
         if e.kind == NK_INDEX() {
             let p = extract_path(ar, eid)
             if p.valid {
-                if mvs_is_moved(inout m, p) {
-                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "use of moved value")
-                }
+                mvs_check_not_invalid(inout m, ar, eid, e.line, e.col, p, inout diag)
             } else {
                 mvs_check_expr(inout m, env, ar, e.a, inout diag)
             }
@@ -632,11 +1120,32 @@ fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: 
             mvs_check_expr(inout m, env, ar, e.b, inout diag)
             return
         }
+        if e.kind == NK_ARRAY_LIT() {
+            var ai: i32 = 0
+            while ai < e.b {
+                let el = ar.extra.ptr[usize(e.a + ai)]
+                mvs_check_expr(inout m, env, ar, el, inout diag)
+                mvs_consume_owned_expr(inout m, env, ar, el, inout diag)
+                ai += 1
+            }
+            return
+        }
+        if e.kind == NK_ARRAY_REPEAT() {
+            mvs_check_expr(inout m, env, ar, e.a, inout diag)
+            if e.c > 1 and ty_is_owned(env, ar, ar.ptr[usize(e.a)].ty_id) {
+                diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot repeat owned (non-Copy) value in array literal")
+            } else if e.c >= 1 {
+                mvs_consume_owned_expr(inout m, env, ar, e.a, inout diag)
+            }
+            return
+        }
         if e.kind == NK_STRUCT_LIT() {
             var fi: i32 = 0
             while fi < e.b {
                 let fid = ar.extra.ptr[usize(e.a + fi)]
-                mvs_check_expr(inout m, env, ar, ar.ptr[usize(fid)].a, inout diag)
+                let fval = ar.ptr[usize(fid)].a
+                mvs_check_expr(inout m, env, ar, fval, inout diag)
+                mvs_consume_owned_expr(inout m, env, ar, fval, inout diag)
                 fi += 1
             }
             return
@@ -662,19 +1171,24 @@ fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: 
         }
         if e.kind == NK_MATCH() {
             mvs_check_expr(inout m, env, ar, e.a, inout diag)
-            let before = mvs_snapshot(m)
+            var arm_entry = mvs_snapshot(m)
             var joined = mvs_snapshot(m)
             var ai: i32 = 0
             while ai < e.c {
                 let aid = ar.extra.ptr[usize(e.b + ai)]
                 let arm = ar.ptr[usize(aid)]
-                mvs_restore(inout m, before)
+                mvs_restore(inout m, arm_entry)
                 m.scope_depth += 1
-                var bi: i32 = 0
-                while bi < arm.c {
-                    let bid = ar.extra.ptr[usize(arm.b + bi)]
-                    mvs_push_local(inout m, ast_name(ar, bid), false, -1)
-                    bi += 1
+                mvs_push_pat_binds(inout m, ar, arm.a)
+                if arm.b > 0 {
+                    mvs_check_expr(inout m, env, ar, arm.b, inout diag)
+                    let after_g = mvs_snapshot(m)
+                    mvs_restore(inout m, arm_entry)
+                    mvs_union_from(inout m, after_g)
+                    snap_free(arm_entry)
+                    arm_entry = mvs_snapshot(m)
+                    mvs_restore(inout m, after_g)
+                    snap_free(after_g)
                 }
                 mvs_check_expr(inout m, env, ar, arm.d, inout diag)
                 mvs_pop_scope(inout m)
@@ -694,7 +1208,7 @@ fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: 
                 ai += 1
             }
             mvs_restore(inout m, joined)
-            snap_free(before)
+            snap_free(arm_entry)
             snap_free(joined)
             return
         }
@@ -722,10 +1236,8 @@ fn mvs_check_call(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, cid: 
             let path = extract_path(ar, arg_n.b)
 
             if path.valid {
-                // 1. Check if path was previously consumed (moved)
-                if mvs_is_moved(inout m, path) {
-                    diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "use of moved value")
-                }
+                // 1. Check if path was previously consumed (moved) or invalidated as a view
+                mvs_check_not_invalid(inout m, ar, aid, arg_n.line, arg_n.col, path, inout diag)
 
                 // 2. Mutability check for inout arguments
                 if mode == MODE_INOUT() {
@@ -761,14 +1273,46 @@ fn mvs_check_call(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, cid: 
             ai += 1
         }
 
-        // 4. Apply post-call move state transitions for `sink` args of non-Copy types
+        // Detect enum variant constructors so owned payloads passed by value are moved
+        let callee = ar.ptr[usize(c.a)]
+        var is_variant_ctor = false
+        if callee.kind == NK_IDENT() {
+            let cname = ast_name(ar, c.a)
+            if ty_find_fn(env, cname) < 0 and ty_find_variant_for(env, cname, c.ty_id) >= 0 {
+                is_variant_ctor = true
+            }
+        } else if callee.kind == NK_FIELD_EXPR() and c.pad == 0 {
+            is_variant_ctor = true
+        }
+
+        // 4. Apply post-call move & view-invalidation transitions
         var ki: usize = 0
         while ki < active_len {
             let act = active[ki]
-            if act.mode == MODE_SINK() and not ty_is_copy(env, act.ty_id) {
-                mvs_mark_moved(inout m, act.path)
+            if act.mode == MODE_SINK() {
+                if ty_is_owned(env, ar, act.ty_id) {
+                    let lid = mvs_find_local(m, act.path.root)
+                    if lid >= 0 and (m.locals[usize(lid)].is_let_param or m.locals[usize(lid)].is_inout_param) {
+                        diag_error(inout diag, ast_file(ar, cid), act.line, act.col, "cannot move owned value out of borrowed parameter")
+                    } else {
+                        mvs_mark_moved_ex(inout m, act.path, 0)
+                        mvs_invalidate_views_of(inout m, act.path.root)
+                    }
+                } else if not ty_is_copy(env, act.ty_id) {
+                    mvs_mark_moved_ex(inout m, act.path, 0)
+                }
+            } else if act.mode == MODE_INOUT() {
+                mvs_invalidate_views_of(inout m, act.path.root)
             }
             ki += 1
+        }
+        if is_variant_ctor {
+            ai = 0
+            while ai < c.c {
+                let ax = ar.ptr[usize(ar.extra.ptr[usize(c.b + ai)])].b
+                mvs_consume_owned_expr(inout m, env, ar, ax, inout diag)
+                ai += 1
+            }
         }
         mem_free(active as *mut u8)
     }

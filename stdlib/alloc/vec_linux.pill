@@ -2,8 +2,8 @@
 // Automatically selected for `import std.alloc.vec` when building with --target=linux.
 // Zero GC, zero libc; private backing fields, checked indexing, and overflow-safe mmap/munmap growth.
 
-extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8
-extern "C" fn munmap(addr: *mut u8, len: u64) -> i32
+import std.core.alloc
+
 extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
 extern "C" fn exit_group(code: i32)
 
@@ -27,8 +27,8 @@ pub fn vec_i64_new(init_cap: usize) -> VecI64 {
     if c > 0x00FFFFFFFFFFFFFF {
         vec_panic("panic: VecI64 allocation size overflow\n")
     }
-    // SAFETY: `c * 8` cannot overflow; anonymous private mmap returns zeroed memory or MAP_FAILED (-1).
-    let raw = unsafe { mmap(0, u64(c * 8), 3, 34, -1, 0) }
+    // SAFETY: `c * 8` cannot overflow; allocates `c` zeroed i64 slots via configured allocator.
+    let raw = pill_alloc_zeroed(c * 8, 8)
     if (raw as usize) == 0 or i64(raw as usize) < 0 {
         vec_panic("panic: VecI64 out of memory\n")
     }
@@ -51,15 +51,15 @@ pub fn vec_i64_cap(v: let VecI64) -> usize {
 
 pub fn vec_i64_push(v: inout VecI64, val: i64) {
     if v.len >= v.cap {
-        let old_bytes = u64(v.cap * 8)
+        let old_bytes = v.cap * 8
         var ncap = v.cap * 2
         if ncap < 8 { ncap = 8 }
         if v.cap > 0x007FFFFFFFFFFFFF or ncap > 0x00FFFFFFFFFFFFFF {
             vec_panic("panic: VecI64 capacity overflow\n")
         }
-        // SAFETY: `ncap * 8` cannot overflow; copies `v.len <= v.cap < ncap` valid elements and unmaps old buffer.
+        // SAFETY: `ncap * 8` cannot overflow; copies `v.len <= v.cap < ncap` valid elements and frees old buffer.
         unsafe {
-            let raw = mmap(0, u64(ncap * 8), 3, 34, -1, 0)
+            let raw = pill_alloc_zeroed(ncap * 8, 8)
             if (raw as usize) == 0 or i64(raw as usize) < 0 {
                 vec_panic("panic: VecI64 out of memory\n")
             }
@@ -70,7 +70,7 @@ pub fn vec_i64_push(v: inout VecI64, val: i64) {
                 i += 1
             }
             if (v.ptr as usize) != 0 and old_bytes > 0 {
-                munmap(v.ptr as *mut u8, old_bytes)
+                pill_alloc_free(v.ptr as *mut u8, old_bytes, 8)
             }
             v.ptr = np
             v.cap = ncap
@@ -101,16 +101,19 @@ pub fn vec_i64_clear(v: inout VecI64) {
     v.len = 0
 }
 
-pub fn vec_i64_free(v: inout VecI64) {
+pub fn vec_i64_as_slice(v: let VecI64) -> [i64] {
+    // SAFETY: `v.ptr` maps `v.len <= v.cap` initialized i64 elements while `v` is unmodified and unfreed.
+    return unsafe { make_slice(v.ptr, v.len) }
+}
+
+@drop
+pub fn vec_i64_free(v: sink VecI64) {
     if (v.ptr as usize) != 0 {
-        // SAFETY: `v.ptr` was mapped with size `v.cap * 8` and is nulled immediately after munmap.
+        // SAFETY: `v.ptr` was allocated with `(v.cap * 8, 8)`; `sink` ownership prevents double-free/UAF.
         unsafe {
-            munmap(v.ptr as *mut u8, u64(v.cap * 8))
-            v.ptr = 0 as *mut i64
+            pill_alloc_free(v.ptr as *mut u8, v.cap * 8, 8)
         }
     }
-    v.len = 0
-    v.cap = 0
 }
 
 pub struct VecI32 {
@@ -125,8 +128,8 @@ pub fn vec_i32_new(init_cap: usize) -> VecI32 {
     if c > 0x00FFFFFFFFFFFFFF {
         vec_panic("panic: VecI32 allocation size overflow\n")
     }
-    // SAFETY: `c * 4` cannot overflow; anonymous private mmap returns zeroed memory or MAP_FAILED (-1).
-    let raw = unsafe { mmap(0, u64(c * 4), 3, 34, -1, 0) }
+    // SAFETY: `c * 4` cannot overflow; allocates `c` zeroed i32 slots via configured allocator.
+    let raw = pill_alloc_zeroed(c * 4, 8)
     if (raw as usize) == 0 or i64(raw as usize) < 0 {
         vec_panic("panic: VecI32 out of memory\n")
     }
@@ -149,15 +152,15 @@ pub fn vec_i32_cap(v: let VecI32) -> usize {
 
 pub fn vec_i32_push(v: inout VecI32, val: i32) {
     if v.len >= v.cap {
-        let old_bytes = u64(v.cap * 4)
+        let old_bytes = v.cap * 4
         var ncap = v.cap * 2
         if ncap < 8 { ncap = 8 }
         if v.cap > 0x007FFFFFFFFFFFFF or ncap > 0x00FFFFFFFFFFFFFF {
             vec_panic("panic: VecI32 capacity overflow\n")
         }
-        // SAFETY: `ncap * 4` cannot overflow; copies `v.len <= v.cap < ncap` valid elements and unmaps old buffer.
+        // SAFETY: `ncap * 4` cannot overflow; copies `v.len <= v.cap < ncap` valid elements and frees old buffer.
         unsafe {
-            let raw = mmap(0, u64(ncap * 4), 3, 34, -1, 0)
+            let raw = pill_alloc_zeroed(ncap * 4, 8)
             if (raw as usize) == 0 or i64(raw as usize) < 0 {
                 vec_panic("panic: VecI32 out of memory\n")
             }
@@ -168,7 +171,7 @@ pub fn vec_i32_push(v: inout VecI32, val: i32) {
                 i += 1
             }
             if (v.ptr as usize) != 0 and old_bytes > 0 {
-                munmap(v.ptr as *mut u8, old_bytes)
+                pill_alloc_free(v.ptr as *mut u8, old_bytes, 8)
             }
             v.ptr = np
             v.cap = ncap
@@ -195,14 +198,17 @@ pub fn vec_i32_set(v: inout VecI32, idx: usize, val: i32) {
     unsafe { v.ptr[idx] = val }
 }
 
-pub fn vec_i32_free(v: inout VecI32) {
+pub fn vec_i32_as_slice(v: let VecI32) -> [i32] {
+    // SAFETY: `v.ptr` maps `v.len <= v.cap` initialized i32 elements while `v` is unmodified and unfreed.
+    return unsafe { make_slice(v.ptr, v.len) }
+}
+
+@drop
+pub fn vec_i32_free(v: sink VecI32) {
     if (v.ptr as usize) != 0 {
-        // SAFETY: `v.ptr` was mapped with size `v.cap * 4` and is nulled immediately after munmap.
+        // SAFETY: `v.ptr` was allocated with `(v.cap * 4, 8)`; `sink` ownership prevents double-free/UAF.
         unsafe {
-            munmap(v.ptr as *mut u8, u64(v.cap * 4))
-            v.ptr = 0 as *mut i32
+            pill_alloc_free(v.ptr as *mut u8, v.cap * 4, 8)
         }
     }
-    v.len = 0
-    v.cap = 0
 }

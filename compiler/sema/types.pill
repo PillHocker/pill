@@ -11,6 +11,7 @@ pub fn TY_ENUM() -> i32   { return 6 }
 pub fn TY_ERROR() -> i32  { return 7 }
 pub fn TY_FLOAT() -> i32  { return 8 }
 pub fn TY_VEC() -> i32    { return 9 }
+pub fn TY_ARRAY() -> i32  { return 10 }
 
 // Fixed primitive TypeId indices
 pub fn TID_VOID() -> i32    { return 0 }
@@ -135,6 +136,19 @@ pub struct GenDecl {
     pad2: i32,
 }
 
+// sizeof(ConstEntry) = 48 bytes (16 + 6 * i32 + u64)
+// val_kind: 0=uneval, 1=int/byte/bool, 2=float, 3=string, 4=array, -1=evaluating(cycle), -2=error
+pub struct ConstEntry {
+    name: [u8],
+    ty_id: i32,
+    val_kind: i32,
+    scope_depth: i32,
+    decl_id: i32,
+    str_nid: i32,
+    pad: i32,
+    int_val: u64,
+}
+
 pub struct TypeEnv {
     types: *mut TypeEntry,
     types_len: usize,
@@ -189,6 +203,13 @@ pub struct TypeEnv {
     gen_decls_cap: usize,
 
     subscripts: IntPool,
+    struct_drop_fn: IntPool,
+    struct_layout_done: IntPool,
+    enum_layout_done: IntPool,
+
+    consts: *mut ConstEntry,
+    consts_len: usize,
+    consts_cap: usize,
 
     subst_names: ArgList,
     subst_tids: IntPool,
@@ -256,6 +277,13 @@ pub fn ty_env_new() -> TypeEnv {
             gen_decls_cap: 32,
 
             subscripts: intpool_new(16),
+            struct_drop_fn: intpool_new(64),
+            struct_layout_done: intpool_new(64),
+            enum_layout_done: intpool_new(64),
+
+            consts: mem_alloc(usize(64 * 48)) as *mut ConstEntry,
+            consts_len: 0,
+            consts_cap: 64,
 
             subst_names: ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 },
             subst_tids: intpool_new(16),
@@ -420,6 +448,8 @@ fn ty_add_struct(env: inout TypeEnv, se: StructEntry) -> i32 {
         let id = i32(env.structs_len)
         env.structs[env.structs_len] = se
         env.structs_len += 1
+        intpool_push(inout env.struct_drop_fn, -1)
+        intpool_push(inout env.struct_layout_done, 0)
         ty_st_hash_insert(inout env, id)
         return id
     }
@@ -455,6 +485,7 @@ fn ty_add_enum(env: inout TypeEnv, ee: EnumEntry) -> i32 {
         let id = i32(env.enums_len)
         env.enums[env.enums_len] = ee
         env.enums_len += 1
+        intpool_push(inout env.enum_layout_done, 0)
         return id
     }
 }
@@ -530,7 +561,100 @@ fn ty_pop_scope(env: inout TypeEnv) {
         while env.locals_len > 0 and env.locals[env.locals_len - 1].scope_depth == env.scope_depth {
             env.locals_len -= 1
         }
+        while env.consts_len > 0 and env.consts[env.consts_len - 1].scope_depth == env.scope_depth {
+            env.consts_len -= 1
+        }
         env.scope_depth -= 1
+    }
+}
+
+fn ty_add_const(env: inout TypeEnv, ce: ConstEntry) -> i32 {
+    unsafe {
+        if env.consts_len >= env.consts_cap {
+            let ncap = env.consts_cap * 2
+            let np = mem_alloc(ncap * 48) as *mut ConstEntry
+            mem_copy(np as *mut u8, env.consts as *u8, env.consts_len * 48)
+            mem_free(env.consts as *mut u8)
+            env.consts = np
+            env.consts_cap = ncap
+        }
+        let id = i32(env.consts_len)
+        env.consts[env.consts_len] = ce
+        env.consts_len += 1
+        return id
+    }
+}
+
+pub fn ty_find_const(env: let TypeEnv, name: [u8]) -> i32 {
+    unsafe {
+        var i = isize(env.consts_len) - 1
+        while i >= 0 {
+            if bytes_eq(env.consts[usize(i)].name, name) {
+                return i32(i)
+            }
+            i -= 1
+        }
+        return -1
+    }
+}
+
+fn ty_ident_is_const(env: let TypeEnv, name: [u8]) -> bool {
+    unsafe {
+        let cid = ty_find_const(env, name)
+        if cid < 0 { return false }
+        let lid = ty_lookup_local(env, name)
+        if lid >= 0 and env.locals[usize(lid)].scope_depth >= env.consts[usize(cid)].scope_depth {
+            return false
+        }
+        return true
+    }
+}
+
+pub fn ty_wrap_int_bits(val: i64, tid: i32) -> u64 {
+    if tid == TID_BOOL() {
+        if val != 0 { return 1 }
+        return 0
+    }
+    let u = u64(val)
+    if tid == TID_U8() { return u & 0xFF }
+    if tid == TID_U16() { return u & 0xFFFF }
+    if tid == TID_U32() { return u & 0xFFFFFFFF }
+    if tid == TID_I8() {
+        let b = u & 0xFF
+        if (b & 0x80) != 0 { return b | 0xFFFFFFFFFFFFFF00 }
+        return b
+    }
+    if tid == TID_I16() {
+        let b = u & 0xFFFF
+        if (b & 0x8000) != 0 { return b | 0xFFFFFFFFFFFF0000 }
+        return b
+    }
+    if tid == TID_I32() {
+        let b = u & 0xFFFFFFFF
+        if (b & 0x80000000) != 0 { return b | 0xFFFFFFFF00000000 }
+        return b
+    }
+    return u
+}
+
+pub fn ty_array(env: inout TypeEnv, elem: i32, arr_len: i32) -> i32 {
+    unsafe {
+        var i: usize = 21
+        while i < env.types_len {
+            let t = env.types[i]
+            if t.kind == TY_ARRAY() and t.elem_or_sym == elem and t.signed_or_mut == arr_len {
+                return i32(i)
+            }
+            i += 1
+        }
+        let et = env.types[usize(elem)]
+        var al = et.align
+        if al < 1 { al = 1 }
+        let stride = align_up_i32(et.size, al)
+        return ty_add_type(inout env, TypeEntry {
+            kind: TY_ARRAY(), size: stride * arr_len, align: al,
+            signed_or_mut: arr_len, elem_or_sym: elem, pad: 0,
+        })
     }
 }
 
@@ -790,6 +914,14 @@ pub fn ty_append_type_name(env: let TypeEnv, tid: i32, buf: inout ByteBuf) {
             bytebuf_push(inout buf, b']')
             return
         }
+        if t.kind == TY_ARRAY() {
+            bytebuf_push(inout buf, b'[')
+            ty_append_type_name(env, t.elem_or_sym, inout buf)
+            bytebuf_push(inout buf, b';')
+            bytebuf_append_i64(inout buf, i64(t.signed_or_mut))
+            bytebuf_push(inout buf, b']')
+            return
+        }
         if t.kind == TY_STRUCT() {
             bytebuf_append(inout buf, env.structs[usize(t.elem_or_sym)].name)
             return
@@ -821,6 +953,7 @@ pub fn ty_make_vec(env: inout TypeEnv, elem_tid: i32, name: [u8]) -> i32 {
         ty_add_struct(inout env, StructEntry {
             name: name, fields_start: fstart, fields_count: 3, ty_id: tid, decl_id: 0,
         })
+        env.struct_layout_done.ptr[usize(sym)] = 1
         return tid
     }
 }
@@ -860,6 +993,7 @@ pub fn ty_make_result(env: inout TypeEnv, ok_tid: i32, err_tid: i32, name: [u8])
         ty_add_enum(inout env, EnumEntry {
             name: name, vars_start: vstart, vars_count: 2, ty_id: tid, decl_id: 0,
         })
+        env.enum_layout_done.ptr[usize(sym)] = 1
         return tid
     }
 }
@@ -891,6 +1025,7 @@ pub fn ty_make_option(env: inout TypeEnv, elem_tid: i32, name: [u8]) -> i32 {
         ty_add_enum(inout env, EnumEntry {
             name: name, vars_start: vstart, vars_count: 2, ty_id: tid, decl_id: 0,
         })
+        env.enum_layout_done.ptr[usize(sym)] = 1
         return tid
     }
 }
@@ -935,8 +1070,8 @@ pub fn ty_is_copy(env: let TypeEnv, tid: i32) -> bool {
             return true
         }
         let k = env.types[usize(tid)].kind
-        // Structs and enums are non-Copy (tracked for MVS `sink` moves); primitives/ptrs/slices are Copy.
-        if k == TY_STRUCT() or k == TY_ENUM() {
+        // Structs, enums, and fixed arrays are non-Copy (aggregates); primitives/ptrs/slices are Copy.
+        if k == TY_STRUCT() or k == TY_ENUM() or k == TY_ARRAY() {
             return false
         }
         return true
@@ -967,6 +1102,9 @@ fn ty_same(env: let TypeEnv, a: i32, b: i32) -> bool {
         }
         if ta.kind == TY_SLICE() {
             return ty_same(env, ta.elem_or_sym, tb.elem_or_sym)
+        }
+        if ta.kind == TY_ARRAY() {
+            return ta.signed_or_mut == tb.signed_or_mut and ty_same(env, ta.elem_or_sym, tb.elem_or_sym)
         }
         return false
     }
@@ -1021,7 +1159,7 @@ fn ty_assignable(env: let TypeEnv, ar: inout AstArena, dst: i32, src_id: i32, sr
         }
         let dt = env.types[usize(dst)]
         let sn = ar.ptr[usize(src_id)]
-        if sn.kind == NK_INT() and dt.kind == TY_INT() {
+        if sn.kind == NK_INT() and sn.pad == 0 and dt.kind == TY_INT() {
             ar.ptr[usize(src_id)].ty_id = dst
             return true
         }
@@ -1041,7 +1179,7 @@ fn ty_assignable(env: let TypeEnv, ar: inout AstArena, dst: i32, src_id: i32, sr
     }
 }
 
-fn ty_resolve_ref(env: inout TypeEnv, ar: let AstArena, ref_id: i32, diag: inout DiagBuf) -> i32 {
+fn ty_resolve_ref(env: inout TypeEnv, ar: inout AstArena, ref_id: i32, diag: inout DiagBuf) -> i32 {
     unsafe {
         if ref_id <= 0 {
             return TID_VOID()
@@ -1069,17 +1207,64 @@ fn ty_resolve_ref(env: inout TypeEnv, ar: let AstArena, ref_id: i32, diag: inout
             return TID_ERROR()
         }
         if n.kind == NK_TY_SLICE() {
-            let elem = ty_resolve_ref(env, ar, n.a, inout diag)
+            let elem = ty_resolve_ref(inout env, inout ar, n.a, inout diag)
             return ty_slice(inout env, elem)
         }
+        if n.kind == NK_TY_ARRAY() {
+            let elem = ty_resolve_ref(inout env, inout ar, n.a, inout diag)
+            if elem == TID_ERROR() { return TID_ERROR() }
+            let len_expr = n.b
+            // Evaluate array length in an empty local scope (constants only)
+            let saved_locals_len = env.locals_len
+            let saved_locals_bytes = saved_locals_len * 32
+            var saved_buf = 0 as *mut u8
+            if saved_locals_bytes > 0 {
+                saved_buf = mem_alloc(saved_locals_bytes)
+                mem_copy(saved_buf, env.locals as *u8, saved_locals_bytes)
+            }
+            env.locals_len = 0
+            let lt = check_expr(inout env, inout ar, len_expr, TID_USIZE(), inout diag)
+            var eval_ok = false
+            var len_v: i64 = 0
+            if lt != TID_ERROR() {
+                if env.types[usize(lt)].kind != TY_INT() {
+                    diag_error(inout diag, ast_file(ar, len_expr), ar.ptr[usize(len_expr)].line, ar.ptr[usize(len_expr)].col, "fixed array length must be an integer constant")
+                } else {
+                    len_v = vm_eval_const_i64(inout env, inout ar, len_expr, inout eval_ok, inout diag)
+                    if not eval_ok {
+                        diag_error(inout diag, ast_file(ar, len_expr), ar.ptr[usize(len_expr)].line, ar.ptr[usize(len_expr)].col, "fixed array length must be a compile-time constant expression")
+                    }
+                }
+            }
+            env.locals_len = saved_locals_len
+            if saved_locals_bytes > 0 {
+                mem_copy(env.locals as *mut u8, saved_buf, saved_locals_bytes)
+                mem_free(saved_buf)
+            }
+            if not eval_ok { return TID_ERROR() }
+            if len_v < 0 {
+                diag_error(inout diag, ast_file(ar, len_expr), ar.ptr[usize(len_expr)].line, ar.ptr[usize(len_expr)].col, "fixed array length cannot be negative")
+                return TID_ERROR()
+            }
+            let et = env.types[usize(elem)]
+            var al = et.align
+            if al < 1 { al = 1 }
+            let stride = i64(align_up_i32(et.size, al))
+            if len_v > 16777216 or (stride > 0 and len_v * stride > 67108864) {
+                diag_error(inout diag, ast_file(ar, ref_id), ar.ptr[usize(ref_id)].line, ar.ptr[usize(ref_id)].col, "fixed array size exceeds limit")
+                return TID_ERROR()
+            }
+            return ty_array(inout env, elem, i32(len_v))
+        }
         if n.kind == NK_TY_PTR() {
-            let elem = ty_resolve_ref(env, ar, n.a, inout diag)
+            let elem = ty_resolve_ref(inout env, inout ar, n.a, inout diag)
             return ty_ptr(inout env, elem, n.b)
         }
         if n.kind == NK_TY_GENERIC() {
             let base = ast_name(ar, ref_id)
             if bytes_eq(base, "Vec") and n.b == 1 {
-                let t0 = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(n.a)], inout diag)
+                let r0 = ar.extra.ptr[usize(n.a)]
+                let t0 = ty_resolve_ref(inout env, inout ar, r0, inout diag)
                 if t0 == TID_ERROR() { return TID_ERROR() }
                 var mb = bytebuf_new(32)
                 bytebuf_append(inout mb, "Vec[")
@@ -1095,7 +1280,8 @@ fn ty_resolve_ref(env: inout TypeEnv, ar: let AstArena, ref_id: i32, diag: inout
                 return ty_make_vec(inout env, t0, mname)
             }
             if bytes_eq(base, "Option") and n.b == 1 {
-                let t0 = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(n.a)], inout diag)
+                let r0 = ar.extra.ptr[usize(n.a)]
+                let t0 = ty_resolve_ref(inout env, inout ar, r0, inout diag)
                 if t0 == TID_ERROR() { return TID_ERROR() }
                 var mb = bytebuf_new(32)
                 bytebuf_append(inout mb, "Option[")
@@ -1111,8 +1297,10 @@ fn ty_resolve_ref(env: inout TypeEnv, ar: let AstArena, ref_id: i32, diag: inout
                 return ty_make_option(inout env, t0, mname)
             }
             if bytes_eq(base, "Result") and n.b == 2 {
-                let t0 = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(n.a)], inout diag)
-                let t1 = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(n.a + 1)], inout diag)
+                let r0 = ar.extra.ptr[usize(n.a)]
+                let r1 = ar.extra.ptr[usize(n.a + 1)]
+                let t0 = ty_resolve_ref(inout env, inout ar, r0, inout diag)
+                let t1 = ty_resolve_ref(inout env, inout ar, r1, inout diag)
                 if t0 == TID_ERROR() or t1 == TID_ERROR() { return TID_ERROR() }
                 var mb = bytebuf_new(48)
                 bytebuf_append(inout mb, "Result[")
@@ -1144,7 +1332,8 @@ fn ty_resolve_ref(env: inout TypeEnv, ar: let AstArena, ref_id: i32, diag: inout
                 var ai: i32 = 0
                 while ai < n.b {
                     if ai > 0 { bytebuf_push(inout mb, b',') }
-                    let atid = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(n.a + ai)], inout diag)
+                    let aref = ar.extra.ptr[usize(n.a + ai)]
+                    let atid = ty_resolve_ref(inout env, inout ar, aref, inout diag)
                     if atid == TID_ERROR() {
                         mem_free(mb.ptr)
                         mem_free(arg_tids.ptr as *mut u8)
@@ -1178,7 +1367,8 @@ fn ty_resolve_ref(env: inout TypeEnv, ar: let AstArena, ref_id: i32, diag: inout
                 var fi: i32 = 0
                 while fi < sd.b {
                     let fid = ar.extra.ptr[usize(sd.a + fi)]
-                    let ftid = ty_resolve_ref(inout env, ar, ar.ptr[usize(fid)].a, inout diag)
+                    let fref = ar.ptr[usize(fid)].a
+                    let ftid = ty_resolve_ref(inout env, inout ar, fref, inout diag)
                     intpool_push(inout ftids, ftid)
                     fi += 1
                 }
@@ -1211,6 +1401,7 @@ fn ty_resolve_ref(env: inout TypeEnv, ar: let AstArena, ref_id: i32, diag: inout
                 ty_add_struct(inout env, StructEntry {
                     name: mname, fields_start: fstart, fields_count: sd.b, ty_id: tid, decl_id: 0,
                 })
+                env.struct_layout_done.ptr[usize(sym)] = 1
                 return tid
             }
             // User-defined generic enum instantiation: EnumName[T0, T1, ...]
@@ -1228,7 +1419,8 @@ fn ty_resolve_ref(env: inout TypeEnv, ar: let AstArena, ref_id: i32, diag: inout
                 var ai: i32 = 0
                 while ai < n.b {
                     if ai > 0 { bytebuf_push(inout mb, b',') }
-                    let atid = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(n.a + ai)], inout diag)
+                    let aref = ar.extra.ptr[usize(n.a + ai)]
+                    let atid = ty_resolve_ref(inout env, inout ar, aref, inout diag)
                     if atid == TID_ERROR() {
                         mem_free(mb.ptr)
                         mem_free(arg_tids.ptr as *mut u8)
@@ -1264,7 +1456,8 @@ fn ty_resolve_ref(env: inout TypeEnv, ar: let AstArena, ref_id: i32, diag: inout
                     let vn = ar.ptr[usize(vid)]
                     var ti: i32 = 0
                     while ti < vn.b {
-                        let ptid = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(vn.a + ti)], inout diag)
+                        let tref = ar.extra.ptr[usize(vn.a + ti)]
+                        let ptid = ty_resolve_ref(inout env, inout ar, tref, inout diag)
                         intpool_push(inout all_ptids, ptid)
                         ti += 1
                     }
@@ -1317,12 +1510,371 @@ fn ty_resolve_ref(env: inout TypeEnv, ar: let AstArena, ref_id: i32, diag: inout
                 ty_add_enum(inout env, EnumEntry {
                     name: mname, vars_start: vstart, vars_count: ed.b, ty_id: tid, decl_id: 0,
                 })
+                env.enum_layout_done.ptr[usize(sym)] = 1
                 return tid
             }
             diag_error(inout diag, ast_file(ar, ref_id), n.line, n.col, "unknown generic type or wrong type argument count")
             return TID_ERROR()
         }
         return TID_ERROR()
+    }
+}
+
+fn ty_type_layout_ready(env: let TypeEnv, tid: i32, depth: i32) -> bool {
+    unsafe {
+        if depth >= 16 or tid < 0 or usize(tid) >= env.types_len {
+            return true
+        }
+        let t = env.types[usize(tid)]
+        if t.kind == TY_STRUCT() {
+            return env.struct_layout_done.ptr[usize(t.elem_or_sym)] != 0
+        }
+        if t.kind == TY_ENUM() {
+            return env.enum_layout_done.ptr[usize(t.elem_or_sym)] != 0
+        }
+        if t.kind == TY_ARRAY() {
+            return ty_type_layout_ready(env, t.elem_or_sym, depth + 1)
+        }
+        return true
+    }
+}
+
+pub fn ty_resolve_ref_for_size(env: inout TypeEnv, ar: inout AstArena, ref_id: i32, query_nid: i32, diag: inout DiagBuf) -> i32 {
+    unsafe {
+        let tid = ty_resolve_ref(inout env, inout ar, ref_id, inout diag)
+        if tid != TID_ERROR() and not ty_type_layout_ready(env, tid, 0) {
+            let qn = ar.ptr[usize(query_nid)]
+            diag_error(inout diag, ast_file(ar, query_nid), qn.line, qn.col, "cannot evaluate @size_of/@align_of before type layout is complete")
+            return TID_ERROR()
+        }
+        return tid
+    }
+}
+
+fn ty_eval_const_float(env: inout TypeEnv, ar: inout AstArena, eid: i32, dst_ty: i32, ok: inout bool, diag: inout DiagBuf) -> u64 {
+    unsafe {
+        ok = false
+        if eid <= 0 { return 0 }
+        let e = ar.ptr[usize(eid)]
+        if e.kind == NK_FLOAT() {
+            ok = true
+            if e.pad == 1 {
+                if dst_ty == TID_F32() and e.ty_id == TID_F64() {
+                    return mir_f64_to_f32_bits(e.int_val)
+                }
+                if dst_ty == TID_F64() and e.ty_id == TID_F32() {
+                    return mir_f32_to_f64_bits(e.int_val)
+                }
+                return e.int_val
+            }
+            if dst_ty == TID_F32() {
+                return e.int_val
+            }
+            if e.name_len > 0 {
+                return lex_parse_f64_bits(ast_name(ar, eid))
+            }
+            return mir_f32_to_f64_bits(e.int_val)
+        }
+        if e.kind == NK_INT() or e.kind == NK_BYTE() {
+            ok = true
+            let fb = mir_i64_to_f64_bits(i64(e.int_val))
+            if dst_ty == TID_F32() { return mir_f64_to_f32_bits(fb) }
+            return fb
+        }
+        if e.kind == NK_IDENT() {
+            let cid = ty_find_const(env, ast_name(ar, eid))
+            if cid >= 0 {
+                ty_eval_const_entry(inout env, inout ar, cid, inout diag)
+                let ce = env.consts[usize(cid)]
+                if ce.val_kind == 2 {
+                    ok = true
+                    if dst_ty == TID_F32() and ce.ty_id == TID_F64() { return mir_f64_to_f32_bits(ce.int_val) }
+                    if dst_ty == TID_F64() and ce.ty_id == TID_F32() { return mir_f32_to_f64_bits(ce.int_val) }
+                    return ce.int_val
+                }
+                if ce.val_kind == 1 {
+                    ok = true
+                    let fb = mir_i64_to_f64_bits(i64(ce.int_val))
+                    if dst_ty == TID_F32() { return mir_f64_to_f32_bits(fb) }
+                    return fb
+                }
+            }
+            return 0
+        }
+        if e.kind == NK_CAST() {
+            let cast_ty = ty_resolve_ref(inout env, inout ar, e.b, inout diag)
+            var inner_ok = false
+            let iv = ty_eval_const_float(inout env, inout ar, e.a, cast_ty, inout inner_ok, inout diag)
+            if not inner_ok { return 0 }
+            ok = true
+            if dst_ty == TID_F32() and cast_ty == TID_F64() { return mir_f64_to_f32_bits(iv) }
+            if dst_ty == TID_F64() and cast_ty == TID_F32() { return mir_f32_to_f64_bits(iv) }
+            return iv
+        }
+        if e.kind == NK_CALL() and ar.ptr[usize(e.a)].kind == NK_IDENT() and e.c == 1 {
+            let pid = ty_lookup_prim(ast_name(ar, e.a))
+            if pid == TID_F32() or pid == TID_F64() {
+                let ax = ar.ptr[usize(ar.extra.ptr[usize(e.b)])].b
+                var inner_ok = false
+                let iv = ty_eval_const_float(inout env, inout ar, ax, pid, inout inner_ok, inout diag)
+                if not inner_ok { return 0 }
+                ok = true
+                if dst_ty == TID_F32() and pid == TID_F64() { return mir_f64_to_f32_bits(iv) }
+                if dst_ty == TID_F64() and pid == TID_F32() { return mir_f32_to_f64_bits(iv) }
+                return iv
+            }
+        }
+        if e.kind == NK_UNARY() and e.a == TK_MINUS() {
+            var inner_ok = false
+            let iv = ty_eval_const_float(inout env, inout ar, e.b, dst_ty, inout inner_ok, inout diag)
+            if not inner_ok { return 0 }
+            ok = true
+            if dst_ty == TID_F32() { return iv ^ 0x80000000 }
+            return iv ^ 0x8000000000000000
+        }
+        if e.kind == NK_BINARY() and (e.b == TK_PLUS() or e.b == TK_MINUS() or e.b == TK_STAR() or e.b == TK_SLASH()) {
+            var lok = false
+            var rok = false
+            let lv = ty_eval_const_float(inout env, inout ar, e.a, TID_F64(), inout lok, inout diag)
+            let rv = ty_eval_const_float(inout env, inout ar, e.c, TID_F64(), inout rok, inout diag)
+            if not lok or not rok { return 0 }
+            var res: u64 = 0
+            if e.b == TK_PLUS() { res = mir_f64_add_bits(lv, rv) }
+            else if e.b == TK_MINUS() { res = mir_f64_add_bits(lv, rv ^ 0x8000000000000000) }
+            else if e.b == TK_STAR() { res = mir_f64_mul_bits(lv, rv) }
+            else { res = mir_f64_div_bits(lv, rv) }
+            ok = true
+            if dst_ty == TID_F32() { return mir_f64_to_f32_bits(res) }
+            return res
+        }
+        return 0
+    }
+}
+
+fn ty_eval_const_array_item(env: inout TypeEnv, ar: inout AstArena, eid: i32, elem_ty: i32, diag: inout DiagBuf) -> bool {
+    unsafe {
+        if eid <= 0 or elem_ty == TID_ERROR() { return false }
+        let tk = env.types[usize(elem_ty)].kind
+        if tk == TY_INT() or tk == TY_BOOL() {
+            var ok = false
+            let v = vm_eval_const_i64(inout env, inout ar, eid, inout ok, inout diag)
+            if not ok { return false }
+            let bits = ty_wrap_int_bits(v, elem_ty)
+            if elem_ty == TID_BOOL() { ar.ptr[usize(eid)].kind = NK_BOOL() }
+            else { ar.ptr[usize(eid)].kind = NK_INT() }
+            ar.ptr[usize(eid)].int_val = bits
+            ar.ptr[usize(eid)].ty_id = elem_ty
+            return true
+        }
+        if tk == TY_FLOAT() {
+            var ok = false
+            let bits = ty_eval_const_float(inout env, inout ar, eid, elem_ty, inout ok, inout diag)
+            if not ok { return false }
+            ar.ptr[usize(eid)].kind = NK_FLOAT()
+            ar.ptr[usize(eid)].name_start = 0
+            ar.ptr[usize(eid)].name_len = 0
+            ar.ptr[usize(eid)].pad = 1
+            ar.ptr[usize(eid)].int_val = bits
+            ar.ptr[usize(eid)].ty_id = elem_ty
+            return true
+        }
+        if tk == TY_SLICE() and env.types[usize(elem_ty)].elem_or_sym == TID_U8() {
+            return ar.ptr[usize(eid)].kind == NK_STRING()
+        }
+        if tk == TY_ARRAY() {
+            let sub_elem = env.types[usize(elem_ty)].elem_or_sym
+            let n = ar.ptr[usize(eid)]
+            if n.kind == NK_ARRAY_LIT() {
+                var i: i32 = 0
+                while i < n.b {
+                    let ch = ar.extra.ptr[usize(n.a + i)]
+                    if not ty_eval_const_array_item(inout env, inout ar, ch, sub_elem, inout diag) {
+                        return false
+                    }
+                    i += 1
+                }
+                return true
+            }
+            if n.kind == NK_ARRAY_REPEAT() {
+                return ty_eval_const_array_item(inout env, inout ar, n.a, sub_elem, inout diag)
+            }
+            return false
+        }
+        return false
+    }
+}
+
+fn ty_eval_const_entry(env: inout TypeEnv, ar: inout AstArena, cidx: i32, diag: inout DiagBuf) {
+    unsafe {
+        if cidx < 0 or usize(cidx) >= env.consts_len { return }
+        let cur_vk = env.consts[usize(cidx)].val_kind
+        if cur_vk > 0 or cur_vk == -2 { return }
+        let decl_id = env.consts[usize(cidx)].decl_id
+        let dn = ar.ptr[usize(decl_id)]
+        if cur_vk == -1 {
+            diag_error(inout diag, ast_file(ar, decl_id), dn.line, dn.col, "cyclic constant definition")
+            env.consts[usize(cidx)].val_kind = -2
+            return
+        }
+        env.consts[usize(cidx)].val_kind = -1
+        let ty_ref = dn.a
+        let init_id = dn.b
+
+        // Evaluate in an isolated empty local scope so runtime locals can never leak into const
+        let saved_locals_len = env.locals_len
+        let saved_locals_bytes = saved_locals_len * 32
+        var saved_buf = 0 as *mut u8
+        if saved_locals_bytes > 0 {
+            saved_buf = mem_alloc(saved_locals_bytes)
+            mem_copy(saved_buf, env.locals as *u8, saved_locals_bytes)
+        }
+        let saved_depth = env.scope_depth
+        let saved_ret = env.cur_ret_ty
+        let saved_loop = env.loop_depth
+        env.locals_len = 0
+        env.scope_depth = 0
+        env.loop_depth = 0
+
+        var exp: i32 = -1
+        var is_explicit: i32 = 0
+        if ty_ref > 0 {
+            exp = ty_resolve_ref(inout env, inout ar, ty_ref, inout diag)
+            is_explicit = 1
+        }
+        let it = check_expr(inout env, inout ar, init_id, exp, inout diag)
+        var ty = it
+        if exp >= 0 {
+            if not ty_assignable(env, inout ar, exp, init_id, it) {
+                diag_error(inout diag, ast_file(ar, decl_id), dn.line, dn.col, "const initializer type mismatch")
+                ty = TID_ERROR()
+            } else {
+                ty = exp
+            }
+        }
+        env.consts[usize(cidx)].ty_id = ty
+        env.consts[usize(cidx)].pad = is_explicit
+
+        if ty == TID_ERROR() or ty < 0 {
+            env.consts[usize(cidx)].val_kind = -2
+        } else {
+            let tk = env.types[usize(ty)].kind
+            if tk == TY_INT() or tk == TY_BOOL() {
+                var ok = false
+                let v = vm_eval_const_i64(inout env, inout ar, init_id, inout ok, inout diag)
+                if not ok {
+                    diag_error(inout diag, ast_file(ar, decl_id), dn.line, dn.col, "const initializer is not a compile-time constant")
+                    env.consts[usize(cidx)].val_kind = -2
+                } else {
+                    env.consts[usize(cidx)].int_val = ty_wrap_int_bits(v, ty)
+                    env.consts[usize(cidx)].val_kind = 1
+                }
+            } else if tk == TY_FLOAT() {
+                var ok = false
+                let fb = ty_eval_const_float(inout env, inout ar, init_id, ty, inout ok, inout diag)
+                if not ok {
+                    diag_error(inout diag, ast_file(ar, decl_id), dn.line, dn.col, "const float initializer is not a compile-time constant")
+                    env.consts[usize(cidx)].val_kind = -2
+                } else {
+                    env.consts[usize(cidx)].int_val = fb
+                    env.consts[usize(cidx)].val_kind = 2
+                }
+            } else if tk == TY_SLICE() and env.types[usize(ty)].elem_or_sym == TID_U8() and ar.ptr[usize(init_id)].kind == NK_STRING() {
+                env.consts[usize(cidx)].str_nid = init_id
+                env.consts[usize(cidx)].val_kind = 3
+            } else if tk == TY_ARRAY() {
+                if ty_eval_const_array_item(inout env, inout ar, init_id, ty, inout diag) {
+                    env.consts[usize(cidx)].str_nid = init_id
+                    env.consts[usize(cidx)].val_kind = 4
+                } else {
+                    diag_error(inout diag, ast_file(ar, decl_id), dn.line, dn.col, "const array initializer contains non-constant element")
+                    env.consts[usize(cidx)].val_kind = -2
+                }
+            } else {
+                diag_error(inout diag, ast_file(ar, decl_id), dn.line, dn.col, "unsupported type or non-constant expression in const declaration")
+                env.consts[usize(cidx)].val_kind = -2
+            }
+        }
+
+        env.locals_len = saved_locals_len
+        if saved_locals_bytes > 0 {
+            mem_copy(env.locals as *mut u8, saved_buf, saved_locals_bytes)
+            mem_free(saved_buf)
+        }
+        env.scope_depth = saved_depth
+        env.cur_ret_ty = saved_ret
+        env.loop_depth = saved_loop
+    }
+}
+
+pub fn ty_lookup_const_val_i64(env: inout TypeEnv, ar: inout AstArena, name: [u8], use_nid: i32, ok: inout bool, diag: inout DiagBuf) -> i64 {
+    unsafe {
+        ok = false
+        let cid = ty_find_const(env, name)
+        if cid < 0 { return 0 }
+        ty_eval_const_entry(inout env, inout ar, cid, inout diag)
+        let ce = env.consts[usize(cid)]
+        if ce.val_kind == 1 {
+            ok = true
+            return i64(ce.int_val)
+        }
+        return 0
+    }
+}
+
+pub fn ty_lookup_const_array_elem_i64(env: inout TypeEnv, ar: inout AstArena, name: [u8], idx: i64, use_nid: i32, ok: inout bool, diag: inout DiagBuf) -> i64 {
+    unsafe {
+        ok = false
+        let cid = ty_find_const(env, name)
+        if cid < 0 { return 0 }
+        ty_eval_const_entry(inout env, inout ar, cid, inout diag)
+        let ce = env.consts[usize(cid)]
+        if ce.val_kind != 4 or ce.str_nid <= 0 { return 0 }
+        let arr_n = ar.ptr[usize(ce.str_nid)]
+        if idx < 0 {
+            let un = ar.ptr[usize(use_nid)]
+            diag_error(inout diag, ast_file(ar, use_nid), un.line, un.col, "const array index cannot be negative")
+            return 0
+        }
+        if arr_n.kind == NK_ARRAY_LIT() {
+            if idx >= i64(arr_n.b) {
+                let un = ar.ptr[usize(use_nid)]
+                diag_error(inout diag, ast_file(ar, use_nid), un.line, un.col, "const array index out of bounds")
+                return 0
+            }
+            let el = ar.extra.ptr[usize(arr_n.a + i32(idx))]
+            let en = ar.ptr[usize(el)]
+            if en.kind == NK_INT() or en.kind == NK_BYTE() or en.kind == NK_BOOL() {
+                ok = true
+                return i64(en.int_val)
+            }
+        } else if arr_n.kind == NK_ARRAY_REPEAT() {
+            if idx >= i64(arr_n.c) {
+                let un = ar.ptr[usize(use_nid)]
+                diag_error(inout diag, ast_file(ar, use_nid), un.line, un.col, "const array index out of bounds")
+                return 0
+            }
+            let en = ar.ptr[usize(arr_n.a)]
+            if en.kind == NK_INT() or en.kind == NK_BYTE() or en.kind == NK_BOOL() {
+                ok = true
+                return i64(en.int_val)
+            }
+        }
+        return 0
+    }
+}
+
+pub fn ty_lookup_const_array_len(env: inout TypeEnv, ar: inout AstArena, name: [u8], use_nid: i32, ok: inout bool, diag: inout DiagBuf) -> i64 {
+    unsafe {
+        ok = false
+        let cid = ty_find_const(env, name)
+        if cid < 0 { return 0 }
+        ty_eval_const_entry(inout env, inout ar, cid, inout diag)
+        let ce = env.consts[usize(cid)]
+        if ce.ty_id >= 0 and usize(ce.ty_id) < env.types_len and env.types[usize(ce.ty_id)].kind == TY_ARRAY() {
+            ok = true
+            return i64(env.types[usize(ce.ty_id)].signed_or_mut)
+        }
+        return 0
     }
 }
 
@@ -1374,6 +1926,16 @@ pub fn typecheck_program(env: inout TypeEnv, ar: inout AstArena, decls: let IntP
                 })
             } else if d.kind == NK_SUBSCRIPT() {
                 intpool_push(inout env.subscripts, did)
+            } else if d.kind == NK_CONST() {
+                let cname = ast_name(ar, did)
+                if ty_find_const(env, cname) >= 0 {
+                    diag_error(inout diag, ast_file(ar, did), d.line, d.col, "duplicate constant declaration")
+                } else {
+                    ty_add_const(inout env, ConstEntry {
+                        name: cname, ty_id: -1, val_kind: 0, scope_depth: 0,
+                        decl_id: did, str_nid: 0, pad: 0, int_val: 0,
+                    })
+                }
             }
             i += 1
         }
@@ -1392,7 +1954,7 @@ pub fn typecheck_program(env: inout TypeEnv, ar: inout AstArena, decls: let IntP
                 while fi < d.b {
                     let fid = ar.extra.ptr[usize(d.a + fi)]
                     let fn_node = ar.ptr[usize(fid)]
-                    let ftid = ty_resolve_ref(inout env, ar, fn_node.a, inout diag)
+                    let ftid = ty_resolve_ref(inout env, inout ar, fn_node.a, inout diag)
                     intpool_push(inout ftids, ftid)
                     fi += 1
                 }
@@ -1418,6 +1980,7 @@ pub fn typecheck_program(env: inout TypeEnv, ar: inout AstArena, decls: let IntP
                 let tid = env.structs[si].ty_id
                 env.types[usize(tid)].size = align_up_i32(off, max_al)
                 env.types[usize(tid)].align = max_al
+                env.struct_layout_done.ptr[si] = 1
             }
             si += 1
         }
@@ -1439,7 +2002,7 @@ pub fn typecheck_program(env: inout TypeEnv, ar: inout AstArena, decls: let IntP
                     var ti: i32 = 0
                     while ti < vn.b {
                         let tr = ar.extra.ptr[usize(vn.a + ti)]
-                        let ptid = ty_resolve_ref(inout env, ar, tr, inout diag)
+                        let ptid = ty_resolve_ref(inout env, inout ar, tr, inout diag)
                         intpool_push(inout all_ptids, ptid)
                         ti += 1
                     }
@@ -1486,6 +2049,7 @@ pub fn typecheck_program(env: inout TypeEnv, ar: inout AstArena, decls: let IntP
                 env.enums[ei].vars_count = d.b
                 let tid = env.enums[ei].ty_id
                 env.types[usize(tid)].size = align_up_i32(8 + max_pay, 8)
+                env.enum_layout_done.ptr[ei] = 1
             }
             ei += 1
         }
@@ -1511,7 +2075,7 @@ pub fn typecheck_program(env: inout TypeEnv, ar: inout AstArena, decls: let IntP
                     while pi < op_n.b {
                         let pid = ar.extra.ptr[usize(op_n.a + pi)]
                         let pn = ar.ptr[usize(pid)]
-                        intpool_push(inout ptids, ty_resolve_ref(inout env, ar, pn.b, inout diag))
+                        intpool_push(inout ptids, ty_resolve_ref(inout env, inout ar, pn.b, inout diag))
                         pi += 1
                     }
                     let pstart = i32(env.params_len)
@@ -1525,7 +2089,7 @@ pub fn typecheck_program(env: inout TypeEnv, ar: inout AstArena, decls: let IntP
                     mem_free(ptids.ptr as *mut u8)
                     var ret_ty = TID_VOID()
                     if op_n.c > 0 {
-                        ret_ty = ty_resolve_ref(inout env, ar, op_n.c, inout diag)
+                        ret_ty = ty_resolve_ref(inout env, inout ar, op_n.c, inout diag)
                     }
                     intpool_push(inout op_param_starts, pstart)
                     intpool_push(inout op_param_counts, op_n.b)
@@ -1567,7 +2131,7 @@ pub fn typecheck_program(env: inout TypeEnv, ar: inout AstArena, decls: let IntP
                 while pi < d.b {
                     let pid = ar.extra.ptr[usize(d.a + pi)]
                     let pn = ar.ptr[usize(pid)]
-                    let ptid = ty_resolve_ref(inout env, ar, pn.b, inout diag)
+                    let ptid = ty_resolve_ref(inout env, inout ar, pn.b, inout diag)
                     intpool_push(inout ptids, ptid)
                     pi += 1
                 }
@@ -1582,7 +2146,7 @@ pub fn typecheck_program(env: inout TypeEnv, ar: inout AstArena, decls: let IntP
                 mem_free(ptids.ptr as *mut u8)
                 var ret_ty = TID_VOID()
                 if d.c > 0 {
-                    ret_ty = ty_resolve_ref(inout env, ar, d.c, inout diag)
+                    ret_ty = ty_resolve_ref(inout env, inout ar, d.c, inout diag)
                 }
                 let is_ext = (d.pad / 2) & 1
                 var eff_bits = d.pad & 252
@@ -1606,6 +2170,45 @@ pub fn typecheck_program(env: inout TypeEnv, ar: inout AstArena, decls: let IntP
                 }
             }
             i += 1
+        }
+
+        // Pass 4.2: evaluate remaining top-level const declarations
+        let orig_consts = env.consts_len
+        var ci: usize = 0
+        while ci < orig_consts {
+            if env.consts[ci].val_kind == 0 {
+                ty_eval_const_entry(inout env, inout ar, i32(ci), inout diag)
+            }
+            ci += 1
+        }
+
+        // Pass 4b: validate and register @drop destructors on structs
+        var dfi: usize = 0
+        while dfi < env.funcs_len {
+            let fe = env.funcs[dfi]
+            if fe.is_extern == 0 and fe.decl_id > 0 and (ar.ptr[usize(fe.decl_id)].pad & 131072) != 0 {
+                let dn = ar.ptr[usize(fe.decl_id)]
+                var valid_drop = fe.params_count == 1 and fe.ret_ty_id == TID_VOID()
+                var ptid: i32 = -1
+                if valid_drop {
+                    let pe = env.params[usize(fe.params_start)]
+                    ptid = pe.ty_id
+                    if pe.mode != MODE_SINK() or ptid < 0 or usize(ptid) >= env.types_len or env.types[usize(ptid)].kind != TY_STRUCT() {
+                        valid_drop = false
+                    }
+                }
+                if not valid_drop {
+                    diag_error(inout diag, ast_file(ar, fe.decl_id), dn.line, dn.col, "@drop function must take a single 'sink' struct parameter and return void")
+                } else {
+                    let sid = env.types[usize(ptid)].elem_or_sym
+                    if env.struct_drop_fn.ptr[usize(sid)] >= 0 {
+                        diag_error(inout diag, ast_file(ar, fe.decl_id), dn.line, dn.col, "duplicate @drop function for struct")
+                    } else {
+                        env.struct_drop_fn.ptr[usize(sid)] = i32(dfi)
+                    }
+                }
+            }
+            dfi += 1
         }
 
         // Pass 5: type-check function bodies
@@ -1704,9 +2307,25 @@ fn node_calls_alloc(env: let TypeEnv, ar: let AstArena, nid: i32) -> bool {
             var i: i32 = 0
             while i < n.c {
                 let aid = ar.extra.ptr[usize(n.b + i)]
-                if node_calls_alloc(env, ar, ar.ptr[usize(aid)].d) { return true }
+                let arm = ar.ptr[usize(aid)]
+                if arm.b > 0 and node_calls_alloc(env, ar, arm.b) { return true }
+                if node_calls_alloc(env, ar, arm.d) { return true }
                 i += 1
             }
+            return false
+        }
+        if n.kind == NK_ARRAY_LIT() {
+            var i: i32 = 0
+            while i < n.b {
+                if node_calls_alloc(env, ar, ar.extra.ptr[usize(n.a + i)]) { return true }
+                i += 1
+            }
+            return false
+        }
+        if n.kind == NK_ARRAY_REPEAT() {
+            return node_calls_alloc(env, ar, n.a)
+        }
+        if n.kind == NK_CONST() {
             return false
         }
         if n.kind == NK_CALL() {
@@ -1797,9 +2416,26 @@ fn check_pea_blocks_no_alloc(env: let TypeEnv, ar: let AstArena, nid: i32, diag:
             var i: i32 = 0
             while i < n.c {
                 let aid = ar.extra.ptr[usize(n.b + i)]
-                check_pea_blocks_no_alloc(env, ar, ar.ptr[usize(aid)].d, inout diag)
+                let arm = ar.ptr[usize(aid)]
+                if arm.b > 0 { check_pea_blocks_no_alloc(env, ar, arm.b, inout diag) }
+                check_pea_blocks_no_alloc(env, ar, arm.d, inout diag)
                 i += 1
             }
+            return
+        }
+        if n.kind == NK_ARRAY_LIT() {
+            var i: i32 = 0
+            while i < n.b {
+                check_pea_blocks_no_alloc(env, ar, ar.extra.ptr[usize(n.a + i)], inout diag)
+                i += 1
+            }
+            return
+        }
+        if n.kind == NK_ARRAY_REPEAT() {
+            check_pea_blocks_no_alloc(env, ar, n.a, inout diag)
+            return
+        }
+        if n.kind == NK_CONST() {
             return
         }
         if n.kind == NK_CALL() {
@@ -1888,6 +2524,161 @@ fn ty_field_is_priv(ar: let AstArena, se: let StructEntry, fname: [u8]) -> bool 
     }
 }
 
+pub fn ty_drop_fn(env: let TypeEnv, tid: i32) -> i32 {
+    unsafe {
+        if tid < 0 or usize(tid) >= env.types_len {
+            return -1
+        }
+        let t = env.types[usize(tid)]
+        if t.kind != TY_STRUCT() {
+            return -1
+        }
+        let sid = usize(t.elem_or_sym)
+        if sid >= env.struct_drop_fn.len {
+            return -1
+        }
+        return env.struct_drop_fn.ptr[sid]
+    }
+}
+
+fn ty_needs_drop_rec(env: let TypeEnv, tid: i32, depth: i32) -> bool {
+    unsafe {
+        if depth >= 8 or tid < 0 or usize(tid) >= env.types_len {
+            return false
+        }
+        if ty_drop_fn(env, tid) >= 0 {
+            return true
+        }
+        let t = env.types[usize(tid)]
+        if t.kind == TY_ARRAY() {
+            return ty_needs_drop_rec(env, t.elem_or_sym, depth + 1)
+        }
+        if t.kind == TY_STRUCT() {
+            let se = env.structs[usize(t.elem_or_sym)]
+            var i: i32 = 0
+            while i < se.fields_count {
+                let fe = env.fields[usize(se.fields_start + i)]
+                if ty_needs_drop_rec(env, fe.ty_id, depth + 1) {
+                    return true
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+}
+
+pub fn ty_needs_drop(env: let TypeEnv, tid: i32) -> bool {
+    return ty_needs_drop_rec(env, tid, 0)
+}
+
+fn ty_is_owned_rec(env: let TypeEnv, ar: let AstArena, tid: i32, depth: i32) -> bool {
+    unsafe {
+        if depth >= 8 or tid < 0 or usize(tid) >= env.types_len {
+            return false
+        }
+        if ty_drop_fn(env, tid) >= 0 {
+            return true
+        }
+        let t = env.types[usize(tid)]
+        if t.kind == TY_ARRAY() {
+            return ty_is_owned_rec(env, ar, t.elem_or_sym, depth + 1)
+        }
+        if t.kind == TY_STRUCT() {
+            let se = env.structs[usize(t.elem_or_sym)]
+            var i: i32 = 0
+            while i < se.fields_count {
+                let fe = env.fields[usize(se.fields_start + i)]
+                if fe.ty_id >= 0 and usize(fe.ty_id) < env.types_len {
+                    let fk = env.types[usize(fe.ty_id)].kind
+                    if (fk == TY_PTR() or fk == TY_SLICE()) and ty_field_is_priv(ar, se, fe.name) {
+                        return true
+                    }
+                    if ty_is_owned_rec(env, ar, fe.ty_id, depth + 1) {
+                        return true
+                    }
+                }
+                i += 1
+            }
+            return false
+        }
+        if t.kind == TY_ENUM() {
+            let ee = env.enums[usize(t.elem_or_sym)]
+            var vi: i32 = 0
+            while vi < ee.vars_count {
+                let ve = env.variants[usize(ee.vars_start + vi)]
+                var ti: i32 = 0
+                while ti < ve.types_count {
+                    let pt = env.var_tys.ptr[usize(ve.types_start + ti)]
+                    if ty_is_owned_rec(env, ar, pt, depth + 1) {
+                        return true
+                    }
+                    ti += 1
+                }
+                vi += 1
+            }
+            return false
+        }
+        return false
+    }
+}
+
+// True iff `tid` owns a private raw pointer/slice handle (directly or transitively)
+// and must therefore follow affine move semantics to prevent use-after-free / double-free.
+pub fn ty_is_owned(env: let TypeEnv, ar: let AstArena, tid: i32) -> bool {
+    return ty_is_owned_rec(env, ar, tid, 0)
+}
+
+fn ty_is_view_rec(env: let TypeEnv, tid: i32, depth: i32) -> bool {
+    unsafe {
+        if depth >= 8 or tid < 0 or usize(tid) >= env.types_len {
+            return false
+        }
+        let t = env.types[usize(tid)]
+        if t.kind == TY_SLICE() {
+            return true
+        }
+        if t.kind == TY_ARRAY() {
+            return ty_is_view_rec(env, t.elem_or_sym, depth + 1)
+        }
+        if t.kind == TY_STRUCT() {
+            let se = env.structs[usize(t.elem_or_sym)]
+            var i: i32 = 0
+            while i < se.fields_count {
+                let fe = env.fields[usize(se.fields_start + i)]
+                if ty_is_view_rec(env, fe.ty_id, depth + 1) {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        if t.kind == TY_ENUM() {
+            let ee = env.enums[usize(t.elem_or_sym)]
+            var vi: i32 = 0
+            while vi < ee.vars_count {
+                let ve = env.variants[usize(ee.vars_start + vi)]
+                var ti: i32 = 0
+                while ti < ve.types_count {
+                    let pt = env.var_tys.ptr[usize(ve.types_start + ti)]
+                    if ty_is_view_rec(env, pt, depth + 1) {
+                        return true
+                    }
+                    ti += 1
+                }
+                vi += 1
+            }
+            return false
+        }
+        return false
+    }
+}
+
+// True iff `tid` is a slice or transitively contains a slice field/payload.
+pub fn ty_is_view(env: let TypeEnv, tid: i32) -> bool {
+    return ty_is_view_rec(env, tid, 0)
+}
+
 fn check_block(env: inout TypeEnv, ar: inout AstArena, blk_id: i32, expected: i32, diag: inout DiagBuf) -> i32 {
     unsafe {
         if blk_id <= 0 {
@@ -1924,10 +2715,20 @@ fn check_stmt(env: inout TypeEnv, ar: inout AstArena, sid: i32, diag: inout Diag
             return
         }
         let s = ar.ptr[usize(sid)]
+        if s.kind == NK_CONST() {
+            let cname = ast_name(ar, sid)
+            let cidx = ty_add_const(inout env, ConstEntry {
+                name: cname, ty_id: -1, val_kind: 0, scope_depth: env.scope_depth,
+                decl_id: sid, str_nid: 0, pad: 0, int_val: 0,
+            })
+            ty_eval_const_entry(inout env, inout ar, cidx, inout diag)
+            ar.ptr[usize(sid)].ty_id = env.consts[usize(cidx)].ty_id
+            return
+        }
         if s.kind == NK_VAR() {
             var exp: i32 = -1
             if s.b > 0 {
-                exp = ty_resolve_ref(inout env, ar, s.b, inout diag)
+                exp = ty_resolve_ref(inout env, inout ar, s.b, inout diag)
             }
             let it = check_expr(inout env, inout ar, s.c, exp, inout diag)
             var ty = it
@@ -1942,6 +2743,10 @@ fn check_stmt(env: inout TypeEnv, ar: inout AstArena, sid: i32, diag: inout Diag
             return
         }
         if s.kind == NK_ASSIGN() {
+            if ar.ptr[usize(s.a)].kind == NK_IDENT() and ty_ident_is_const(env, ast_name(ar, s.a)) {
+                diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "cannot assign to constant")
+                return
+            }
             let tt = check_expr(inout env, inout ar, s.a, -1, inout diag)
             let vt = check_expr(inout env, inout ar, s.c, tt, inout diag)
             if not ty_assignable(env, inout ar, tt, s.c, vt) {
@@ -1995,8 +2800,8 @@ fn check_stmt(env: inout TypeEnv, ar: inout AstArena, sid: i32, diag: inout Diag
                 ar.ptr[usize(s.a)].ty_id = elem_ty
             } else {
                 let it = check_expr(inout env, inout ar, s.a, -1, inout diag)
-                if it != TID_ERROR() and env.types[usize(it)].kind != TY_SLICE() {
-                    diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "for-in expects range or slice")
+                if it != TID_ERROR() and env.types[usize(it)].kind != TY_SLICE() and env.types[usize(it)].kind != TY_ARRAY() {
+                    diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "for-in expects range, slice, or fixed array")
                     elem_ty = TID_ERROR()
                 } else if it != TID_ERROR() {
                     elem_ty = env.types[usize(it)].elem_or_sym
@@ -2017,7 +2822,11 @@ fn check_stmt(env: inout TypeEnv, ar: inout AstArena, sid: i32, diag: inout Diag
             return
         }
         if s.kind == NK_EXPR_STMT() {
-            let _t = check_expr(inout env, inout ar, s.a, -1, inout diag)
+            var stmt_exp: i32 = -1
+            if s.a > 0 and ar.ptr[usize(s.a)].kind == NK_MATCH() {
+                stmt_exp = TID_VOID()
+            }
+            let _t = check_expr(inout env, inout ar, s.a, stmt_exp, inout diag)
             return
         }
         if s.kind == NK_WITH() {
@@ -2113,7 +2922,69 @@ fn check_expr(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: i32, d
         } else if e.kind == NK_IDENT() {
             let name = ast_name(ar, eid)
             let lid = ty_lookup_local(env, name)
-            if lid >= 0 {
+            let cid = ty_find_const(env, name)
+            var use_const = false
+            if cid >= 0 {
+                if lid < 0 {
+                    use_const = true
+                } else if env.consts[usize(cid)].scope_depth > env.locals[usize(lid)].scope_depth {
+                    use_const = true
+                }
+            }
+            if use_const {
+                ty_eval_const_entry(inout env, inout ar, cid, inout diag)
+                let ce = env.consts[usize(cid)]
+                if ce.val_kind == 1 {
+                    res = ce.ty_id
+                    if res == TID_BOOL() {
+                        ar.ptr[usize(eid)].kind = NK_BOOL()
+                    } else {
+                        ar.ptr[usize(eid)].kind = NK_INT()
+                    }
+                    ar.ptr[usize(eid)].int_val = ce.int_val
+                    ar.ptr[usize(eid)].pad = ce.pad
+                    ar.ptr[usize(eid)].ty_id = res
+                    return res
+                }
+                if ce.val_kind == 2 {
+                    res = ce.ty_id
+                    ar.ptr[usize(eid)].kind = NK_FLOAT()
+                    ar.ptr[usize(eid)].name_start = 0
+                    ar.ptr[usize(eid)].name_len = 0
+                    ar.ptr[usize(eid)].pad = 1
+                    ar.ptr[usize(eid)].int_val = ce.int_val
+                    ar.ptr[usize(eid)].ty_id = res
+                    return res
+                }
+                if ce.val_kind == 3 {
+                    let sn = ar.ptr[usize(ce.str_nid)]
+                    res = ce.ty_id
+                    ar.ptr[usize(eid)].kind = NK_STRING()
+                    ar.ptr[usize(eid)].file_id = sn.file_id
+                    ar.ptr[usize(eid)].name_start = sn.name_start
+                    ar.ptr[usize(eid)].name_len = sn.name_len
+                    ar.ptr[usize(eid)].ty_id = res
+                    return res
+                }
+                if ce.val_kind == 4 {
+                    let no_names = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+                    let no_nodes = IntPool { ptr: 0 as *mut i32, len: 0, cap: 0 }
+                    let cloned = ast_clone_sub(inout ar, ce.str_nid, no_names, no_nodes)
+                    let cn = ar.ptr[usize(cloned)]
+                    ar.ptr[usize(eid)].kind = cn.kind
+                    ar.ptr[usize(eid)].file_id = cn.file_id
+                    ar.ptr[usize(eid)].name_start = cn.name_start
+                    ar.ptr[usize(eid)].name_len = cn.name_len
+                    ar.ptr[usize(eid)].a = cn.a
+                    ar.ptr[usize(eid)].b = cn.b
+                    ar.ptr[usize(eid)].c = cn.c
+                    ar.ptr[usize(eid)].d = cn.d
+                    ar.ptr[usize(eid)].int_val = cn.int_val
+                    ar.ptr[usize(eid)].pad = cn.pad
+                    return check_expr(inout env, inout ar, eid, ce.ty_id, inout diag)
+                }
+                res = TID_ERROR()
+            } else if lid >= 0 {
                 res = env.locals[usize(lid)].ty_id
             } else {
                 let vid = ty_find_variant_for(env, name, expected)
@@ -2139,8 +3010,13 @@ fn check_expr(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: i32, d
                     diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot dereference non-pointer")
                 }
             } else if e.a == TK_AMP() {
-                let vt = check_expr(inout env, inout ar, e.b, -1, inout diag)
-                res = ty_ptr(inout env, vt, 1)
+                if ar.ptr[usize(e.b)].kind == NK_IDENT() and ty_ident_is_const(env, ast_name(ar, e.b)) {
+                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot take address of constant")
+                    res = TID_ERROR()
+                } else {
+                    let vt = check_expr(inout env, inout ar, e.b, -1, inout diag)
+                    res = ty_ptr(inout env, vt, 1)
+                }
             } else {
                 res = check_expr(inout env, inout ar, e.b, expected, inout diag)
             }
@@ -2187,7 +3063,7 @@ fn check_expr(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: i32, d
                 }
             }
         } else if e.kind == NK_CAST() {
-            res = ty_resolve_ref(inout env, ar, e.b, inout diag)
+            res = ty_resolve_ref(inout env, inout ar, e.b, inout diag)
             var cexp: i32 = -1
             if (res == TID_F32() or res == TID_F64()) and ty_is_untyped_float_expr(ar, e.a) {
                 cexp = res
@@ -2257,31 +3133,128 @@ fn check_expr(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: i32, d
         } else if e.kind == NK_INDEX() {
             let ot = check_expr(inout env, inout ar, e.a, -1, inout diag)
             let _it = check_expr(inout env, inout ar, e.b, TID_USIZE(), inout diag)
-            if ot != TID_ERROR() and (env.types[usize(ot)].kind == TY_SLICE() or env.types[usize(ot)].kind == TY_PTR()) {
+            if ot != TID_ERROR() and (env.types[usize(ot)].kind == TY_SLICE() or env.types[usize(ot)].kind == TY_ARRAY() or env.types[usize(ot)].kind == TY_PTR()) {
                 if env.types[usize(ot)].kind == TY_PTR() {
                     ty_require_unsafe(env, ar, eid, "indexing raw pointer requires an 'unsafe' block", inout diag)
                 }
                 res = env.types[usize(ot)].elem_or_sym
             } else if ot != TID_ERROR() {
-                diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot index non-slice/pointer")
+                diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot index non-slice/array/pointer")
             }
         } else if e.kind == NK_SLICE() {
             let ot = check_expr(inout env, inout ar, e.a, -1, inout diag)
             let _s = check_expr(inout env, inout ar, e.b, TID_USIZE(), inout diag)
             let _en = check_expr(inout env, inout ar, e.c, TID_USIZE(), inout diag)
-            if ot != TID_ERROR() and (env.types[usize(ot)].kind == TY_SLICE() or env.types[usize(ot)].kind == TY_PTR()) {
+            if ot != TID_ERROR() and (env.types[usize(ot)].kind == TY_SLICE() or env.types[usize(ot)].kind == TY_ARRAY() or env.types[usize(ot)].kind == TY_PTR()) {
                 if env.types[usize(ot)].kind == TY_PTR() {
                     ty_require_unsafe(env, ar, eid, "slicing raw pointer requires an 'unsafe' block", inout diag)
                 }
                 let elem = env.types[usize(ot)].elem_or_sym
                 res = ty_slice(inout env, elem)
             } else if ot != TID_ERROR() {
-                diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot slice non-slice/pointer")
+                diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot slice non-slice/array/pointer")
+            }
+        } else if e.kind == NK_ARRAY_LIT() {
+            var exp_elem: i32 = -1
+            if expected >= 0 and usize(expected) < env.types_len and env.types[usize(expected)].kind == TY_ARRAY() {
+                exp_elem = env.types[usize(expected)].elem_or_sym
+                if e.b != env.types[usize(expected)].signed_or_mut {
+                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "array literal length mismatch")
+                }
+            }
+            if e.b == 0 {
+                if exp_elem >= 0 {
+                    res = ty_array(inout env, exp_elem, 0)
+                } else {
+                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot infer element type of empty array literal")
+                    res = TID_ERROR()
+                }
+            } else {
+                var elem_ty = exp_elem
+                var ai: i32 = 0
+                while ai < e.b {
+                    let el = ar.extra.ptr[usize(e.a + ai)]
+                    let et = check_expr(inout env, inout ar, el, elem_ty, inout diag)
+                    if elem_ty < 0 {
+                        elem_ty = et
+                    } else if not ty_assignable(env, inout ar, elem_ty, el, et) {
+                        let en = ar.ptr[usize(el)]
+                        diag_error(inout diag, ast_file(ar, el), en.line, en.col, "array element type mismatch")
+                    }
+                    ai += 1
+                }
+                if elem_ty == TID_ERROR() or elem_ty < 0 {
+                    res = TID_ERROR()
+                } else {
+                    res = ty_array(inout env, elem_ty, e.b)
+                }
+            }
+        } else if e.kind == NK_ARRAY_REPEAT() {
+            var exp_elem: i32 = -1
+            var exp_len: i32 = -1
+            if expected >= 0 and usize(expected) < env.types_len and env.types[usize(expected)].kind == TY_ARRAY() {
+                exp_elem = env.types[usize(expected)].elem_or_sym
+                exp_len = env.types[usize(expected)].signed_or_mut
+            }
+            let saved_locals_len = env.locals_len
+            let saved_locals_bytes = saved_locals_len * 32
+            var saved_buf = 0 as *mut u8
+            if saved_locals_bytes > 0 {
+                saved_buf = mem_alloc(saved_locals_bytes)
+                mem_copy(saved_buf, env.locals as *u8, saved_locals_bytes)
+            }
+            env.locals_len = 0
+            let ct = check_expr(inout env, inout ar, e.b, TID_USIZE(), inout diag)
+            var cnt_ok = false
+            var cnt_v: i64 = 0
+            if ct != TID_ERROR() {
+                if env.types[usize(ct)].kind != TY_INT() {
+                    diag_error(inout diag, ast_file(ar, e.b), ar.ptr[usize(e.b)].line, ar.ptr[usize(e.b)].col, "array repeat count must be an integer constant")
+                } else {
+                    cnt_v = vm_eval_const_i64(inout env, inout ar, e.b, inout cnt_ok, inout diag)
+                    if not cnt_ok {
+                        diag_error(inout diag, ast_file(ar, e.b), ar.ptr[usize(e.b)].line, ar.ptr[usize(e.b)].col, "array repeat count must be a compile-time constant expression")
+                    }
+                }
+            }
+            env.locals_len = saved_locals_len
+            if saved_locals_bytes > 0 {
+                mem_copy(env.locals as *mut u8, saved_buf, saved_locals_bytes)
+                mem_free(saved_buf)
+            }
+            let vt = check_expr(inout env, inout ar, e.a, exp_elem, inout diag)
+            var elem_ty = vt
+            if exp_elem >= 0 {
+                if not ty_assignable(env, inout ar, exp_elem, e.a, vt) {
+                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "array repeat element type mismatch")
+                }
+                elem_ty = exp_elem
+            }
+            if not cnt_ok or elem_ty == TID_ERROR() or elem_ty < 0 {
+                res = TID_ERROR()
+            } else if cnt_v < 0 {
+                diag_error(inout diag, ast_file(ar, e.b), ar.ptr[usize(e.b)].line, ar.ptr[usize(e.b)].col, "fixed array length cannot be negative")
+                res = TID_ERROR()
+            } else {
+                let et = env.types[usize(elem_ty)]
+                var al = et.align
+                if al < 1 { al = 1 }
+                let stride = i64(align_up_i32(et.size, al))
+                if cnt_v > 16777216 or (stride > 0 and cnt_v * stride > 67108864) {
+                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "fixed array size exceeds limit")
+                    res = TID_ERROR()
+                } else {
+                    if exp_len >= 0 and i32(cnt_v) != exp_len {
+                        diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "array literal length mismatch")
+                    }
+                    ar.ptr[usize(eid)].c = i32(cnt_v)
+                    res = ty_array(inout env, elem_ty, i32(cnt_v))
+                }
             }
         } else if e.kind == NK_STRUCT_LIT() {
             var sid: i32 = -1
             if e.c > 0 {
-                let resolved_tid = ty_resolve_ref(inout env, ar, e.c, inout diag)
+                let resolved_tid = ty_resolve_ref(inout env, inout ar, e.c, inout diag)
                 if resolved_tid != TID_ERROR() and env.types[usize(resolved_tid)].kind == TY_STRUCT() {
                     sid = env.types[usize(resolved_tid)].elem_or_sym
                 }
@@ -2341,49 +3314,62 @@ fn check_expr(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: i32, d
             }
         } else if e.kind == NK_MATCH() {
             let st = check_expr(inout env, inout ar, e.a, -1, inout diag)
+            let is_stmt_match = expected == TID_VOID()
             var out_ty = expected
+            var saw_non_div = false
             var ai: i32 = 0
             while ai < e.c {
                 let aid = ar.extra.ptr[usize(e.b + ai)]
                 let arm = ar.ptr[usize(aid)]
                 env.scope_depth += 1
-                if arm.a == PAT_VARIANT() and st != TID_ERROR() and env.types[usize(st)].kind == TY_ENUM() {
-                    let enum_id = env.types[usize(st)].elem_or_sym
-                    let ee = env.enums[usize(enum_id)]
-                    let vname = ast_name(ar, aid)
-                    var found: i32 = -1
-                    var vi: i32 = 0
-                    while vi < ee.vars_count {
-                        let ve = env.variants[usize(ee.vars_start + vi)]
-                        if bytes_eq(ve.name, vname) {
-                            found = ee.vars_start + vi
-                            break
-                        }
-                        vi += 1
-                    }
-                    if found < 0 {
-                        diag_error(inout diag, ast_file(ar, aid), arm.line, arm.col, "unknown enum variant in match")
-                    } else {
-                        let ve = env.variants[usize(found)]
-                        var bi: i32 = 0
-                        while bi < arm.c and bi < ve.types_count {
-                            let bid = ar.extra.ptr[usize(arm.b + bi)]
-                            let bty = env.var_tys.ptr[usize(ve.types_start + bi)]
-                            ty_push_local(inout env, ast_name(ar, bid), bty, 0, 0)
-                            bi += 1
-                        }
+                var bnames = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+                var btys = intpool_new(4)
+                check_pattern(inout env, inout ar, arm.a, st, inout bnames, inout btys, inout diag)
+                var bi: usize = 0
+                while bi < bnames.len {
+                    ty_push_local(inout env, bnames.ptr[bi], btys.ptr[bi], 0, 0)
+                    bi += 1
+                }
+                if bnames.cap > 0 { mem_free(bnames.ptr as *mut u8) }
+                mem_free(btys.ptr as *mut u8)
+                if arm.b > 0 {
+                    let gt = check_expr(inout env, inout ar, arm.b, TID_BOOL(), inout diag)
+                    if gt != TID_BOOL() and gt != TID_ERROR() {
+                        let gn = ar.ptr[usize(arm.b)]
+                        diag_error(inout diag, ast_file(ar, arm.b), gn.line, gn.col, "match guard must be bool")
                     }
                 }
-                let bt = check_expr(inout env, inout ar, arm.d, expected, inout diag)
+                var arm_exp = expected
+                if is_stmt_match {
+                    arm_exp = -1
+                } else if arm_exp < 0 and saw_non_div {
+                    arm_exp = out_ty
+                }
+                let bt = check_expr(inout env, inout ar, arm.d, arm_exp, inout diag)
                 ty_pop_scope(inout env)
-                if out_ty < 0 { out_ty = bt }
+                if not is_stmt_match and not ast_expr_diverges(ar, arm.d) {
+                    if not saw_non_div {
+                        saw_non_div = true
+                        if expected < 0 { out_ty = bt }
+                        else if not ty_assignable(env, inout ar, expected, arm.d, bt) {
+                            let bn = ar.ptr[usize(arm.d)]
+                            diag_error(inout diag, ast_file(ar, arm.d), bn.line, bn.col, "match arm type mismatch")
+                        }
+                    } else if not ty_assignable(env, inout ar, out_ty, arm.d, bt) {
+                        let bn = ar.ptr[usize(arm.d)]
+                        diag_error(inout diag, ast_file(ar, arm.d), bn.line, bn.col, "match arm type mismatch")
+                    }
+                }
                 ai += 1
             }
-            if out_ty < 0 { res = TID_VOID() } else { res = out_ty }
+            if st != TID_ERROR() {
+                check_match_exhaustive(env, ar, eid, st, inout diag)
+            }
+            if is_stmt_match or out_ty < 0 { res = TID_VOID() } else { res = out_ty }
         } else if e.kind == NK_COMPTIME() {
             res = check_expr(inout env, inout ar, e.a, expected, inout diag)
         } else if e.kind == NK_TYPE_QUERY() {
-            let qtid = ty_resolve_ref(inout env, ar, e.b, inout diag)
+            let qtid = ty_resolve_ref_for_size(inout env, inout ar, e.b, eid, inout diag)
             ar.ptr[usize(eid)].c = qtid
             res = TID_USIZE()
             if expected >= 0 and env.types[usize(expected)].kind == TY_INT() {
@@ -2425,7 +3411,8 @@ fn check_call(env: inout TypeEnv, ar: inout AstArena, cid: i32, expected: i32, d
             var ai: i32 = 0
             while ai < callee.b {
                 if ai > 0 { bytebuf_push(inout mb, b',') }
-                let atid = ty_resolve_ref(inout env, ar, ar.extra.ptr[usize(callee.a + ai)], inout diag)
+                let aref = ar.extra.ptr[usize(callee.a + ai)]
+                let atid = ty_resolve_ref(inout env, inout ar, aref, inout diag)
                 if atid == TID_ERROR() {
                     mem_free(mb.ptr)
                     mem_free(arg_tids.ptr as *mut u8)
@@ -2464,7 +3451,8 @@ fn check_call(env: inout TypeEnv, ar: inout AstArena, cid: i32, expected: i32, d
                 var pi: i32 = 0
                 while pi < fn_d.b {
                     let pid = ar.extra.ptr[usize(fn_d.a + pi)]
-                    let ptid = ty_resolve_ref(inout env, ar, ar.ptr[usize(pid)].b, inout diag)
+                    let pref = ar.ptr[usize(pid)].b
+                    let ptid = ty_resolve_ref(inout env, inout ar, pref, inout diag)
                     intpool_push(inout ptids, ptid)
                     pi += 1
                 }
@@ -2479,7 +3467,7 @@ fn check_call(env: inout TypeEnv, ar: inout AstArena, cid: i32, expected: i32, d
                 mem_free(ptids.ptr as *mut u8)
                 var ret_ty = TID_VOID()
                 if fn_d.c > 0 {
-                    ret_ty = ty_resolve_ref(inout env, ar, fn_d.c, inout diag)
+                    ret_ty = ty_resolve_ref(inout env, inout ar, fn_d.c, inout diag)
                 }
                 let eff_bits = fn_d.pad & 252
                 let new_fidx = ty_add_fn(inout env, FnEntry {
@@ -2658,8 +3646,17 @@ fn check_call(env: inout TypeEnv, ar: inout AstArena, cid: i32, expected: i32, d
                     let arg_n = ar.ptr[usize(aid)]
                     var exp: i32 = -1
                     if ai < fe.params_count {
+                        let pmode = env.params[usize(fe.params_start + ai)].mode
+                        if pmode == MODE_INOUT() and ar.ptr[usize(arg_n.b)].kind == NK_IDENT() and ty_ident_is_const(env, ast_name(ar, arg_n.b)) {
+                            diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "cannot pass constant as inout")
+                        }
+                        if arg_n.a == MODE_INOUT() and pmode == MODE_SINK() {
+                            diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "cannot pass 'inout' argument to 'sink' parameter; use 'sink'")
+                        } else if arg_n.a == MODE_SINK() and pmode == MODE_INOUT() {
+                            diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "cannot pass 'sink' argument to 'inout' parameter; use 'inout'")
+                        }
                         exp = env.params[usize(fe.params_start + ai)].ty_id
-                        ar.ptr[usize(aid)].a = env.params[usize(fe.params_start + ai)].mode
+                        ar.ptr[usize(aid)].a = pmode
                     }
                     let at = check_expr(inout env, inout ar, arg_n.b, exp, inout diag)
                     if exp >= 0 and not ty_assignable(env, inout ar, exp, arg_n.b, at) {
@@ -2827,10 +3824,17 @@ fn check_field(env: inout TypeEnv, ar: inout AstArena, fid: i32, diag: inout Dia
         // Auto-deref single pointer level
         if env.types[usize(ot)].kind == TY_PTR() {
             let inner = env.types[usize(ot)].elem_or_sym
-            if env.types[usize(inner)].kind == TY_STRUCT() or env.types[usize(inner)].kind == TY_SLICE() {
+            if env.types[usize(inner)].kind == TY_STRUCT() or env.types[usize(inner)].kind == TY_SLICE() or env.types[usize(inner)].kind == TY_ARRAY() {
                 ty_require_unsafe(env, ar, fid, "dereferencing raw pointer via field access requires an 'unsafe' block", inout diag)
                 ot = inner
             }
+        }
+        if env.types[usize(ot)].kind == TY_ARRAY() {
+            if bytes_eq(fname, "len") {
+                return TID_USIZE()
+            }
+            diag_error(inout diag, ast_file(ar, fid), f.line, f.col, "unknown fixed array field")
+            return TID_ERROR()
         }
         if env.types[usize(ot)].kind == TY_SLICE() {
             if bytes_eq(fname, "ptr") {
@@ -2862,5 +3866,1129 @@ fn check_field(env: inout TypeEnv, ar: inout AstArena, fid: i32, diag: inout Dia
         }
         diag_error(inout diag, ast_file(ar, fid), f.line, f.col, "field access on non-struct/slice")
         return TID_ERROR()
+    }
+}
+
+// ---------- Pattern Checking, Divergence & Maranget Exhaustiveness ----------
+
+fn ast_expr_diverges(ar: let AstArena, eid: i32) -> bool {
+    unsafe {
+        if eid <= 0 { return false }
+        let e = ar.ptr[usize(eid)]
+        if e.kind == NK_RETURN() or e.kind == NK_BREAK() or e.kind == NK_CONTINUE() {
+            return true
+        }
+        if e.kind == NK_BLOCK() {
+            if e.c > 0 and ast_expr_diverges(ar, e.c) { return true }
+            if e.b > 0 {
+                let last = ar.extra.ptr[usize(e.a + e.b - 1)]
+                return ast_expr_diverges(ar, last)
+            }
+            return false
+        }
+        if e.kind == NK_EXPR_STMT() {
+            return ast_expr_diverges(ar, e.a)
+        }
+        if e.kind == NK_IF() {
+            if e.c <= 0 { return false }
+            return ast_expr_diverges(ar, e.b) and ast_expr_diverges(ar, e.c)
+        }
+        if e.kind == NK_MATCH() {
+            if e.c <= 0 { return false }
+            var i: i32 = 0
+            while i < e.c {
+                let aid = ar.extra.ptr[usize(e.b + i)]
+                if not ast_expr_diverges(ar, ar.ptr[usize(aid)].d) { return false }
+                i += 1
+            }
+            return true
+        }
+        return false
+    }
+}
+
+fn ty_dup_bytes(s: [u8]) -> [u8] {
+    unsafe {
+        let p = mem_alloc(s.len + 1)
+        if s.len > 0 { mem_copy(p, s.ptr, s.len) }
+        p[s.len] = 0
+        return make_slice(p, s.len)
+    }
+}
+
+fn pat_int_to_ord(v: i64, is_signed: bool) -> u64 {
+    if is_signed {
+        return u64(v) ^ 0x8000000000000000
+    }
+    return u64(v)
+}
+
+fn pat_ord_to_int(k: u64, is_signed: bool) -> i64 {
+    if is_signed {
+        return i64(k ^ 0x8000000000000000)
+    }
+    return i64(k)
+}
+
+fn pat_int_bounds(tid: i32, out_signed: inout bool, out_lo_k: inout u64, out_hi_k: inout u64, out_lo_s: inout i64, out_hi_s: inout i64, out_hi_u: inout u64) {
+    let i64_min: i64 = -9223372036854775807 - 1
+    let i64_max: i64 = 9223372036854775807
+    if tid == TID_I8() {
+        out_signed = true; out_lo_s = -128; out_hi_s = 127; out_hi_u = 0
+        out_lo_k = pat_int_to_ord(-128, true); out_hi_k = pat_int_to_ord(127, true)
+    } else if tid == TID_U8() {
+        out_signed = false; out_lo_s = 0; out_hi_s = 0; out_hi_u = 255
+        out_lo_k = 0; out_hi_k = 255
+    } else if tid == TID_I16() {
+        out_signed = true; out_lo_s = -32768; out_hi_s = 32767; out_hi_u = 0
+        out_lo_k = pat_int_to_ord(-32768, true); out_hi_k = pat_int_to_ord(32767, true)
+    } else if tid == TID_U16() {
+        out_signed = false; out_lo_s = 0; out_hi_s = 0; out_hi_u = 65535
+        out_lo_k = 0; out_hi_k = 65535
+    } else if tid == TID_I32() {
+        out_signed = true; out_lo_s = -2147483648; out_hi_s = 2147483647; out_hi_u = 0
+        out_lo_k = pat_int_to_ord(-2147483648, true); out_hi_k = pat_int_to_ord(2147483647, true)
+    } else if tid == TID_U32() {
+        out_signed = false; out_lo_s = 0; out_hi_s = 0; out_hi_u = 4294967295
+        out_lo_k = 0; out_hi_k = 4294967295
+    } else if tid == TID_U64() or tid == TID_USIZE() {
+        out_signed = false; out_lo_s = 0; out_hi_s = 0; out_hi_u = 0xFFFFFFFFFFFFFFFF
+        out_lo_k = 0; out_hi_k = 0xFFFFFFFFFFFFFFFF
+    } else {
+        out_signed = true; out_lo_s = i64_min; out_hi_s = i64_max; out_hi_u = 0
+        out_lo_k = 0; out_hi_k = 0xFFFFFFFFFFFFFFFF
+    }
+}
+
+fn pat_check_int_fits(val_bits: u64, is_neg: bool, scrut_ty: i32) -> bool {
+    var is_signed = false
+    var lo_k: u64 = 0
+    var hi_k: u64 = 0
+    var lo_s: i64 = 0
+    var hi_s: i64 = 0
+    var hi_u: u64 = 0
+    pat_int_bounds(scrut_ty, inout is_signed, inout lo_k, inout hi_k, inout lo_s, inout hi_s, inout hi_u)
+    if is_neg {
+        if not is_signed { return false }
+        let sv = i64(val_bits)
+        return sv >= lo_s and sv <= hi_s
+    }
+    if is_signed {
+        return val_bits <= u64(hi_s)
+    }
+    return val_bits <= hi_u
+}
+
+fn pat_eval_range_bound(env: inout TypeEnv, ar: inout AstArena, nid: i32, scrut_ty: i32, out_bits: inout u64, diag: inout DiagBuf) -> bool {
+    unsafe {
+        if nid <= 0 { return false }
+        let n = ar.ptr[usize(nid)]
+        if n.kind == NK_UNARY() and n.a == TK_MINUS() and ar.ptr[usize(n.b)].kind == NK_INT() {
+            let raw = ar.ptr[usize(n.b)].int_val
+            let bits = u64(0 - i64(raw))
+            if not pat_check_int_fits(bits, true, scrut_ty) {
+                diag_error(inout diag, ast_file(ar, nid), n.line, n.col, "integer pattern out of range for type")
+                return false
+            }
+            out_bits = ty_wrap_int_bits(i64(bits), scrut_ty)
+            ar.ptr[usize(nid)].int_val = out_bits
+            ar.ptr[usize(nid)].ty_id = scrut_ty
+            return true
+        }
+        if n.kind == NK_INT() or n.kind == NK_BYTE() {
+            if not pat_check_int_fits(n.int_val, false, scrut_ty) {
+                diag_error(inout diag, ast_file(ar, nid), n.line, n.col, "integer pattern out of range for type")
+                return false
+            }
+            out_bits = ty_wrap_int_bits(i64(n.int_val), scrut_ty)
+            ar.ptr[usize(nid)].int_val = out_bits
+            ar.ptr[usize(nid)].ty_id = scrut_ty
+            return true
+        }
+        if n.kind == NK_IDENT() {
+            let cid = ty_find_const(env, ast_name(ar, nid))
+            if cid < 0 {
+                diag_error(inout diag, ast_file(ar, nid), n.line, n.col, "range pattern bound must be a literal or constant")
+                return false
+            }
+            ty_eval_const_entry(inout env, inout ar, cid, inout diag)
+            let ce = env.consts[usize(cid)]
+            if ce.val_kind != 1 or ce.ty_id == TID_BOOL() {
+                diag_error(inout diag, ast_file(ar, nid), n.line, n.col, "range pattern bound must be an integer constant")
+                return false
+            }
+            var is_neg = false
+            if ce.ty_id >= 0 and env.types[usize(ce.ty_id)].signed_or_mut != 0 and i64(ce.int_val) < 0 {
+                is_neg = true
+            }
+            if ce.pad != 0 and not ty_same(env, ce.ty_id, scrut_ty) {
+                diag_error(inout diag, ast_file(ar, nid), n.line, n.col, "constant pattern type mismatch")
+                return false
+            }
+            if not pat_check_int_fits(ce.int_val, is_neg, scrut_ty) {
+                diag_error(inout diag, ast_file(ar, nid), n.line, n.col, "integer pattern out of range for type")
+                return false
+            }
+            out_bits = ty_wrap_int_bits(i64(ce.int_val), scrut_ty)
+            ar.ptr[usize(nid)].int_val = out_bits
+            ar.ptr[usize(nid)].ty_id = scrut_ty
+            return true
+        }
+        diag_error(inout diag, ast_file(ar, nid), n.line, n.col, "invalid range pattern bound")
+        return false
+    }
+}
+
+fn pat_find_bind(names: let ArgList, name: [u8]) -> isize {
+    unsafe {
+        var i: usize = 0
+        while i < names.len {
+            if bytes_eq(names.ptr[i], name) { return isize(i) }
+            i += 1
+        }
+        return -1
+    }
+}
+
+fn check_pattern(env: inout TypeEnv, ar: inout AstArena, pat_id: i32, scrut_ty: i32, bind_names: inout ArgList, bind_tys: inout IntPool, diag: inout DiagBuf) {
+    unsafe {
+        if pat_id <= 0 { return }
+        let pn = ar.ptr[usize(pat_id)]
+        let pk = pn.pad
+        ar.ptr[usize(pat_id)].ty_id = scrut_ty
+
+        if pk == PAT_WILD() {
+            return
+        }
+        if pk == PAT_IDENT() {
+            let nm = ast_name(ar, pat_id)
+            // 1. Unit enum variant of scrutinee enum
+            if scrut_ty != TID_ERROR() and scrut_ty >= 0 and usize(scrut_ty) < env.types_len and env.types[usize(scrut_ty)].kind == TY_ENUM() {
+                let ee = env.enums[usize(env.types[usize(scrut_ty)].elem_or_sym)]
+                var vi: i32 = 0
+                while vi < ee.vars_count {
+                    let vabs = ee.vars_start + vi
+                    let ve = env.variants[usize(vabs)]
+                    if bytes_eq(ve.name, nm) {
+                        if ve.types_count != 0 {
+                            diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "enum variant requires payload pattern")
+                        }
+                        ar.ptr[usize(pat_id)].pad = PAT_VARIANT()
+                        ar.ptr[usize(pat_id)].a = 0
+                        ar.ptr[usize(pat_id)].b = 0
+                        ar.ptr[usize(pat_id)].c = vabs
+                        return
+                    }
+                    vi += 1
+                }
+            }
+            // 2. Named constant pattern
+            let cid = ty_find_const(env, nm)
+            if cid >= 0 {
+                ty_eval_const_entry(inout env, inout ar, cid, inout diag)
+                let ce = env.consts[usize(cid)]
+                if ce.val_kind == 1 {
+                    if scrut_ty == TID_BOOL() {
+                        if ce.ty_id != TID_BOOL() {
+                            diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "constant pattern type mismatch")
+                        }
+                        ar.ptr[usize(pat_id)].pad = PAT_BOOL()
+                        ar.ptr[usize(pat_id)].int_val = ce.int_val
+                        return
+                    }
+                    if scrut_ty != TID_ERROR() and scrut_ty >= 0 and env.types[usize(scrut_ty)].kind == TY_INT() {
+                        if ce.ty_id == TID_BOOL() or (ce.pad != 0 and not ty_same(env, ce.ty_id, scrut_ty)) {
+                            diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "constant pattern type mismatch")
+                        } else {
+                            var is_neg = false
+                            if ce.ty_id >= 0 and env.types[usize(ce.ty_id)].signed_or_mut != 0 and i64(ce.int_val) < 0 {
+                                is_neg = true
+                            }
+                            if not pat_check_int_fits(ce.int_val, is_neg, scrut_ty) {
+                                diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "integer pattern out of range for type")
+                            }
+                        }
+                        ar.ptr[usize(pat_id)].pad = PAT_INT()
+                        ar.ptr[usize(pat_id)].int_val = ty_wrap_int_bits(i64(ce.int_val), scrut_ty)
+                        return
+                    }
+                    diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "constant pattern type mismatch")
+                    return
+                }
+            }
+            // 3. Variable binding
+            if pat_find_bind(bind_names, nm) >= 0 {
+                diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "duplicate binding name in pattern")
+                return
+            }
+            ar.ptr[usize(pat_id)].pad = PAT_BIND()
+            arglist_push(inout bind_names, nm)
+            intpool_push(inout bind_tys, scrut_ty)
+            return
+        }
+        if pk == PAT_BOOL() {
+            if scrut_ty != TID_ERROR() and scrut_ty != TID_BOOL() {
+                diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "bool pattern requires bool scrutinee")
+            }
+            return
+        }
+        if pk == PAT_INT() {
+            if scrut_ty != TID_ERROR() {
+                if scrut_ty < 0 or env.types[usize(scrut_ty)].kind != TY_INT() {
+                    diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "integer pattern requires integer scrutinee")
+                } else if not pat_check_int_fits(pn.int_val, pn.a != 0, scrut_ty) {
+                    diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "integer pattern out of range for type")
+                } else {
+                    ar.ptr[usize(pat_id)].int_val = ty_wrap_int_bits(i64(pn.int_val), scrut_ty)
+                }
+            }
+            return
+        }
+        if pk == PAT_RANGE() {
+            if scrut_ty != TID_ERROR() and (scrut_ty < 0 or env.types[usize(scrut_ty)].kind != TY_INT()) {
+                diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "range pattern requires integer scrutinee")
+                return
+            }
+            var lo_bits: u64 = 0
+            var hi_bits: u64 = 0
+            let lok = pat_eval_range_bound(inout env, inout ar, pn.a, scrut_ty, inout lo_bits, inout diag)
+            let hok = pat_eval_range_bound(inout env, inout ar, pn.b, scrut_ty, inout hi_bits, inout diag)
+            if lok and hok {
+                let is_signed = env.types[usize(scrut_ty)].signed_or_mut != 0
+                let lk = pat_int_to_ord(i64(lo_bits), is_signed)
+                let hk = pat_int_to_ord(i64(hi_bits), is_signed)
+                if (pn.c != 0 and lk > hk) or (pn.c == 0 and lk >= hk) {
+                    diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "empty or reversed range pattern")
+                }
+            }
+            return
+        }
+        if pk == PAT_VARIANT() {
+            if scrut_ty == TID_ERROR() { return }
+            if scrut_ty < 0 or env.types[usize(scrut_ty)].kind != TY_ENUM() {
+                diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "enum variant pattern requires enum scrutinee")
+                return
+            }
+            let ee = env.enums[usize(env.types[usize(scrut_ty)].elem_or_sym)]
+            if pn.d > 0 {
+                if not bytes_eq(ast_name(ar, pn.d), ee.name) {
+                    diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "enum qualifier does not match scrutinee type")
+                    return
+                }
+            }
+            let vname = ast_name(ar, pat_id)
+            var found: i32 = -1
+            var vi: i32 = 0
+            while vi < ee.vars_count {
+                let ve = env.variants[usize(ee.vars_start + vi)]
+                if bytes_eq(ve.name, vname) {
+                    found = ee.vars_start + vi
+                    break
+                }
+                vi += 1
+            }
+            if found < 0 {
+                diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "unknown enum variant in match")
+                return
+            }
+            ar.ptr[usize(pat_id)].c = found
+            let ve = env.variants[usize(found)]
+            if pn.b != ve.types_count {
+                diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "wrong number of fields in variant pattern")
+            }
+            var si: i32 = 0
+            while si < pn.b and si < ve.types_count {
+                let sub_p = ar.extra.ptr[usize(pn.a + si)]
+                let fty = env.var_tys.ptr[usize(ve.types_start + si)]
+                check_pattern(inout env, inout ar, sub_p, fty, inout bind_names, inout bind_tys, inout diag)
+                si += 1
+            }
+            return
+        }
+        if pk == PAT_STRUCT() {
+            if scrut_ty == TID_ERROR() { return }
+            if scrut_ty < 0 or env.types[usize(scrut_ty)].kind != TY_STRUCT() {
+                diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "struct pattern requires struct scrutinee")
+                return
+            }
+            let se = env.structs[usize(env.types[usize(scrut_ty)].elem_or_sym)]
+            if not bytes_eq(ast_name(ar, pat_id), se.name) {
+                diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "struct pattern type does not match scrutinee type")
+                return
+            }
+            var seen_mask = mem_alloc(usize(se.fields_count + 1))
+            var mz: i32 = 0
+            while mz < se.fields_count { seen_mask[usize(mz)] = 0; mz += 1 }
+            var fi: i32 = 0
+            while fi < pn.b {
+                let fid = ar.extra.ptr[usize(pn.a + fi)]
+                let fn_node = ar.ptr[usize(fid)]
+                let fname = ast_name(ar, fid)
+                var fidx: i32 = -1
+                var k: i32 = 0
+                while k < se.fields_count {
+                    if bytes_eq(env.fields[usize(se.fields_start + k)].name, fname) {
+                        fidx = k
+                        break
+                    }
+                    k += 1
+                }
+                if fidx < 0 {
+                    diag_error(inout diag, ast_file(ar, fid), fn_node.line, fn_node.col, "unknown field in struct pattern")
+                } else {
+                    if se.decl_id > 0 and fn_node.file_id != ar.ptr[usize(se.decl_id)].file_id and ty_field_is_priv(ar, se, fname) {
+                        diag_error(inout diag, ast_file(ar, fid), fn_node.line, fn_node.col, "cannot match private struct field from outside its defining module")
+                    }
+                    if seen_mask[usize(fidx)] != 0 {
+                        diag_error(inout diag, ast_file(ar, fid), fn_node.line, fn_node.col, "duplicate field in struct pattern")
+                    }
+                    seen_mask[usize(fidx)] = 1
+                    let fty = env.fields[usize(se.fields_start + fidx)].ty_id
+                    check_pattern(inout env, inout ar, fn_node.a, fty, inout bind_names, inout bind_tys, inout diag)
+                }
+                fi += 1
+            }
+            if pn.c == 0 {
+                var k: i32 = 0
+                while k < se.fields_count {
+                    if seen_mask[usize(k)] == 0 {
+                        diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "missing field in struct pattern (add the field or '..')")
+                        break
+                    }
+                    k += 1
+                }
+            }
+            mem_free(seen_mask)
+            return
+        }
+        if pk == PAT_ARRAY() {
+            if scrut_ty == TID_ERROR() { return }
+            if scrut_ty < 0 or env.types[usize(scrut_ty)].kind != TY_ARRAY() {
+                diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "array pattern requires fixed array scrutinee")
+                return
+            }
+            let alen = env.types[usize(scrut_ty)].signed_or_mut
+            let elem_ty = env.types[usize(scrut_ty)].elem_or_sym
+            if pn.b != alen {
+                diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "array pattern length mismatch")
+            }
+            var ei: i32 = 0
+            while ei < pn.b and ei < alen {
+                let sub_p = ar.extra.ptr[usize(pn.a + ei)]
+                check_pattern(inout env, inout ar, sub_p, elem_ty, inout bind_names, inout bind_tys, inout diag)
+                ei += 1
+            }
+            return
+        }
+        if pk == PAT_OR() {
+            if pn.b <= 0 { return }
+            var names0 = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+            var tys0 = intpool_new(4)
+            let a0 = ar.extra.ptr[usize(pn.a)]
+            check_pattern(inout env, inout ar, a0, scrut_ty, inout names0, inout tys0, inout diag)
+            var ai: i32 = 1
+            while ai < pn.b {
+                var namesk = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+                var tysk = intpool_new(4)
+                let ak = ar.extra.ptr[usize(pn.a + ai)]
+                check_pattern(inout env, inout ar, ak, scrut_ty, inout namesk, inout tysk, inout diag)
+                if namesk.len != names0.len {
+                    diag_error(inout diag, ast_file(ar, ak), ar.ptr[usize(ak)].line, ar.ptr[usize(ak)].col, "or-pattern alternatives must bind the same variables")
+                } else {
+                    var bi: usize = 0
+                    while bi < names0.len {
+                        let match_idx = pat_find_bind(namesk, names0.ptr[bi])
+                        if match_idx < 0 {
+                            diag_error(inout diag, ast_file(ar, ak), ar.ptr[usize(ak)].line, ar.ptr[usize(ak)].col, "or-pattern alternatives must bind the same variables")
+                            break
+                        }
+                        if not ty_same(env, tys0.ptr[bi], tysk.ptr[usize(match_idx)]) {
+                            diag_error(inout diag, ast_file(ar, ak), ar.ptr[usize(ak)].line, ar.ptr[usize(ak)].col, "or-pattern binding type mismatch")
+                            break
+                        }
+                        bi += 1
+                    }
+                }
+                if namesk.cap > 0 { mem_free(namesk.ptr as *mut u8) }
+                mem_free(tysk.ptr as *mut u8)
+                ai += 1
+            }
+            var bi: usize = 0
+            while bi < names0.len {
+                if pat_find_bind(bind_names, names0.ptr[bi]) >= 0 {
+                    diag_error(inout diag, ast_file(ar, pat_id), pn.line, pn.col, "duplicate binding name in pattern")
+                } else {
+                    arglist_push(inout bind_names, names0.ptr[bi])
+                    intpool_push(inout bind_tys, tys0.ptr[bi])
+                }
+                bi += 1
+            }
+            if names0.cap > 0 { mem_free(names0.ptr as *mut u8) }
+            mem_free(tys0.ptr as *mut u8)
+        }
+    }
+}
+
+fn pat_is_wild(ar: let AstArena, pid: i32) -> bool {
+    if pid <= 0 { return true }
+    unsafe {
+        let pk = ar.ptr[usize(pid)].pad
+        return pk == PAT_WILD() or pk == PAT_BIND()
+    }
+}
+
+fn pat_expand_or_row(ar: let AstArena, mat: let IntPool, r: usize, ncols: usize, out_mat: inout IntPool) {
+    unsafe {
+        let pid = mat.ptr[r * ncols]
+        if pid > 0 and ar.ptr[usize(pid)].pad == PAT_OR() {
+            let pn = ar.ptr[usize(pid)]
+            var ai: i32 = 0
+            while ai < pn.b {
+                let alt = ar.extra.ptr[usize(pn.a + ai)]
+                var row = intpool_new(ncols)
+                intpool_push(inout row, alt)
+                var c: usize = 1
+                while c < ncols {
+                    intpool_push(inout row, mat.ptr[r * ncols + c])
+                    c += 1
+                }
+                pat_expand_or_row(ar, row, 0, ncols, inout out_mat)
+                mem_free(row.ptr as *mut u8)
+                ai += 1
+            }
+            return
+        }
+        var c: usize = 0
+        while c < ncols {
+            intpool_push(inout out_mat, mat.ptr[r * ncols + c])
+            c += 1
+        }
+    }
+}
+
+fn pat_int_interval(ar: let AstArena, pid: i32, is_signed: bool, out_lo: inout u64, out_hi: inout u64) -> bool {
+    unsafe {
+        if pid <= 0 { return false }
+        let pn = ar.ptr[usize(pid)]
+        if pn.pad == PAT_INT() {
+            let k = pat_int_to_ord(i64(pn.int_val), is_signed)
+            out_lo = k
+            out_hi = k
+            return true
+        }
+        if pn.pad == PAT_RANGE() {
+            let lk = pat_int_to_ord(i64(ar.ptr[usize(pn.a)].int_val), is_signed)
+            var hk = pat_int_to_ord(i64(ar.ptr[usize(pn.b)].int_val), is_signed)
+            if pn.c == 0 and hk > 0 { hk -= 1 }
+            out_lo = lk
+            out_hi = hk
+            return true
+        }
+        return false
+    }
+}
+
+fn pat_fmt_int_key(k: u64, is_signed: bool, buf: inout ByteBuf) {
+    if is_signed {
+        let v = pat_ord_to_int(k, true)
+        let i64_min: i64 = -9223372036854775807 - 1
+        if v == i64_min {
+            bytebuf_append(inout buf, "-9223372036854775808")
+        } else {
+            bytebuf_append_i64(inout buf, v)
+        }
+        return
+    }
+    if k <= 9223372036854775807 {
+        bytebuf_append_i64(inout buf, i64(k))
+    } else {
+        // Print large unsigned 64-bit value
+        let tmp = mem_alloc(32)
+        var n: usize = 0
+        var uv = k
+        while uv > 0 {
+            let d = u8(uv % 10)
+            unsafe { tmp[n] = b'0' + d }
+            uv = uv / 10
+            n += 1
+        }
+        while n > 0 {
+            n -= 1
+            unsafe { bytebuf_push(inout buf, tmp[n]) }
+        }
+        mem_free(tmp)
+    }
+}
+
+fn pat_u64_vec_push_unique(arr: *mut u64, len: inout usize, cap: inout usize, v: u64) -> *mut u64 {
+    unsafe {
+        var i: usize = 0
+        while i < len {
+            if arr[i] == v { return arr }
+            i += 1
+        }
+        var p = arr
+        if len >= cap {
+            let ncap = cap * 2
+            let np = mem_alloc(ncap * 8) as *mut u64
+            mem_copy(np as *mut u8, p as *u8, len * 8)
+            mem_free(p as *mut u8)
+            p = np
+            cap = ncap
+        }
+        p[len] = v
+        len += 1
+        return p
+    }
+}
+
+fn pat_find_witness(env: let TypeEnv, ar: let AstArena, mat: let IntPool, col_tys: let IntPool, depth: i32, out_parts: inout ArgList) -> bool {
+    unsafe {
+        let ncols = col_tys.len
+        if ncols == 0 {
+            return mat.len == 0
+        }
+        let nrows = mat.len / ncols
+        if nrows == 0 {
+            var ci: usize = 0
+            while ci < ncols {
+                arglist_push(inout out_parts, ty_dup_bytes("_"))
+                ci += 1
+            }
+            return true
+        }
+        if depth > 16 {
+            return false
+        }
+
+        // Expand top-level OR patterns in column 0
+        var emat = intpool_new(mat.len + ncols)
+        var r: usize = 0
+        while r < nrows {
+            pat_expand_or_row(ar, mat, r, ncols, inout emat)
+            r += 1
+        }
+        let erows = emat.len / ncols
+        let c0_ty = col_tys.ptr[0]
+        let c0_k = env.types[usize(c0_ty)].kind
+
+        // 1. Bool domain: {false, true}
+        if c0_k == TY_BOOL() {
+            var sub_tys = intpool_new(ncols)
+            var ci: usize = 1
+            while ci < ncols { intpool_push(inout sub_tys, col_tys.ptr[ci]); ci += 1 }
+            var bv: u64 = 0
+            while bv < 2 {
+                var spec = intpool_new(erows * (ncols - 1) + 4)
+                var has_spec_row = false
+                r = 0
+                while r < erows {
+                    let pid = emat.ptr[r * ncols]
+                    var hit = pat_is_wild(ar, pid)
+                    if not hit and ar.ptr[usize(pid)].pad == PAT_BOOL() and ar.ptr[usize(pid)].int_val == bv {
+                        hit = true
+                    }
+                    if hit {
+                        has_spec_row = true
+                        ci = 1
+                        while ci < ncols { intpool_push(inout spec, emat.ptr[r * ncols + ci]); ci += 1 }
+                    }
+                    r += 1
+                }
+                var sub_parts = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+                var uncovered = false
+                if ncols == 1 {
+                    uncovered = not has_spec_row
+                } else {
+                    uncovered = pat_find_witness(env, ar, spec, sub_tys, depth + 1, inout sub_parts)
+                }
+                mem_free(spec.ptr as *mut u8)
+                if uncovered {
+                    if bv == 0 { arglist_push(inout out_parts, ty_dup_bytes("false")) }
+                    else { arglist_push(inout out_parts, ty_dup_bytes("true")) }
+                    var pi: usize = 0
+                    while pi < sub_parts.len { arglist_push(inout out_parts, sub_parts.ptr[pi]); pi += 1 }
+                    if sub_parts.cap > 0 { mem_free(sub_parts.ptr as *mut u8) }
+                    mem_free(sub_tys.ptr as *mut u8)
+                    mem_free(emat.ptr as *mut u8)
+                    return true
+                }
+                if sub_parts.cap > 0 { mem_free(sub_parts.ptr as *mut u8) }
+                bv += 1
+            }
+            mem_free(sub_tys.ptr as *mut u8)
+            mem_free(emat.ptr as *mut u8)
+            return false
+        }
+
+        // 2. Enum domain
+        if c0_k == TY_ENUM() {
+            let ee = env.enums[usize(env.types[usize(c0_ty)].elem_or_sym)]
+            var has_wild = false
+            r = 0
+            while r < erows {
+                if pat_is_wild(ar, emat.ptr[r * ncols]) { has_wild = true; break }
+                r += 1
+            }
+            var missing_buf = bytebuf_new(64)
+            var missing_cnt: i32 = 0
+            var vi: i32 = 0
+            while vi < ee.vars_count {
+                let vabs = ee.vars_start + vi
+                let ve = env.variants[usize(vabs)]
+                var mentioned = false
+                r = 0
+                while r < erows {
+                    let pid = emat.ptr[r * ncols]
+                    if pid > 0 and ar.ptr[usize(pid)].pad == PAT_VARIANT() and ar.ptr[usize(pid)].c == vabs {
+                        mentioned = true
+                        break
+                    }
+                    r += 1
+                }
+                if not mentioned and not has_wild {
+                    if depth == 0 and ncols == 1 {
+                        if missing_cnt > 0 { bytebuf_append(inout missing_buf, ", ") }
+                        bytebuf_append(inout missing_buf, ve.name)
+                        missing_cnt += 1
+                        vi += 1
+                        continue
+                    }
+                    var wb = bytebuf_new(32)
+                    bytebuf_append(inout wb, ve.name)
+                    if ve.types_count > 0 {
+                        bytebuf_push(inout wb, b'(')
+                        var ti: i32 = 0
+                        while ti < ve.types_count {
+                            if ti > 0 { bytebuf_append(inout wb, ", ") }
+                            bytebuf_push(inout wb, b'_')
+                            ti += 1
+                        }
+                        bytebuf_push(inout wb, b')')
+                    }
+                    arglist_push(inout out_parts, bytebuf_slice(wb))
+                    var ci: usize = 1
+                    while ci < ncols { arglist_push(inout out_parts, ty_dup_bytes("_")); ci += 1 }
+                    mem_free(missing_buf.ptr)
+                    mem_free(emat.ptr as *mut u8)
+                    return true
+                }
+                vi += 1
+            }
+            if missing_cnt > 0 {
+                arglist_push(inout out_parts, bytebuf_slice(missing_buf))
+                mem_free(emat.ptr as *mut u8)
+                return true
+            }
+            mem_free(missing_buf.ptr)
+
+            vi = 0
+            while vi < ee.vars_count {
+                let vabs = ee.vars_start + vi
+                let ve = env.variants[usize(vabs)]
+                let vk = usize(ve.types_count)
+                var sub_tys = intpool_new(vk + ncols)
+                var ti: i32 = 0
+                while ti < ve.types_count {
+                    intpool_push(inout sub_tys, env.var_tys.ptr[usize(ve.types_start + ti)])
+                    ti += 1
+                }
+                var ci: usize = 1
+                while ci < ncols { intpool_push(inout sub_tys, col_tys.ptr[ci]); ci += 1 }
+
+                var spec = intpool_new(erows * (vk + ncols) + 4)
+                var has_spec_row = false
+                r = 0
+                while r < erows {
+                    let pid = emat.ptr[r * ncols]
+                    if pat_is_wild(ar, pid) {
+                        has_spec_row = true
+                        ti = 0
+                        while ti < ve.types_count { intpool_push(inout spec, 0); ti += 1 }
+                        ci = 1
+                        while ci < ncols { intpool_push(inout spec, emat.ptr[r * ncols + ci]); ci += 1 }
+                    } else if ar.ptr[usize(pid)].pad == PAT_VARIANT() and ar.ptr[usize(pid)].c == vabs {
+                        has_spec_row = true
+                        let pn = ar.ptr[usize(pid)]
+                        ti = 0
+                        while ti < ve.types_count {
+                            if ti < pn.b { intpool_push(inout spec, ar.extra.ptr[usize(pn.a + ti)]) }
+                            else { intpool_push(inout spec, 0) }
+                            ti += 1
+                        }
+                        ci = 1
+                        while ci < ncols { intpool_push(inout spec, emat.ptr[r * ncols + ci]); ci += 1 }
+                    }
+                    r += 1
+                }
+                var sub_parts = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+                var uncovered = false
+                if vk == 0 and ncols == 1 {
+                    uncovered = not has_spec_row
+                } else {
+                    uncovered = pat_find_witness(env, ar, spec, sub_tys, depth + 1, inout sub_parts)
+                }
+                mem_free(spec.ptr as *mut u8)
+                mem_free(sub_tys.ptr as *mut u8)
+                if uncovered {
+                    var wb = bytebuf_new(48)
+                    bytebuf_append(inout wb, ve.name)
+                    if vk > 0 {
+                        bytebuf_push(inout wb, b'(')
+                        var pi: usize = 0
+                        while pi < vk {
+                            if pi > 0 { bytebuf_append(inout wb, ", ") }
+                            bytebuf_append(inout wb, sub_parts.ptr[pi])
+                            mem_free(sub_parts.ptr[pi].ptr)
+                            pi += 1
+                        }
+                        bytebuf_push(inout wb, b')')
+                    }
+                    arglist_push(inout out_parts, bytebuf_slice(wb))
+                    var pi = vk
+                    while pi < sub_parts.len { arglist_push(inout out_parts, sub_parts.ptr[pi]); pi += 1 }
+                    if sub_parts.cap > 0 { mem_free(sub_parts.ptr as *mut u8) }
+                    mem_free(emat.ptr as *mut u8)
+                    return true
+                }
+                if sub_parts.cap > 0 { mem_free(sub_parts.ptr as *mut u8) }
+                vi += 1
+            }
+            mem_free(emat.ptr as *mut u8)
+            return false
+        }
+
+        // 3. Struct domain
+        if c0_k == TY_STRUCT() {
+            let se = env.structs[usize(env.types[usize(c0_ty)].elem_or_sym)]
+            let fc = usize(se.fields_count)
+            var sub_tys = intpool_new(fc + ncols)
+            var fi: i32 = 0
+            while fi < se.fields_count {
+                intpool_push(inout sub_tys, env.fields[usize(se.fields_start + fi)].ty_id)
+                fi += 1
+            }
+            var ci: usize = 1
+            while ci < ncols { intpool_push(inout sub_tys, col_tys.ptr[ci]); ci += 1 }
+            var spec = intpool_new(erows * (fc + ncols) + 4)
+            var has_spec_row = false
+            r = 0
+            while r < erows {
+                let pid = emat.ptr[r * ncols]
+                if pat_is_wild(ar, pid) {
+                    has_spec_row = true
+                    fi = 0
+                    while fi < se.fields_count { intpool_push(inout spec, 0); fi += 1 }
+                    ci = 1
+                    while ci < ncols { intpool_push(inout spec, emat.ptr[r * ncols + ci]); ci += 1 }
+                } else if ar.ptr[usize(pid)].pad == PAT_STRUCT() {
+                    has_spec_row = true
+                    let pn = ar.ptr[usize(pid)]
+                    fi = 0
+                    while fi < se.fields_count {
+                        let fname = env.fields[usize(se.fields_start + fi)].name
+                        var fp: i32 = 0
+                        var k: i32 = 0
+                        while k < pn.b {
+                            let fid = ar.extra.ptr[usize(pn.a + k)]
+                            if bytes_eq(ast_name(ar, fid), fname) {
+                                fp = ar.ptr[usize(fid)].a
+                                break
+                            }
+                            k += 1
+                        }
+                        intpool_push(inout spec, fp)
+                        fi += 1
+                    }
+                    ci = 1
+                    while ci < ncols { intpool_push(inout spec, emat.ptr[r * ncols + ci]); ci += 1 }
+                }
+                r += 1
+            }
+            var sub_parts = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+            var uncovered = false
+            if fc == 0 and ncols == 1 {
+                uncovered = not has_spec_row
+            } else {
+                uncovered = pat_find_witness(env, ar, spec, sub_tys, depth + 1, inout sub_parts)
+            }
+            mem_free(spec.ptr as *mut u8)
+            mem_free(sub_tys.ptr as *mut u8)
+            if uncovered {
+                var wb = bytebuf_new(64)
+                bytebuf_append(inout wb, se.name)
+                bytebuf_append(inout wb, " { ")
+                var pi: usize = 0
+                while pi < fc {
+                    if pi > 0 { bytebuf_append(inout wb, ", ") }
+                    bytebuf_append(inout wb, env.fields[usize(se.fields_start + i32(pi))].name)
+                    bytebuf_append(inout wb, ": ")
+                    bytebuf_append(inout wb, sub_parts.ptr[pi])
+                    mem_free(sub_parts.ptr[pi].ptr)
+                    pi += 1
+                }
+                bytebuf_append(inout wb, " }")
+                arglist_push(inout out_parts, bytebuf_slice(wb))
+                pi = fc
+                while pi < sub_parts.len { arglist_push(inout out_parts, sub_parts.ptr[pi]); pi += 1 }
+                if sub_parts.cap > 0 { mem_free(sub_parts.ptr as *mut u8) }
+                mem_free(emat.ptr as *mut u8)
+                return true
+            }
+            if sub_parts.cap > 0 { mem_free(sub_parts.ptr as *mut u8) }
+            mem_free(emat.ptr as *mut u8)
+            return false
+        }
+
+        // 4. Fixed array domain (when any PAT_ARRAY is present and length <= 16)
+        if c0_k == TY_ARRAY() {
+            let alen = env.types[usize(c0_ty)].signed_or_mut
+            var any_arr_pat = false
+            r = 0
+            while r < erows {
+                let pid = emat.ptr[r * ncols]
+                if pid > 0 and ar.ptr[usize(pid)].pad == PAT_ARRAY() { any_arr_pat = true; break }
+                r += 1
+            }
+            if any_arr_pat and alen <= 16 {
+                let elem_ty = env.types[usize(c0_ty)].elem_or_sym
+                let ac = usize(alen)
+                var sub_tys = intpool_new(ac + ncols)
+                var ei: i32 = 0
+                while ei < alen { intpool_push(inout sub_tys, elem_ty); ei += 1 }
+                var ci: usize = 1
+                while ci < ncols { intpool_push(inout sub_tys, col_tys.ptr[ci]); ci += 1 }
+                var spec = intpool_new(erows * (ac + ncols) + 4)
+                var has_spec_row = false
+                r = 0
+                while r < erows {
+                    let pid = emat.ptr[r * ncols]
+                    if pat_is_wild(ar, pid) {
+                        has_spec_row = true
+                        ei = 0
+                        while ei < alen { intpool_push(inout spec, 0); ei += 1 }
+                        ci = 1
+                        while ci < ncols { intpool_push(inout spec, emat.ptr[r * ncols + ci]); ci += 1 }
+                    } else if ar.ptr[usize(pid)].pad == PAT_ARRAY() {
+                        has_spec_row = true
+                        let pn = ar.ptr[usize(pid)]
+                        ei = 0
+                        while ei < alen {
+                            if ei < pn.b { intpool_push(inout spec, ar.extra.ptr[usize(pn.a + ei)]) }
+                            else { intpool_push(inout spec, 0) }
+                            ei += 1
+                        }
+                        ci = 1
+                        while ci < ncols { intpool_push(inout spec, emat.ptr[r * ncols + ci]); ci += 1 }
+                    }
+                    r += 1
+                }
+                var sub_parts = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+                var uncovered = false
+                if ac == 0 and ncols == 1 {
+                    uncovered = not has_spec_row
+                } else {
+                    uncovered = pat_find_witness(env, ar, spec, sub_tys, depth + 1, inout sub_parts)
+                }
+                mem_free(spec.ptr as *mut u8)
+                mem_free(sub_tys.ptr as *mut u8)
+                if uncovered {
+                    var wb = bytebuf_new(48)
+                    bytebuf_push(inout wb, b'[')
+                    var pi: usize = 0
+                    while pi < ac {
+                        if pi > 0 { bytebuf_append(inout wb, ", ") }
+                        bytebuf_append(inout wb, sub_parts.ptr[pi])
+                        mem_free(sub_parts.ptr[pi].ptr)
+                        pi += 1
+                    }
+                    bytebuf_push(inout wb, b']')
+                    arglist_push(inout out_parts, bytebuf_slice(wb))
+                    pi = ac
+                    while pi < sub_parts.len { arglist_push(inout out_parts, sub_parts.ptr[pi]); pi += 1 }
+                    if sub_parts.cap > 0 { mem_free(sub_parts.ptr as *mut u8) }
+                    mem_free(emat.ptr as *mut u8)
+                    return true
+                }
+                if sub_parts.cap > 0 { mem_free(sub_parts.ptr as *mut u8) }
+                mem_free(emat.ptr as *mut u8)
+                return false
+            }
+        }
+
+        // 5. Integer domain: exact overflow-safe order-key interval partition
+        if c0_k == TY_INT() {
+            var is_signed = false
+            var d_lo_k: u64 = 0
+            var d_hi_k: u64 = 0
+            var lo_s: i64 = 0
+            var hi_s: i64 = 0
+            var hi_u: u64 = 0
+            pat_int_bounds(c0_ty, inout is_signed, inout d_lo_k, inout d_hi_k, inout lo_s, inout hi_s, inout hi_u)
+            var pts_cap: usize = 16
+            var pts_len: usize = 0
+            var pts = mem_alloc(pts_cap * 8) as *mut u64
+            pts = pat_u64_vec_push_unique(pts, inout pts_len, inout pts_cap, d_lo_k)
+            r = 0
+            while r < erows {
+                var rl: u64 = 0
+                var rh: u64 = 0
+                if pat_int_interval(ar, emat.ptr[r * ncols], is_signed, inout rl, inout rh) {
+                    if rl < d_lo_k { rl = d_lo_k }
+                    if rh > d_hi_k { rh = d_hi_k }
+                    pts = pat_u64_vec_push_unique(pts, inout pts_len, inout pts_cap, rl)
+                    if rh < d_hi_k {
+                        pts = pat_u64_vec_push_unique(pts, inout pts_len, inout pts_cap, rh + 1)
+                    }
+                }
+                r += 1
+            }
+            // Insertion sort pts ascending
+            var si: usize = 1
+            while si < pts_len {
+                let key = pts[si]
+                var sj = isize(si) - 1
+                while sj >= 0 and pts[usize(sj)] > key {
+                    pts[usize(sj + 1)] = pts[usize(sj)]
+                    sj -= 1
+                }
+                pts[usize(sj + 1)] = key
+                si += 1
+            }
+            var sub_tys = intpool_new(ncols)
+            var ci: usize = 1
+            while ci < ncols { intpool_push(inout sub_tys, col_tys.ptr[ci]); ci += 1 }
+            var pi_seg: usize = 0
+            while pi_seg < pts_len {
+                let seg_lo = pts[pi_seg]
+                var seg_hi = d_hi_k
+                if pi_seg + 1 < pts_len { seg_hi = pts[pi_seg + 1] - 1 }
+                var spec = intpool_new(erows * (ncols - 1) + 4)
+                var has_spec_row = false
+                r = 0
+                while r < erows {
+                    let pid = emat.ptr[r * ncols]
+                    var hit = pat_is_wild(ar, pid)
+                    if not hit {
+                        var rl: u64 = 0
+                        var rh: u64 = 0
+                        if pat_int_interval(ar, pid, is_signed, inout rl, inout rh) {
+                            if rl <= seg_lo and rh >= seg_hi { hit = true }
+                        }
+                    }
+                    if hit {
+                        has_spec_row = true
+                        ci = 1
+                        while ci < ncols { intpool_push(inout spec, emat.ptr[r * ncols + ci]); ci += 1 }
+                    }
+                    r += 1
+                }
+                var sub_parts = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+                var uncovered = false
+                if ncols == 1 {
+                    uncovered = not has_spec_row
+                } else {
+                    uncovered = pat_find_witness(env, ar, spec, sub_tys, depth + 1, inout sub_parts)
+                }
+                mem_free(spec.ptr as *mut u8)
+                if uncovered {
+                    var wb = bytebuf_new(32)
+                    if seg_lo == d_lo_k and seg_hi == d_hi_k {
+                        bytebuf_push(inout wb, b'_')
+                    } else if seg_lo == seg_hi {
+                        pat_fmt_int_key(seg_lo, is_signed, inout wb)
+                    } else {
+                        pat_fmt_int_key(seg_lo, is_signed, inout wb)
+                        bytebuf_append(inout wb, "..=")
+                        pat_fmt_int_key(seg_hi, is_signed, inout wb)
+                    }
+                    arglist_push(inout out_parts, bytebuf_slice(wb))
+                    var spi: usize = 0
+                    while spi < sub_parts.len { arglist_push(inout out_parts, sub_parts.ptr[spi]); spi += 1 }
+                    if sub_parts.cap > 0 { mem_free(sub_parts.ptr as *mut u8) }
+                    mem_free(sub_tys.ptr as *mut u8)
+                    mem_free(pts as *mut u8)
+                    mem_free(emat.ptr as *mut u8)
+                    return true
+                }
+                if sub_parts.cap > 0 { mem_free(sub_parts.ptr as *mut u8) }
+                pi_seg += 1
+            }
+            mem_free(sub_tys.ptr as *mut u8)
+            mem_free(pts as *mut u8)
+            mem_free(emat.ptr as *mut u8)
+            return false
+        }
+
+        // 6. Default (wildcards only) for open/float/slice/ptr/large-array types
+        var sub_tys = intpool_new(ncols)
+        var ci: usize = 1
+        while ci < ncols { intpool_push(inout sub_tys, col_tys.ptr[ci]); ci += 1 }
+        var spec = intpool_new(erows * (ncols - 1) + 4)
+        var any_wild = false
+        r = 0
+        while r < erows {
+            if pat_is_wild(ar, emat.ptr[r * ncols]) {
+                any_wild = true
+                ci = 1
+                while ci < ncols { intpool_push(inout spec, emat.ptr[r * ncols + ci]); ci += 1 }
+            }
+            r += 1
+        }
+        var sub_parts = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+        var uncovered = false
+        if not any_wild {
+            uncovered = true
+            ci = 1
+            while ci < ncols { arglist_push(inout sub_parts, ty_dup_bytes("_")); ci += 1 }
+        } else if ncols > 1 {
+            uncovered = pat_find_witness(env, ar, spec, sub_tys, depth + 1, inout sub_parts)
+        }
+        mem_free(spec.ptr as *mut u8)
+        mem_free(sub_tys.ptr as *mut u8)
+        if uncovered {
+            arglist_push(inout out_parts, ty_dup_bytes("_"))
+            var spi: usize = 0
+            while spi < sub_parts.len { arglist_push(inout out_parts, sub_parts.ptr[spi]); spi += 1 }
+            if sub_parts.cap > 0 { mem_free(sub_parts.ptr as *mut u8) }
+            mem_free(emat.ptr as *mut u8)
+            return true
+        }
+        if sub_parts.cap > 0 { mem_free(sub_parts.ptr as *mut u8) }
+        mem_free(emat.ptr as *mut u8)
+        return false
+    }
+}
+
+fn check_match_exhaustive(env: let TypeEnv, ar: let AstArena, mid: i32, scrut_ty: i32, diag: inout DiagBuf) {
+    unsafe {
+        let m = ar.ptr[usize(mid)]
+        var mat = intpool_new(usize(m.c + 1))
+        var ai: i32 = 0
+        while ai < m.c {
+            let aid = ar.extra.ptr[usize(m.b + ai)]
+            let arm = ar.ptr[usize(aid)]
+            if arm.b == 0 {
+                // Only unguarded arms guarantee coverage
+                intpool_push(inout mat, arm.a)
+            }
+            ai += 1
+        }
+        var col_tys = intpool_new(1)
+        intpool_push(inout col_tys, scrut_ty)
+        var parts = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+        let missing = pat_find_witness(env, ar, mat, col_tys, 0, inout parts)
+        if missing and parts.len > 0 {
+            var msg = bytebuf_new(96)
+            bytebuf_append(inout msg, "non-exhaustive match: missing pattern ")
+            bytebuf_append(inout msg, parts.ptr[0])
+            diag_error(inout diag, ast_file(ar, mid), m.line, m.col, bytebuf_slice(msg))
+            mem_free(msg.ptr)
+        }
+        var pi: usize = 0
+        while pi < parts.len { mem_free(parts.ptr[pi].ptr); pi += 1 }
+        if parts.cap > 0 { mem_free(parts.ptr as *mut u8) }
+        mem_free(col_tys.ptr as *mut u8)
+        mem_free(mat.ptr as *mut u8)
     }
 }

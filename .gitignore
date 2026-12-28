@@ -5,6 +5,10 @@
 AGENTS.md
 CLAUDE.md
 
+# Experiments and untracked Markdown docs (tracked docs remain tracked)
+experiments/
+*.md
+
 # Build outputs & compiler scratch binaries
 *.exe
 *.dll

@@ -118,7 +118,7 @@ fn main() -> i32 {
         sum += vec_i64_get(v, j)
         j += 1
     }
-    vec_i64_free(inout v)
+    vec_i64_free(sink v)
     // sum_{i=0..31}(3*i + 1) = 3*(31*32/2) + 32 = 1488 + 32 = 1520
     if sum != 1520 { return 1 }
 
@@ -129,7 +129,7 @@ fn main() -> i32 {
         k += 1
     }
     let ok = vec_i32_len(v32) == 20
-    vec_i32_free(inout v32)
+    vec_i32_free(sink v32)
     if not ok { return 2 }
     return 42
 }

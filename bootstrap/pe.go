@@ -121,11 +121,15 @@ func WritePE32Plus(outPath string, code *CodeBuf, rdata []byte) error {
 	// Patch all RIP-relative relocations in .text
 	code.Patch(peTextRVA, rdataRVA, iatRVA)
 
-	sizeOfImage := idataRVA + alignUpU32(idataVSize, peSectionAlign)
+	relocRVA := idataRVA + alignUpU32(idataVSize, peSectionAlign)
+	relocVSize := uint32(12)
+	relocRawSize := alignUpU32(relocVSize, peFileAlign)
+	sizeOfImage := relocRVA + alignUpU32(relocVSize, peSectionAlign)
 
 	textFileOff := peHeaderSize
 	rdataFileOff := textFileOff + textRawSize
 	idataFileOff := rdataFileOff + rdataRawSize
+	relocFileOff := idataFileOff + idataRawSize
 
 	var hdr [peHeaderSize]byte
 
@@ -141,7 +145,7 @@ func WritePE32Plus(outPath string, code *CodeBuf, rdata []byte) error {
 
 	// COFF File Header (20 bytes)
 	binary.LittleEndian.PutUint16(hdr[off+0:], 0x8664)  // Machine: AMD64
-	binary.LittleEndian.PutUint16(hdr[off+2:], 3)       // NumberOfSections
+	binary.LittleEndian.PutUint16(hdr[off+2:], 4)       // NumberOfSections (.text, .rdata, .idata, .reloc)
 	binary.LittleEndian.PutUint32(hdr[off+4:], 0)       // TimeDateStamp (deterministic)
 	binary.LittleEndian.PutUint32(hdr[off+8:], 0)       // PointerToSymbolTable
 	binary.LittleEndian.PutUint32(hdr[off+12:], 0)      // NumberOfSymbols
@@ -154,28 +158,31 @@ func WritePE32Plus(outPath string, code *CodeBuf, rdata []byte) error {
 	binary.LittleEndian.PutUint16(opt[0:], 0x020B) // Magic: PE32+
 	opt[2] = 14                                    // MajorLinkerVersion
 	opt[3] = 0
-	binary.LittleEndian.PutUint32(opt[4:], textRawSize)               // SizeOfCode
-	binary.LittleEndian.PutUint32(opt[8:], rdataRawSize+idataRawSize) // SizeOfInitializedData
-	binary.LittleEndian.PutUint32(opt[16:], peTextRVA)                // AddressOfEntryPoint (_start at offset 0)
-	binary.LittleEndian.PutUint32(opt[20:], peTextRVA)                // BaseOfCode
-	binary.LittleEndian.PutUint64(opt[24:], peImageBase)              // ImageBase
-	binary.LittleEndian.PutUint32(opt[32:], peSectionAlign)           // SectionAlignment
-	binary.LittleEndian.PutUint32(opt[36:], peFileAlign)              // FileAlignment
-	binary.LittleEndian.PutUint16(opt[40:], 6)                        // MajorOSVersion
-	binary.LittleEndian.PutUint16(opt[48:], 6)                        // MajorSubsystemVersion
-	binary.LittleEndian.PutUint32(opt[56:], sizeOfImage)              // SizeOfImage
-	binary.LittleEndian.PutUint32(opt[60:], peHeaderSize)             // SizeOfHeaders
-	binary.LittleEndian.PutUint16(opt[68:], 3)                        // Subsystem: CUI (console)
-	binary.LittleEndian.PutUint16(opt[70:], 0x0100)                   // DllCharacteristics: NX_COMPAT
-	binary.LittleEndian.PutUint64(opt[72:], 0x00100000)               // SizeOfStackReserve (1 MB)
-	binary.LittleEndian.PutUint64(opt[80:], 0x00010000)               // SizeOfStackCommit (64 KB)
-	binary.LittleEndian.PutUint64(opt[88:], 0x00100000)               // SizeOfHeapReserve (1 MB)
-	binary.LittleEndian.PutUint64(opt[96:], 0x00001000)               // SizeOfHeapCommit (4 KB)
-	binary.LittleEndian.PutUint32(opt[108:], 16)                      // NumberOfRvaAndSizes
+	binary.LittleEndian.PutUint32(opt[4:], textRawSize)                            // SizeOfCode
+	binary.LittleEndian.PutUint32(opt[8:], rdataRawSize+idataRawSize+relocRawSize) // SizeOfInitializedData
+	binary.LittleEndian.PutUint32(opt[16:], peTextRVA)                             // AddressOfEntryPoint (_start at offset 0)
+	binary.LittleEndian.PutUint32(opt[20:], peTextRVA)                             // BaseOfCode
+	binary.LittleEndian.PutUint64(opt[24:], peImageBase)                           // ImageBase
+	binary.LittleEndian.PutUint32(opt[32:], peSectionAlign)                        // SectionAlignment
+	binary.LittleEndian.PutUint32(opt[36:], peFileAlign)                           // FileAlignment
+	binary.LittleEndian.PutUint16(opt[40:], 6)                                     // MajorOSVersion
+	binary.LittleEndian.PutUint16(opt[48:], 6)                                     // MajorSubsystemVersion
+	binary.LittleEndian.PutUint32(opt[56:], sizeOfImage)                           // SizeOfImage
+	binary.LittleEndian.PutUint32(opt[60:], peHeaderSize)                          // SizeOfHeaders
+	binary.LittleEndian.PutUint16(opt[68:], 3)                                     // Subsystem: CUI (console)
+	binary.LittleEndian.PutUint16(opt[70:], 0x8560)                                // DllCharacteristics: HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | NO_SEH | TERMINAL_SERVER_AWARE
+	binary.LittleEndian.PutUint64(opt[72:], 0x00100000)                            // SizeOfStackReserve (1 MB)
+	binary.LittleEndian.PutUint64(opt[80:], 0x00010000)                            // SizeOfStackCommit (64 KB)
+	binary.LittleEndian.PutUint64(opt[88:], 0x00100000)                            // SizeOfHeapReserve (1 MB)
+	binary.LittleEndian.PutUint64(opt[96:], 0x00001000)                            // SizeOfHeapCommit (4 KB)
+	binary.LittleEndian.PutUint32(opt[108:], 16)                                   // NumberOfRvaAndSizes
 
 	// DataDirectory[1]: Import Table
 	binary.LittleEndian.PutUint32(opt[112+1*8:], idataRVA)
 	binary.LittleEndian.PutUint32(opt[112+1*8+4:], idtSize)
+	// DataDirectory[5]: Base Relocation Table (required for OS ASLR)
+	binary.LittleEndian.PutUint32(opt[112+5*8:], relocRVA)
+	binary.LittleEndian.PutUint32(opt[112+5*8+4:], relocVSize)
 	// DataDirectory[12]: IAT
 	binary.LittleEndian.PutUint32(opt[112+12*8:], iatRVA)
 	binary.LittleEndian.PutUint32(opt[112+12*8+4:], iatSize)
@@ -195,13 +202,18 @@ func WritePE32Plus(outPath string, code *CodeBuf, rdata []byte) error {
 	writeSec(".text", textVSize, peTextRVA, textRawSize, textFileOff, 0x60000020)
 	writeSec(".rdata", rdataVSize, rdataRVA, rdataRawSize, rdataFileOff, 0x40000040)
 	writeSec(".idata", idataVSize, idataRVA, idataRawSize, idataFileOff, 0xC0000040)
+	writeSec(".reloc", relocVSize, relocRVA, relocRawSize, relocFileOff, 0x42000040)
 
 	// Assemble final image
-	out := make([]byte, idataFileOff+idataRawSize)
+	out := make([]byte, relocFileOff+relocRawSize)
 	copy(out[0:], hdr[:])
 	copy(out[textFileOff:], code.Bytes)
 	copy(out[rdataFileOff:], rdata)
 	copy(out[idataFileOff:], idata)
+	binary.LittleEndian.PutUint32(out[relocFileOff+0:], peTextRVA)
+	binary.LittleEndian.PutUint32(out[relocFileOff+4:], relocVSize)
+	binary.LittleEndian.PutUint16(out[relocFileOff+8:], 0)
+	binary.LittleEndian.PutUint16(out[relocFileOff+10:], 0)
 
 	if err := os.WriteFile(outPath, out, 0755); err != nil {
 		return fmt.Errorf("write %s: %w", outPath, err)

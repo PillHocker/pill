@@ -31,9 +31,10 @@ Modern systems and AI teams pay a four-language tax: **Python** for iteration sp
 
 Pill aims to collapse those cliffs into a single coherent language:
 
-* **Local aliasing-XOR-mutability without lifetime annotations:** Mutable Value Semantics (`let`, `inout`, `sink`) enforce local exclusivity and move checking at every call site with no garbage collector and no `'a` lifetime parameters. *(Full memory safety — slice bounds checks, use-after-free prevention, and local-pointer escape rejection — is not complete yet and is the next milestone.)*
+* **Memory safety outside `unsafe` (single-threaded):** Mutable Value Semantics (`let`, `inout`, `sink`) enforce local exclusivity, affine ownership with automatic `@drop` (branch-aware drop flags and reverse-declaration field drop order), and view provenance with NLL invalidation — with no garbage collector and no `'a` lifetime parameters. Safe code also gets checked slice/subslice bounds (hoisted out of vectorizable `plow` loops), checked division/modulo, `unsafe` gating, indirect local-pointer escape rejection, static PIE/W^X/NX (Linux ELF64) and high-entropy ASLR/DEP/NO_SEH (Windows PE32+), and a `--check-memory` guard-page allocator mode. Verified against 13 attack classes, 40 pass / 40 reject view cases, `10,000` Windows + `400` Linux random safe scenarios under `--check-memory`, and `500` single-rule-breaker attacks (`0` faults / `0` escapes). *(Still open: `defer` for non-memory cleanup, an independent external security audit, and Stage 4 thread-safety.)*
 * **Algebraic effects without function coloring:** Declare capabilities with `effect` and `/ Effect` clauses, swap handlers lexically with `with` blocks via stack-allocated evidence vtables (real indirect `call` dispatch, zero global state, zero heap allocation), and verify hot paths statically with `/ no_alloc`.
-* **First-class `comptime`:** Compile-time blocks and `@size_of` / `@align_of` execute on an embedded stack-based bytecode VM and fold directly into native machine-code immediates.
+* **First-class `comptime` & `const`:** Compile-time `const` declarations (integers, floats, strings, arrays, lazy cross-references with cycle checks), `comptime` blocks, and `@size_of` / `@align_of` execute on an embedded stack-based bytecode VM and fold directly into native machine-code immediates.
+* **Fixed arrays & exhaustive `match`:** Stack-allocated `[T; N]` fixed arrays (literals, single-eval repeats `[v; N]`, slicing with bounds/view checks, reverse-order `@drop`) and exhaustive `match` expressions with Maranget missing-pattern diagnostics, ranges (`..`/`..=`), OR-patterns (`|`), nested variant/struct/array patterns, and `if` guards.
 * **Generics & zero-overhead projections:** Built-in `Vec[T]`, `Option[T]`, `Result[T, E]`, user-defined generic `struct` / `enum` / `fn` monomorphization, and inlined `subscript` / `yield` projections.
 * **Hardware-first, zero external dependencies:** Self-hosted compiler with its own x86-64 / AVX2 / FMA3 encoder, RPO loop-weighted linear-scan register allocator, optimizing SSA MIR pipeline, direct Windows PE32+ (with dynamic multi-DLL C ABI FFI) and static Linux ELF64 emitters, and a built-in LSP server — no LLVM, no C/C++ toolchain, and no external linker.
 
@@ -65,86 +66,7 @@ bash .github/scripts/bootstrap.sh -o ./pillc
 
 ---
 
-## A Quick Taste of `.pill`
 
-### 1. Typed Errors, Named Variant Args & `?` Propagation
-```pill
-enum ParseErr {
-    Empty,
-    BadByte(pos: usize, code: u8),
-}
-
-fn parse_digit(b: u8) -> Result[u16, ParseErr] / no_alloc {
-    if b < b'0' or b > b'9' {
-        return Err(BadByte(code: b, pos: 3)) // named & reordered args supported
-    }
-    return Ok(u16(b - b'0'))
-}
-
-fn parse_two_digits(a: u8, b: u8) -> Result[i64, ParseErr] / no_alloc {
-    let hi = parse_digit(a)?
-    let lo = parse_digit(b)?
-    return Ok(i64(hi) * 10 + i64(lo))
-}
-```
-
-### 2. Algebraic Effects & Lexical `with` Handlers
-```pill
-effect Math {
-    fn combine(a: i64, b: i64) -> i64
-    fn scale(x: i64) -> i64
-}
-
-fn add_op(a: i64, b: i64) -> i64 { return a + b }
-fn mul_op(a: i64, b: i64) -> i64 { return a * b }
-fn dbl(x: i64) -> i64 { return x * 2 }
-fn tri(x: i64) -> i64 { return x * 3 }
-
-fn compute(a: i64, b: i64) -> i64 / Math {
-    return Math.scale(Math.combine(a, b))
-}
-
-fn main() -> i32 {
-    with Math(add_op, dbl) {
-        let outer = compute(3, 4) // 14
-        with Math(mul_op, tri) {
-            let inner = compute(3, 4) // 36
-        }
-        let restored = compute(5, 6) // 22 (outer handler automatically restored)
-    }
-    return 0
-}
-```
-
-### 3. Staged `comptime`, User-Defined Generics & `subscript` / `yield`
-```pill
-struct Box[T] { val: T }
-
-fn wrap[T](v: T) -> Box[T] {
-    return Box[T] { val: v }
-}
-
-subscript vec_at(v: inout Vec[i64], idx: usize) -> inout i64 {
-    yield inout v.ptr[idx]
-}
-
-fn main() -> i32 / no_alloc {
-    let sum = comptime {
-        var acc: i64 = 0
-        var i: i64 = 1
-        while i <= 10 {
-            acc += i
-            i += 1
-        }
-        acc
-    } // folded at compile time to 55 on the bytecode VM
-    let vec_bytes = @size_of(Vec[i64]) // 24
-    let b = wrap[i64](sum + i64(vec_bytes))
-    return i32(b.val) // 79
-}
-```
-
----
 
 ## Benchmarks
 
@@ -166,47 +88,14 @@ Full data: [Linux](benchmarks/results/linux.json), [Windows](benchmarks/results/
 
 ---
 
-## Compiler Architecture
-
-`compiler/` is a self-hosted, 20-file Pill compiler verified bit-for-bit across a 3-stage bootstrap (`SHA256(Stage2) == SHA256(Stage3)`):
-
-```
-compiler/
-├── main.pill                 CLI driver (build, run, test, check, lsp, fmt, stats, mir, mir-stats, phase2-demo, version)
-├── support/core.pill         Win32 kernel32 primitives, buffers, file I/O, JSON/LSP diagnostics, CLI arg parsing
-├── frontend/
-│   ├── token.pill            Flat POD tokens, keywords & compound ops (%=, &=, |=, ^=)
-│   ├── lexer.pill            Single-pass lexer (ints, floats, bytes, strings, Pill-1 keywords)
-│   ├── ast.pill              Flat-arena AST (56-byte nodes), interned names, AST cloning/substitution
-│   └── parser.pill           Pratt parser (generics, ?, comptime, @size_of/@align_of, effect/with, extern "dll", subscript/yield)
-├── sema/
-│   ├── types.pill            TypeEnv, generic monomorphization, named variant args, effects, / no_alloc checker, extern DLLs
-│   └── mvs.pill              Local Mutable Value Semantics exclusivity & move checker (103 tests)
-├── vm/bytecode.pill          Embedded stack bytecode VM & comptime AST folder
-├── effects/lower.pill        Evidence-passing & / no_alloc MIR lowering helpers
-├── mir/
-│   ├── ir.pill               SSA MIR builder, const fold, mem2mem forwarding, copy prop, SROA, cost-based inlining, GVN, LICM, tail recursion, CFG opt, DCE, verifier
-│   ├── loops.pill            Dominator tree, natural loop detection, canonical IV & trip-count analysis (`--loops`)
-│   └── vectorize.pill        General 256-bit AVX2/FMA3 loop vectorizer with runtime alias checks & masked byte predicates (`--explain-vec`)
-├── tooling/lsp.pill          Built-in zero-dependency LSP server over stdio (initialize, didOpen/Change/Save, publishDiagnostics)
-└── backend/
-    ├── x64.pill              Direct x86-64 / SSE / AVX2 / FMA3 machine-code encoder
-    ├── regalloc.pill         Loop-weighted callee-saved GPR register allocator (AST backend)
-    ├── pe.pill               Direct PE32+ executable emitter (dynamic multi-DLL imports, no external linker)
-    ├── elf.pill              Static zero-libc Linux ELF64 ET_EXEC emitter & x86-64 syscall trampolines
-    ├── codegen.pill          Optional legacy AST -> x86-64 backend (`pillc build --ast`)
-    └── mir_x64.pill          Default SSA MIR -> x86-64/AVX2/FMA3 backend (RPO linear scan, XMM/YMM regalloc, peepholes, Win64 & SysV ABI, startup AVX2 CPUID check)
-```
-
-See [docs/optimizations.md](docs/optimizations.md) for a complete list of optimization passes and `--no-pass=<name>` flags.
 
 ### CLI Usage
 
 ```text
-pillc build     [--target windows|linux] [--ast|--mir] <file.pill> [-o <output>]
-pillc run       <file.pill>                     # Compile with default MIR backend & execute
-pillc test      <file.pill>                     # Compile & execute native test binary (exit 0 = PASS)
-pillc check     [--json] <file.pill>            # Lex, parse, type/effect/no_alloc & MVS check
+pillc build     [--target windows|linux] [--ast|--mir] [--check-memory] <file.pill> [-o <output>]
+pillc run       [--check-memory] <file.pill>    # Compile with default MIR backend & execute
+pillc test      [--check-memory] <file.pill>    # Compile & execute native test binary (exit 0 = PASS)
+pillc check     [--json] [--unsafe-report] <file.pill> # Lex, parse, type/effect/no_alloc & MVS check
 pillc lsp                                       # Built-in JSON-RPC Language Server over stdio
 pillc fmt       <file.pill>                     # Normalize formatting in-place
 pillc stats     <file.pill>                     # Print frontend/sema/MVS counts
@@ -218,39 +107,6 @@ pillc version                                   # Print compiler version & suppo
 
 ---
 
-## Status
-
-**Works today**
-
-- The compiler builds itself on both Windows and Linux, and stages 2 and 3 are byte-identical (`pillc.exe` and native Linux ELF64 `pillc`). CI checks this on every change.
-- Windows PE32+, static Linux ELF64 (`x64-linux`, `arm64-linux`, `riscv64-linux`), signed macOS ARM64 Mach-O (`arm64-macos`), WebAssembly (`wasm32`), and GPU compute (`spirv`, `ptx`) output, with no external linker or C library, plus `-g` DWARF `.debug_line` debug info on ELF64
-- ARM64 backend (`arm64-linux`, `arm64-macos`) with `f64`/`f32` FP, structs, `ply` indirect `BLR` dispatch, `.rdata` strings, Linux/macOS syscalls, `x19`–`x28` local promotion, `x12`–`x15` temp allocation, and 2×128-bit AArch64 NEON SIMD vectorization
-- Signature keywords `ply` (lexical algebraic effects with devirtualization and entry-block vtable hoisting), `plow` (alias-free AVX2/NEON SIMD loops), and `pea` (statically verified transitive `/ no_alloc` capsules)
-- Real zero-libc Linux TCP (`std.net.tcp_linux`) and Winsock2 Windows TCP (`std.net.tcp`) + HTTP/1.1 (`std.http.http`) servers verified live over loopback TCP
-- Optimizer: constant folding, copy propagation, load/store forwarding, SROA, cost-based inlining, GVN, LICM, dead code removal, tail calls to loops, linear-scan GPR/XMM/YMM register allocation, and a general 256-bit AVX2/FMA3 loop vectorizer
-- Generics, `for i in lo..hi` / `lo..=hi`, `Option`, `Result` and `?`, effects and handlers, `/ no_alloc`, `comptime`, `subscript`/`yield`, `f32`/`f64`, AVX2 and FMA3 intrinsics
-- Exclusivity and move checking for `let`, `inout` and `sink`
-- C functions from DLLs through `extern "dll"` and direct C99 header imports via `import c "header.h"`
-- Language server (`pillc lsp`) with live diagnostics, hover, go to definition, document symbols, and completion, plus `pillc pkg` (`pill.toml`/`pill.lock`) and `@test fn` discovery
-- [Standard library](stdlib/): cross-platform I/O (`std.core.io`), files (`std.core.fs`), formatted text (`std.core.fmt`), crypto (`std.crypto.sha256`), strided tensors (`std.gpu.tensor`), async scope (`std.async.runtime`), HTTP/1.1 (`std.http.http`), TCP (`std.net.tcp`), arena, math, SIMD, sort, strings, `Vec` and `HashMap`
-
-Changes are listed in the [changelog](CHANGELOG.md).
-
-### Running the Tests
-
-```powershell
-cd bootstrap
-go test -count=1 -v ./...
-```
-
----
-
-## Editor Support
-
-- VS Code extension (syntax highlighting & language config): [`editors/vscode-pill/`](editors/vscode-pill/)
-- Tree-sitter grammar: [`editors/tree-sitter-pill/`](editors/tree-sitter-pill/)
-
----
 
 ## Contributing
 

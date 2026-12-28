@@ -246,11 +246,15 @@ pub fn pe_write_exe_dyn(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf,
         // Patch all RIP-relative relocations in .text
         cb_patch(inout code, text_rva, rdata_rva, idata.iat_rva)
 
-        let size_of_image = idata_rva + pe_align_up(idata_vsize, section_align)
+        let reloc_rva = idata_rva + pe_align_up(idata_vsize, section_align)
+        let reloc_vsize: u32 = 12
+        let reloc_raw_sz = pe_align_up(reloc_vsize, file_align)
+        let size_of_image = reloc_rva + pe_align_up(reloc_vsize, section_align)
         let text_file_off = header_size
         let rdata_file_off = text_file_off + text_raw_sz
         let idata_file_off = rdata_file_off + rdata_raw_sz
-        let total_file_sz = idata_file_off + idata_raw_sz
+        let reloc_file_off = idata_file_off + idata_raw_sz
+        let total_file_sz = reloc_file_off + reloc_raw_sz
 
         let out = mem_alloc(usize(total_file_sz))
 
@@ -269,7 +273,7 @@ pub fn pe_write_exe_dyn(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf,
 
         // COFF File Header (20 bytes)
         write_u16_at(out, off + 0, 0x8664)  // Machine: AMD64
-        write_u16_at(out, off + 2, 3)       // NumberOfSections
+        write_u16_at(out, off + 2, 4)       // NumberOfSections (.text, .rdata, .idata, .reloc)
         write_u32_at(out, off + 4, 0)       // TimeDateStamp (deterministic!)
         write_u32_at(out, off + 8, 0)
         write_u32_at(out, off + 12, 0)
@@ -281,8 +285,8 @@ pub fn pe_write_exe_dyn(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf,
         let opt = off
         write_u16_at(out, opt + 0, 0x020B)                        // Magic: PE32+
         out[opt + 2] = 14                                          // MajorLinkerVersion
-        write_u32_at(out, opt + 4, text_raw_sz)                    // SizeOfCode
-        write_u32_at(out, opt + 8, rdata_raw_sz + idata_raw_sz)    // SizeOfInitializedData
+        write_u32_at(out, opt + 4, text_raw_sz)                                // SizeOfCode
+        write_u32_at(out, opt + 8, rdata_raw_sz + idata_raw_sz + reloc_raw_sz) // SizeOfInitializedData
         write_u32_at(out, opt + 16, text_rva)                      // AddressOfEntryPoint
         write_u32_at(out, opt + 20, text_rva)                      // BaseOfCode
         write_u64_at(out, opt + 24, image_base)                    // ImageBase
@@ -293,7 +297,7 @@ pub fn pe_write_exe_dyn(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf,
         write_u32_at(out, opt + 56, size_of_image)                 // SizeOfImage
         write_u32_at(out, opt + 60, header_size)                   // SizeOfHeaders
         write_u16_at(out, opt + 68, 3)                             // Subsystem: CUI
-        write_u16_at(out, opt + 70, 0x0100)                        // DllCharacteristics: NX_COMPAT
+        write_u16_at(out, opt + 70, 0x8560)                        // DllCharacteristics: HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | NO_SEH | TERMINAL_SERVER_AWARE
         write_u64_at(out, opt + 72, 0x00100000)                    // SizeOfStackReserve (1 MB)
         write_u64_at(out, opt + 80, 0x00010000)                    // SizeOfStackCommit (64 KB)
         write_u64_at(out, opt + 88, 0x00100000)                    // SizeOfHeapReserve (1 MB)
@@ -303,6 +307,9 @@ pub fn pe_write_exe_dyn(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf,
         // DataDirectory[1]: Import Table
         write_u32_at(out, opt + 112 + 8, idata_rva)
         write_u32_at(out, opt + 112 + 12, idata.idt_size)
+        // DataDirectory[5]: Base Relocation Table (required for OS ASLR)
+        write_u32_at(out, opt + 112 + 40, reloc_rva)
+        write_u32_at(out, opt + 112 + 44, reloc_vsize)
         // DataDirectory[12]: IAT
         write_u32_at(out, opt + 112 + 96, idata.iat_rva)
         write_u32_at(out, opt + 112 + 100, idata.iat_size)
@@ -314,6 +321,9 @@ pub fn pe_write_exe_dyn(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf,
         pe_write_sec_hdr(out, off, ".rdata", rdata_vsize, rdata_rva, rdata_raw_sz, rdata_file_off, 0x40000040)
         off += 40
         pe_write_sec_hdr(out, off, ".idata", idata_vsize, idata_rva, idata_raw_sz, idata_file_off, 0xC0000040)
+        off += 40
+        // Discardable read-only .reloc block (all code refs are RIP-relative, so entries are ABSOLUTE padding)
+        pe_write_sec_hdr(out, off, ".reloc", reloc_vsize, reloc_rva, reloc_raw_sz, reloc_file_off, 0x42000040)
 
         // Copy section bytes
         mem_copy(pe_ptr_off(out, usize(text_file_off)), code.bytes.ptr, code.bytes.len)
@@ -321,6 +331,10 @@ pub fn pe_write_exe_dyn(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf,
             mem_copy(pe_ptr_off(out, usize(rdata_file_off)), rdata.ptr, rdata.len)
         }
         mem_copy(pe_ptr_off(out, usize(idata_file_off)), idata.buf.ptr, idata.buf.len)
+        write_u32_at(out, usize(reloc_file_off) + 0, text_rva)
+        write_u32_at(out, usize(reloc_file_off) + 4, reloc_vsize)
+        write_u16_at(out, usize(reloc_file_off) + 8, 0)
+        write_u16_at(out, usize(reloc_file_off) + 10, 0)
 
         let ok = write_file_all(out_path, out, usize(total_file_sz))
         mem_free(idata.buf.ptr)

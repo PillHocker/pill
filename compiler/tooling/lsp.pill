@@ -527,7 +527,7 @@ fn lsp_find_local_in_block(ar: let AstArena, bid: i32, name: [u8], cursor_line1:
             let sid = ar.extra.ptr[usize(b.a + i)]
             let s = ar.ptr[usize(sid)]
             if s.line <= cursor_line1 {
-                if (s.kind == NK_VAR() or s.kind == NK_FOR()) and bytes_eq(ast_name(ar, sid), name) {
+                if (s.kind == NK_VAR() or s.kind == NK_FOR() or s.kind == NK_CONST()) and bytes_eq(ast_name(ar, sid), name) {
                     best = sid
                 } else if s.kind == NK_WHILE() or s.kind == NK_FOR() {
                     let inner = lsp_find_local_in_block(ar, s.b, name, cursor_line1)
@@ -658,6 +658,7 @@ fn lsp_handle_document_symbol(store: let LspDocStore, id_raw: FileData, uri: [u8
                 else if n.kind == NK_ENUM() { kind = 10 }
                 else if n.kind == NK_EFFECT() { kind = 11 }
                 else if n.kind == NK_SUBSCRIPT() { kind = 6 }
+                else if n.kind == NK_CONST() { kind = 14 }
                 if kind > 0 {
                     let sname = ast_name(ar, did)
                     if sname.len > 0 {
@@ -846,6 +847,7 @@ fn lsp_handle_completion(store: let LspDocStore, id_raw: FileData, uri: [u8], li
                 else if n.kind == NK_STRUCT() { kind = 22 } // Struct
                 else if n.kind == NK_ENUM() { kind = 13 } // Enum
                 else if n.kind == NK_EFFECT() { kind = 8 } // Interface
+                else if n.kind == NK_CONST() { kind = 21 } // Constant
                 if kind > 0 {
                     lsp_append_comp_item(inout resp, inout emitted, sname, kind)
                 }
@@ -854,6 +856,8 @@ fn lsp_handle_completion(store: let LspDocStore, id_raw: FileData, uri: [u8], li
         }
         // Common keywords & primitive types matching prefix
         if lsp_prefix_match("fn", prefix) { lsp_append_comp_item(inout resp, inout emitted, "fn", 14) }
+        if lsp_prefix_match("const", prefix) { lsp_append_comp_item(inout resp, inout emitted, "const", 14) }
+        if lsp_prefix_match("match", prefix) { lsp_append_comp_item(inout resp, inout emitted, "match", 14) }
         if lsp_prefix_match("struct", prefix) { lsp_append_comp_item(inout resp, inout emitted, "struct", 14) }
         if lsp_prefix_match("enum", prefix) { lsp_append_comp_item(inout resp, inout emitted, "enum", 14) }
         if lsp_prefix_match("effect", prefix) { lsp_append_comp_item(inout resp, inout emitted, "effect", 14) }
