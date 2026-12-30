@@ -8,13 +8,13 @@
   <a href="https://github.com/PillHocker/pill/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/PillHocker/pill/ci.yml?style=flat&label=CI&logo=github&labelColor=1b1f23" alt="CI" />
   </a>
-  <a href="#status">
+  <a href="#why-pill">
     <img src="https://img.shields.io/badge/status-self--hosted%20(stage%203)-1F6E6A?style=flat&labelColor=1b1f23" alt="Status: Self-Hosted (Stage 3)" />
   </a>
-  <a href="#editor-support">
+  <a href="editors/vscode-pill/README.md">
     <img src="https://img.shields.io/badge/extension-.pill-1F6E6A?style=flat&labelColor=1b1f23" alt="File Extension: .pill" />
   </a>
-  <a href="#compiler-architecture">
+  <a href="#cli-usage">
     <img src="https://img.shields.io/badge/backend-native%20x86--64%20(no%20LLVM)-1F6E6A?style=flat&labelColor=1b1f23" alt="Backend: Native x86-64" />
   </a>
   <a href="#license">
@@ -24,9 +24,9 @@
 
 <p align="center">
   <a href="#quick-start"><kbd> Quick start </kbd></a>&nbsp;
-  <a href="#a-quick-taste-of-pill"><kbd> Language tour </kbd></a>&nbsp;
+  <a href="#why-pill"><kbd> Language tour </kbd></a>&nbsp;
   <a href="#benchmarks"><kbd> Benchmarks </kbd></a>&nbsp;
-  <a href="#compiler-architecture"><kbd> Architecture </kbd></a>
+  <a href="#cli-usage"><kbd> Architecture </kbd></a>
 </p>
 
 ## Why Pill?

@@ -358,7 +358,7 @@ fn main() -> i32 {
 	}
 
 	// Linux ELF64 + stack guard-page verification
-	if _, err := exec.LookPath("wsl"); err == nil {
+	if wslAvailable() {
 		linBin := filepath.Join(dir, "s4_threads_lin")
 		cmd = exec.Command(pillc, "build", "--target=linux", srcPath, "-o", linBin)
 		cmd.Dir = root
@@ -549,7 +549,7 @@ fn main() -> i32 {
 		t.Fatalf("win mtx --check-memory run failed: %v\n%s", err, string(out))
 	}
 
-	if _, err := exec.LookPath("wsl"); err == nil {
+	if wslAvailable() {
 		linRaw := filepath.Join(dir, "raw_trylock_lin")
 		cmd = exec.Command(pillc, "build", "--target=linux", rawPath, "-o", linRaw)
 		cmd.Dir = root

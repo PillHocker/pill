@@ -307,7 +307,7 @@ fn main() -> i32 {
 	}
 
 	// 3. Linux ELF64 via WSL
-	if _, err := exec.LookPath("wsl"); err != nil {
+	if !wslAvailable() {
 		t.Log("WSL unavailable; skipping Linux traits check")
 		return
 	}

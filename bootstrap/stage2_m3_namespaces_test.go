@@ -44,7 +44,7 @@ func runWinAndLinuxElf(t *testing.T, pillc, workDir, srcPath, tag string) {
 	}
 
 	// 3. Linux ELF64 via WSL
-	if _, err := exec.LookPath("wsl"); err != nil {
+	if !wslAvailable() {
 		t.Logf("WSL unavailable; skipping Linux %s check", tag)
 		return
 	}

@@ -263,7 +263,7 @@ fn main() -> i32 {
 	}
 
 	// 4. Linux ELF64 via WSL (main suite + streaming println)
-	if _, err := exec.LookPath("wsl"); err != nil {
+	if !wslAvailable() {
 		t.Log("WSL unavailable; skipping Linux iter/text/ops check")
 		return
 	}

@@ -251,7 +251,7 @@ fn main() -> i32 {
 	}
 
 	// Linux ELF64 (WSL)
-	if _, err := exec.LookPath("wsl"); err == nil {
+	if wslAvailable() {
 		linBin := filepath.Join(dir, "net_all_lin")
 		cmd = exec.Command(pillc, "build", "--target=linux", srcPath, "-o", linBin)
 		cmd.Dir = root
@@ -475,7 +475,7 @@ fn main() -> i32 {
 	}
 
 	// Linux ELF64 (WSL)
-	if _, err := exec.LookPath("wsl"); err == nil {
+	if wslAvailable() {
 		linBin := filepath.Join(dir, "http_all_lin")
 		cmd = exec.Command(pillc, "build", "--target=linux", srcPath, "-o", linBin)
 		cmd.Dir = root

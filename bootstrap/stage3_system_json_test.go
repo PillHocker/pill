@@ -330,7 +330,7 @@ fn main() -> i32 {
 		}
 	}
 
-	if _, err := exec.LookPath("wsl"); err != nil {
+	if !wslAvailable() {
 		t.Log("WSL unavailable; skipping Linux runs")
 		return
 	}

@@ -53,7 +53,7 @@ fn main() -> i32 {
 		t.Fatal(err)
 	}
 
-	if _, err := exec.LookPath("wsl"); err == nil {
+	if wslAvailable() {
 		elfPath := filepath.Join(dir, "atomics_dis")
 		cmd := exec.Command(pillc, "build", "--target=linux", srcPath, "-o", elfPath)
 		cmd.Dir = root
@@ -230,7 +230,7 @@ fn main() -> i32 {
 	if out, err := exec.Command(winSeq).CombinedOutput(); err != nil {
 		t.Fatalf("win seq run failed: %v\n%s", err, string(out))
 	}
-	if _, err := exec.LookPath("wsl"); err == nil {
+	if wslAvailable() {
 		linSeq := filepath.Join(dir, "seq_lin")
 		cmd = exec.Command(pillc, "build", "--target=linux", seqPath, "-o", linSeq)
 		cmd.Dir = root

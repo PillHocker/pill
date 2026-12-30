@@ -80,7 +80,7 @@ fn main() -> i32 {
         print_str(" ")
         print_i64(sum)
         print_str("\n")
-        map_i64_free(inout hm)
+        map_i64_free(sink hm)
         return 0
     }
 }

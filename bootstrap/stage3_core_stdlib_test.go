@@ -6,8 +6,26 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
+
+var (
+	wslCheckOnce sync.Once
+	wslReady     bool
+)
+
+func wslAvailable() bool {
+	wslCheckOnce.Do(func() {
+		if _, err := exec.LookPath("wsl"); err != nil {
+			return
+		}
+		if err := exec.Command("wsl", "sh", "-c", "exit 0").Run(); err == nil {
+			wslReady = true
+		}
+	})
+	return wslReady
+}
 
 func runLinuxElfResolved(t *testing.T, elfPath string) (int, string) {
 	t.Helper()
@@ -369,7 +387,7 @@ fn main() -> i32 {
 		t.Fatalf("windows --check-memory run failed: %v\n%s", err, string(out))
 	}
 
-	if _, err := exec.LookPath("wsl"); err != nil {
+	if !wslAvailable() {
 		t.Log("WSL not available; skipping Linux runs")
 		return
 	}
