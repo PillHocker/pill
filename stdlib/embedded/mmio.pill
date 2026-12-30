@@ -1,11 +1,11 @@
 // stdlib/embedded/mmio.pill — Bare-metal typed MMIO register primitives (`/ no_alloc`)
 
 pub struct MmioReg32 {
-    addr: *mut u32,
+    pub addr: *mut u32,
 }
 
 pub struct MmioReg64 {
-    addr: *mut u64,
+    pub addr: *mut u64,
 }
 
 pub fn mmio32_at(ptr: *mut u32) -> MmioReg32 / no_alloc {

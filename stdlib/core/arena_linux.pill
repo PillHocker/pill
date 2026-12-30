@@ -1,7 +1,7 @@
 // stdlib/core/arena_linux.pill — Zero-GC bump Arena & generational Handle[T] for Linux x86-64/ARM64
 // Automatically selected for `import std.core.arena` when building with --target=linux.
 
-import std.core.alloc
+import std.core.alloc { * }
 
 extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
 extern "C" fn exit_group(code: i32)
@@ -82,15 +82,15 @@ pub fn arena_destroy(a: sink Arena) {
 
 // Generational handle (64-bit value: 32-bit slot index + 32-bit generation)
 pub struct Handle {
-    idx: u32,
-    gen: u32,
+    pub idx: u32,
+    pub gen: u32,
 }
 
 // Slot pool for generational i64 nodes (zero GC, zero lifetimes, O(1) validation)
 pub struct SlotEntryI64 {
-    val: i64,
-    gen: u32,
-    alive: u32,
+    pub val: i64,
+    pub gen: u32,
+    pub alive: u32,
 }
 
 pub struct HandlePoolI64 {

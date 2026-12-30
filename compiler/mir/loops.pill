@@ -2,51 +2,56 @@
 // Shared analysis used by MIR passes (GVN, LICM, IVSR, vectorization) and the x86-64 backend.
 
 // sizeof(MirLoop) = 16 * 4 + 4 * 8 = 96 bytes
+
+import mir.ir { * }
+import sema.types { * }
+import support.core { * }
+
 pub struct MirLoop {
-    header: i32,
-    latch: i32,
-    latch_count: i32,
-    preheader: i32,
-    exiting_blk: i32,
-    exit_blk: i32,
-    exit_count: i32,
-    depth: i32,
-    parent: i32,
-    body_start: i32,
-    body_count: i32,
-    is_innermost: i32,
-    iv_alloca: i32,
-    iv_cmp_op: i32,
-    iv_signed: i32,
-    iv_limit_val: i32,
-    iv_has_start: i32,
-    iv_has_limit_const: i32,
-    has_trip_count: i32,
-    pad: i32,
-    iv_start: i64,
-    iv_step: i64,
-    iv_limit_const: i64,
-    trip_count: i64,
+    pub header: i32,
+    pub latch: i32,
+    pub latch_count: i32,
+    pub preheader: i32,
+    pub exiting_blk: i32,
+    pub exit_blk: i32,
+    pub exit_count: i32,
+    pub depth: i32,
+    pub parent: i32,
+    pub body_start: i32,
+    pub body_count: i32,
+    pub is_innermost: i32,
+    pub iv_alloca: i32,
+    pub iv_cmp_op: i32,
+    pub iv_signed: i32,
+    pub iv_limit_val: i32,
+    pub iv_has_start: i32,
+    pub iv_has_limit_const: i32,
+    pub has_trip_count: i32,
+    pub pad: i32,
+    pub iv_start: i64,
+    pub iv_step: i64,
+    pub iv_limit_const: i64,
+    pub trip_count: i64,
 }
 
 pub struct MirLoopInfo {
-    nb: i32,
-    rpo: IntPool,
-    rpo_pos: *mut i32,
-    succ_a: *mut i32,
-    succ_b: *mut i32,
-    preds_start: *mut i32,
-    preds_count: *mut i32,
-    preds: IntPool,
-    idom: *mut i32,
-    dom_child_head: *mut i32,
-    dom_child_next: *mut i32,
-    loops: *mut MirLoop,
-    loops_len: i32,
-    loops_cap: i32,
-    loop_blocks: IntPool,
-    blk_depth: *mut i32,
-    blk_loop: *mut i32,
+    pub nb: i32,
+    pub rpo: IntPool,
+    pub rpo_pos: *mut i32,
+    pub succ_a: *mut i32,
+    pub succ_b: *mut i32,
+    pub preds_start: *mut i32,
+    pub preds_count: *mut i32,
+    pub preds: IntPool,
+    pub idom: *mut i32,
+    pub dom_child_head: *mut i32,
+    pub dom_child_next: *mut i32,
+    pub loops: *mut MirLoop,
+    pub loops_len: i32,
+    pub loops_cap: i32,
+    pub loop_blocks: IntPool,
+    pub blk_depth: *mut i32,
+    pub blk_loop: *mut i32,
 }
 
 pub fn mir_free_loops(li: inout MirLoopInfo) {
@@ -127,7 +132,7 @@ fn mir_invert_cmp_op(op: i32) -> i32 {
     return op
 }
 
-fn mir_flip_cmp_op(op: i32) -> i32 {
+pub fn mir_flip_cmp_op(op: i32) -> i32 {
     if op == MOP_LT() { return MOP_GT() }
     if op == MOP_LE() { return MOP_GE() }
     if op == MOP_GT() { return MOP_LT() }
@@ -932,6 +937,10 @@ fn mir_gvn_rewrite_inst(m: inout MirModule, idx: usize, rep: *mut i32, nv: i32) 
         } else if op == MOP_GEP() {
             if ins.a >= 0 and ins.a < nv { m.insts[idx].a = rep[usize(ins.a)] }
             if ins.b >= 0 and ins.b < nv { m.insts[idx].b = rep[usize(ins.b)] }
+        } else if mir_is_atomic_op(op) {
+            if op != MOP_FENCE() and ins.a >= 0 and ins.a < nv { m.insts[idx].a = rep[usize(ins.a)] }
+            if (op == MOP_ATOMIC_STORE() or op == MOP_ATOMIC_XADD() or op == MOP_ATOMIC_XCHG() or op == MOP_ATOMIC_CMPXCHG()) and ins.b >= 0 and ins.b < nv { m.insts[idx].b = rep[usize(ins.b)] }
+            if op == MOP_ATOMIC_CMPXCHG() and ins.c >= 0 and ins.c < nv { m.insts[idx].c = rep[usize(ins.c)] }
         } else if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_AVX2() {
             if op == MOP_CALL_INDIRECT() and ins.c >= 0 and ins.c < nv {
                 m.insts[idx].c = rep[usize(ins.c)]
@@ -950,15 +959,15 @@ fn mir_gvn_rewrite_inst(m: inout MirModule, idx: usize, rep: *mut i32, nv: i32) 
 
 // sizeof(GvnEntry) = 40 bytes (7 * i32 + pad + 1 * u64)
 struct GvnEntry {
-    op: i32,
-    ty_id: i32,
-    c: i32,
-    a: i32,
-    b: i32,
-    val: i32,
-    prev_in_bucket: i32,
-    bucket: i32,
-    int_val: u64,
+    pub op: i32,
+    pub ty_id: i32,
+    pub c: i32,
+    pub a: i32,
+    pub b: i32,
+    pub val: i32,
+    pub prev_in_bucket: i32,
+    pub bucket: i32,
+    pub int_val: u64,
 }
 
 fn gvn_hash(op: i32, a: i32, b: i32, kiv: u64) -> usize {
@@ -1211,7 +1220,7 @@ fn mir_licm_for_fn(m: inout MirModule, fi: usize, li: let MirLoopInfo) {
                                 } else {
                                     has_mem_write = true
                                 }
-                            } else if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_MEMCOPY() or op == MOP_MEMZERO() or op == MOP_AVX2() {
+                            } else if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_MEMCOPY() or op == MOP_MEMZERO() or op == MOP_AVX2() or mir_is_atomic_op(op) {
                                 has_mem_write = true
                             }
                         }

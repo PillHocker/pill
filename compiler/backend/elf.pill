@@ -1,6 +1,10 @@
 // compiler/backend/elf.pill — Direct static PIE ELF64 (Linux x86-64/ARM64) executable emitter
 // Produces standalone zero-libc, zero-linker ET_DYN PIE binaries with strict W^X and PT_GNU_STACK (NX).
 
+
+import backend.x64 { * }
+import support.core { * }
+
 fn elf_align_up_u64(n: u64, a: u64) -> u64 {
     if a <= 1 { return n }
     let rem = n % a
@@ -16,6 +20,12 @@ pub fn elf_is_syscall_extern(name: [u8]) -> bool {
     if bytes_eq(name, "fork") or bytes_eq(name, "execve") or bytes_eq(name, "wait4") or bytes_eq(name, "chmod") or bytes_eq(name, "unlink") { return true }
     if bytes_eq(name, "socket") or bytes_eq(name, "connect") or bytes_eq(name, "accept") or bytes_eq(name, "shutdown") { return true }
     if bytes_eq(name, "bind") or bytes_eq(name, "listen") or bytes_eq(name, "setsockopt") { return true }
+    if bytes_eq(name, "stat") or bytes_eq(name, "poll") or bytes_eq(name, "sched_yield") or bytes_eq(name, "nanosleep") { return true }
+    if bytes_eq(name, "sendto") or bytes_eq(name, "recvfrom") or bytes_eq(name, "getsockname") or bytes_eq(name, "thread_exit") { return true }
+    if bytes_eq(name, "fcntl") or bytes_eq(name, "getcwd") or bytes_eq(name, "rename") or bytes_eq(name, "mkdir") or bytes_eq(name, "rmdir") { return true }
+    if bytes_eq(name, "futex") or bytes_eq(name, "getdents64") or bytes_eq(name, "clock_gettime") { return true }
+    if bytes_eq(name, "epoll_wait") or bytes_eq(name, "epoll_ctl") or bytes_eq(name, "epoll_create1") or bytes_eq(name, "getrandom") { return true }
+    if bytes_eq(name, "gettid") or bytes_eq(name, "pill_linux_clone") { return true }
     return false
 }
 
@@ -159,6 +169,166 @@ pub fn elf_emit_syscall_stub(cb: inout CodeBuf, name: [u8]) -> bool {
         cb_mov_rr(inout cb, REG_R10(), REG_RCX()) // kernel arg3 is R10, SysV arg3 is RCX
         cb_mov_ri64(inout cb, REG_RAX(), 54)
         cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "stat") {
+        cb_mov_ri64(inout cb, REG_RAX(), 4)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "poll") {
+        cb_mov_ri64(inout cb, REG_RAX(), 7)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "sched_yield") {
+        cb_mov_ri64(inout cb, REG_RAX(), 24)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "nanosleep") {
+        cb_mov_ri64(inout cb, REG_RAX(), 35)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "sendto") {
+        cb_mov_rr(inout cb, REG_R10(), REG_RCX())
+        cb_mov_ri64(inout cb, REG_RAX(), 44)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "recvfrom") {
+        cb_mov_rr(inout cb, REG_R10(), REG_RCX())
+        cb_mov_ri64(inout cb, REG_RAX(), 45)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "getsockname") {
+        cb_mov_ri64(inout cb, REG_RAX(), 51)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "thread_exit") {
+        cb_mov_ri64(inout cb, REG_RAX(), 60) // sys_exit (single thread)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_emit(inout cb, 0xF4) // hlt
+        return true
+    }
+    if bytes_eq(name, "fcntl") {
+        cb_mov_ri64(inout cb, REG_RAX(), 72)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "getcwd") {
+        cb_mov_ri64(inout cb, REG_RAX(), 79)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "rename") {
+        cb_mov_ri64(inout cb, REG_RAX(), 82)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "mkdir") {
+        cb_mov_ri64(inout cb, REG_RAX(), 83)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "rmdir") {
+        cb_mov_ri64(inout cb, REG_RAX(), 84)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "futex") {
+        cb_mov_rr(inout cb, REG_R10(), REG_RCX())
+        cb_mov_ri64(inout cb, REG_RAX(), 202)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "getdents64") {
+        cb_mov_ri64(inout cb, REG_RAX(), 217)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "clock_gettime") {
+        cb_mov_ri64(inout cb, REG_RAX(), 228)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "epoll_wait") {
+        cb_mov_rr(inout cb, REG_R10(), REG_RCX())
+        cb_mov_ri64(inout cb, REG_RAX(), 232)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "epoll_ctl") {
+        cb_mov_rr(inout cb, REG_R10(), REG_RCX())
+        cb_mov_ri64(inout cb, REG_RAX(), 233)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "epoll_create1") {
+        cb_mov_ri64(inout cb, REG_RAX(), 291)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "getrandom") {
+        cb_mov_ri64(inout cb, REG_RAX(), 318)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "gettid") {
+        cb_mov_ri64(inout cb, REG_RAX(), 186)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "pill_linux_clone") {
+        // pill_linux_clone(flags=rdi, stack_top=rsi, ptid=rdx, ctid=rcx, entry=r8, arg=r9) -> i64
+        // Push (entry, arg) onto 16-byte-aligned child stack; child returns via SYS_exit(60).
+        cb_emit2(inout cb, 0x48, 0x83)             // sub rsi, 16
+        cb_emit2(inout cb, 0xEE, 0x10)
+        cb_emit3(inout cb, 0x4C, 0x89, 0x06)       // mov [rsi], r8
+        cb_emit2(inout cb, 0x4C, 0x89)             // mov [rsi + 8], r9
+        cb_emit2(inout cb, 0x4E, 0x08)
+        cb_mov_rr(inout cb, REG_R10(), REG_RCX())  // kernel arg3 (ctid) is R10
+        cb_emit3(inout cb, 0x45, 0x31, 0xC0)       // xor r8d, r8d (tls = 0)
+        cb_mov_ri64(inout cb, REG_RAX(), 56)       // SYS_clone
+        cb_emit2(inout cb, 0x0F, 0x05)             // syscall
+        cb_emit3(inout cb, 0x48, 0x85, 0xC0)       // test rax, rax
+        cb_emit2(inout cb, 0x75, 0x11)             // jnz +17 (.parent)
+        // Child (17 bytes exact):
+        cb_emit2(inout cb, 0x31, 0xED)             // xor ebp, ebp
+        cb_emit(inout cb, 0x58)                    // pop rax (entry)
+        cb_emit(inout cb, 0x5F)                    // pop rdi (arg)
+        cb_emit2(inout cb, 0xFF, 0xD0)             // call rax
+        cb_emit3(inout cb, 0x48, 0x89, 0xC7)       // mov rdi, rax
+        cb_emit(inout cb, 0xB8)                    // mov eax, 60 (SYS_exit single thread)
+        cb_emit2(inout cb, 0x3C, 0x00)
+        cb_emit2(inout cb, 0x00, 0x00)
+        cb_emit2(inout cb, 0x0F, 0x05)             // syscall
+        cb_emit(inout cb, 0xF4)                    // hlt
+        // .parent:
         cb_ret(inout cb)
         return true
     }

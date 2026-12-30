@@ -1,0 +1,388 @@
+// stdlib/sync/os_sync_linux.pill — Low-level OS threads (clone + guard page), futex mutex/condvar, and TLS (Linux x86-64)
+// Automatically selected for `import std.sync.os_sync` when building with --target=linux.
+
+import std.sync.atomic { * }
+
+extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8
+extern "C" fn mprotect(addr: *mut u8, len: u64, prot: i32) -> i32
+extern "C" fn munmap(addr: *mut u8, len: u64) -> i32
+extern "C" fn futex(uaddr: *mut i32, op: i32, val: i32, timeout: *mut u8, uaddr2: *mut u8, val3: i32) -> i32
+extern "C" fn gettid() -> i32
+extern "C" fn open(path: *u8, flags: i32, mode: i32) -> i32
+extern "C" fn read(fd: i32, buf: *mut u8, len: usize) -> i64
+extern "C" fn close(fd: i32) -> i32
+extern "C" fn pill_linux_clone(
+    flags: i64,
+    stack_top: *mut u8,
+    ptid: *mut i32,
+    ctid: *mut i32,
+    entry: *u8,
+    arg: *mut u8,
+) -> i64
+
+struct OsTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+struct OsThread {
+    tid: i32,
+    pad: i32,
+    stack_base: *mut u8,
+    stack_total: usize,
+}
+
+struct OsMutex {
+    state: i32, // 0=unlocked, 1=locked uncontended, 2=locked contended
+}
+
+struct OsCond {
+    seq: i32,
+}
+
+struct OsTlsSlot {
+    tid: u64,
+    val: u64,
+    used: i32,
+    pad: i32,
+}
+
+struct OsTls {
+    mtx: OsMutex,
+    pad: i32,
+    slots: *mut OsTlsSlot,
+    cap: usize,
+}
+
+fn os_linux_alloc_pages(sz: usize) -> *mut u8 {
+    var req = sz
+    if req == 0 { req = 4096 }
+    // PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 34
+    unsafe {
+        let p = mmap(0, u64(req), 3, 34, -1, 0)
+        if (p as i64) < 0 {
+            return 0 as *mut u8
+        }
+        return p
+    }
+}
+
+fn os_align_page(n: usize) -> usize {
+    let rem = n & 4095
+    if rem == 0 { return n }
+    return n + (4096 - rem)
+}
+
+pub fn os_thread_spawn(entry: *u8, arg: *mut u8, stack_size: usize) -> *mut u8 {
+    var ssz = stack_size
+    if ssz == 0 {
+        ssz = 2097152 // 2 MiB default stack
+    }
+    ssz = os_align_page(ssz)
+    if ssz < 65536 {
+        ssz = 65536
+    }
+    let guard_sz: usize = 4096
+    let total = guard_sz + ssz
+    // SAFETY: maps guard + stack pages, marks lowest 4 KB page PROT_NONE, and spawns kernel thread via SYS_clone.
+    unsafe {
+        let stack_base = os_linux_alloc_pages(total)
+        if (stack_base as usize) == 0 {
+            return 0 as *mut u8
+        }
+        if mprotect(stack_base, u64(guard_sz), 0) != 0 {
+            munmap(stack_base, u64(total))
+            return 0 as *mut u8
+        }
+        let th = os_linux_alloc_pages(64) as *mut OsThread
+        if (th as usize) == 0 {
+            munmap(stack_base, u64(total))
+            return 0 as *mut u8
+        }
+        th[0].tid = 0
+        th[0].stack_base = stack_base
+        th[0].stack_total = total
+        let raw_top = (stack_base as usize) + total
+        let aligned_top = (raw_top & (0 - 16)) as *mut u8
+        // CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID
+        let flags: i64 = 0x00350F00
+        let tid_ptr = &th[0].tid
+        let rc = pill_linux_clone(flags, aligned_top, tid_ptr, tid_ptr, entry, arg)
+        if rc < 0 {
+            munmap(th as *mut u8, 64)
+            munmap(stack_base, u64(total))
+            return 0 as *mut u8
+        }
+        return th as *mut u8
+    }
+}
+
+pub fn os_thread_join(h: *mut u8) {
+    if (h as usize) == 0 { return }
+    // SAFETY: waits using FUTEX_WAIT (op=0, matching kernel CLONE_CHILD_CLEARTID wake) until tid==0.
+    unsafe {
+        let th = h as *mut OsThread
+        while true {
+            let cur = atomic_i32_ptr_load(&th[0].tid, ORDER_ACQUIRE())
+            if cur == 0 { break }
+            let _r = futex(&th[0].tid, 0, cur, 0 as *mut u8, 0 as *mut u8, 0)
+        }
+        let sb = th[0].stack_base
+        let st = th[0].stack_total
+        if (sb as usize) != 0 and st > 0 {
+            munmap(sb, u64(st))
+        }
+        munmap(h, 64)
+    }
+}
+
+pub fn os_current_thread_id() -> u64 {
+    return u64(unsafe { gettid() })
+}
+
+pub fn os_cpu_count() -> usize {
+    var path = "/proc/cpuinfo\0"
+    // SAFETY: reads /proc/cpuinfo line by line counting occurrences of "\nprocessor" / leading "processor".
+    unsafe {
+        let fd = open(path.ptr, 0, 0)
+        if fd < 0 { return 1 }
+        var buf: [u8; 4096] = [0; 4096]
+        var count: usize = 0
+        var at_line_start = true
+        var match_pos: usize = 0
+        var kw = "processor"
+        while true {
+            let n = read(fd, (&buf[0]) as *mut u8, 4096)
+            if n <= 0 { break }
+            var i: usize = 0
+            while i < usize(n) {
+                let ch = buf[i]
+                if ch == b'\n' {
+                    at_line_start = true
+                    match_pos = 0
+                } else if at_line_start {
+                    if match_pos < kw.len and ch == kw[match_pos] {
+                        match_pos += 1
+                        if match_pos == kw.len {
+                            count += 1
+                            at_line_start = false
+                        }
+                    } else {
+                        at_line_start = false
+                    }
+                }
+                i += 1
+            }
+        }
+        close(fd)
+        if count > 0 { return count }
+    }
+    return 1
+}
+
+pub fn os_mutex_new() -> *mut u8 {
+    return os_linux_alloc_pages(64)
+}
+
+pub fn os_mutex_lock(m: *mut u8) {
+    unsafe {
+        let s = m as *mut i32
+        if atomic_i32_ptr_cas(s, 0, 1, ORDER_ACQUIRE()) == 0 {
+            return
+        }
+        while true {
+            let c = atomic_i32_ptr_load(s, ORDER_RELAXED())
+            if c == 2 or atomic_i32_ptr_cas(s, 1, 2, ORDER_ACQUIRE()) == 1 {
+                // FUTEX_WAIT_PRIVATE = 128
+                let _r = futex(s, 128, 2, 0 as *mut u8, 0 as *mut u8, 0)
+            }
+            if atomic_i32_ptr_cas(s, 0, 2, ORDER_ACQUIRE()) == 0 {
+                return
+            }
+        }
+    }
+}
+
+pub fn os_mutex_try_lock(m: *mut u8) -> bool {
+    unsafe {
+        let s = m as *mut i32
+        return atomic_i32_ptr_cas(s, 0, 1, ORDER_ACQUIRE()) == 0
+    }
+}
+
+pub fn os_mutex_unlock(m: *mut u8) {
+    unsafe {
+        let s = m as *mut i32
+        if atomic_i32_ptr_fetch_add(s, -1, ORDER_RELEASE()) != 1 {
+            atomic_i32_ptr_store(s, 0, ORDER_RELEASE())
+            // FUTEX_WAKE_PRIVATE = 129
+            let _r = futex(s, 129, 1, 0 as *mut u8, 0 as *mut u8, 0)
+        }
+    }
+}
+
+pub fn os_mutex_free(m: *mut u8) {
+    if (m as usize) != 0 {
+        unsafe { munmap(m, 64) }
+    }
+}
+
+pub fn os_cond_new() -> *mut u8 {
+    return os_linux_alloc_pages(64)
+}
+
+pub fn os_cond_wait(c: *mut u8, m: *mut u8) {
+    unsafe {
+        let seq_p = c as *mut i32
+        let seq = atomic_i32_ptr_load(seq_p, ORDER_ACQUIRE())
+        os_mutex_unlock(m)
+        let _r = futex(seq_p, 128, seq, 0 as *mut u8, 0 as *mut u8, 0)
+        os_mutex_lock(m)
+    }
+}
+
+pub fn os_cond_wait_timeout_ms(c: *mut u8, m: *mut u8, ms: u64) -> bool {
+    unsafe {
+        let seq_p = c as *mut i32
+        let seq = atomic_i32_ptr_load(seq_p, ORDER_ACQUIRE())
+        var ts = OsTimespec {
+            tv_sec: i64(ms / 1000),
+            tv_nsec: i64((ms % 1000) * 1000000),
+        }
+        os_mutex_unlock(m)
+        let r = futex(seq_p, 128, seq, (&ts) as *mut u8, 0 as *mut u8, 0)
+        os_mutex_lock(m)
+        // -ETIMEDOUT = -110
+        return r != -110
+    }
+}
+
+pub fn os_cond_notify_one(c: *mut u8) {
+    unsafe {
+        let seq_p = c as *mut i32
+        let _o = atomic_i32_ptr_fetch_add(seq_p, 1, ORDER_SEQ_CST())
+        let _r = futex(seq_p, 129, 1, 0 as *mut u8, 0 as *mut u8, 0)
+    }
+}
+
+pub fn os_cond_notify_all(c: *mut u8) {
+    unsafe {
+        let seq_p = c as *mut i32
+        let _o = atomic_i32_ptr_fetch_add(seq_p, 1, ORDER_SEQ_CST())
+        let _r = futex(seq_p, 129, 0x7FFFFFFF, 0 as *mut u8, 0 as *mut u8, 0)
+    }
+}
+
+pub fn os_cond_free(c: *mut u8) {
+    if (c as usize) != 0 {
+        unsafe { munmap(c, 64) }
+    }
+}
+
+// Per-key thread-safe futex-locked (tid -> u64) table (zero mutable globals, zero libc).
+pub fn os_tls_new() -> *mut u8 {
+    unsafe {
+        let t = os_linux_alloc_pages(64) as *mut OsTls
+        if (t as usize) == 0 { return 0 as *mut u8 }
+        let cap: usize = 64
+        let slots = os_linux_alloc_pages(cap * 24) as *mut OsTlsSlot
+        if (slots as usize) == 0 {
+            munmap(t as *mut u8, 64)
+            return 0 as *mut u8
+        }
+        t[0].mtx.state = 0
+        t[0].slots = slots
+        t[0].cap = cap
+        return t as *mut u8
+    }
+}
+
+fn tls_grow(o: *mut OsTls) {
+    unsafe {
+        let old_cap = o[0].cap
+        let new_cap = old_cap * 2
+        let ns = os_linux_alloc_pages(new_cap * 24) as *mut OsTlsSlot
+        if (ns as usize) == 0 { return }
+        let os = o[0].slots
+        var i: usize = 0
+        while i < old_cap {
+            if os[i].used != 0 {
+                var slot = usize((os[i].tid * 11400714819323198485) >> 32) & (new_cap - 1)
+                while ns[slot].used != 0 {
+                    slot = (slot + 1) & (new_cap - 1)
+                }
+                ns[slot] = os[i]
+            }
+            i += 1
+        }
+        munmap(os as *mut u8, u64(old_cap * 24))
+        o[0].slots = ns
+        o[0].cap = new_cap
+    }
+}
+
+pub fn os_tls_get(t: *mut u8) -> u64 {
+    if (t as usize) == 0 { return 0 }
+    let tid = os_current_thread_id()
+    unsafe {
+        let o = t as *mut OsTls
+        let mtx_p = (&o[0].mtx.state) as *mut u8
+        os_mutex_lock(mtx_p)
+        var res: u64 = 0
+        let cap = o[0].cap
+        let slots = o[0].slots
+        var idx = usize((tid * 11400714819323198485) >> 32) & (cap - 1)
+        var probes: usize = 0
+        while probes < cap {
+            if slots[idx].used == 0 { break }
+            if slots[idx].tid == tid {
+                res = slots[idx].val
+                break
+            }
+            idx = (idx + 1) & (cap - 1)
+            probes += 1
+        }
+        os_mutex_unlock(mtx_p)
+        return res
+    }
+}
+
+pub fn os_tls_set(t: *mut u8, val: u64) {
+    if (t as usize) == 0 { return }
+    let tid = os_current_thread_id()
+    unsafe {
+        let o = t as *mut OsTls
+        let mtx_p = (&o[0].mtx.state) as *mut u8
+        os_mutex_lock(mtx_p)
+        var used_cnt: usize = 0
+        var ci: usize = 0
+        while ci < o[0].cap {
+            if o[0].slots[ci].used != 0 { used_cnt += 1 }
+            ci += 1
+        }
+        if (used_cnt + 1) * 2 >= o[0].cap {
+            tls_grow(o)
+        }
+        let cap = o[0].cap
+        let slots = o[0].slots
+        var idx = usize((tid * 11400714819323198485) >> 32) & (cap - 1)
+        while slots[idx].used != 0 and slots[idx].tid != tid {
+            idx = (idx + 1) & (cap - 1)
+        }
+        slots[idx].tid = tid
+        slots[idx].val = val
+        slots[idx].used = 1
+        os_mutex_unlock(mtx_p)
+    }
+}
+
+pub fn os_tls_free(t: *mut u8) {
+    if (t as usize) == 0 { return }
+    unsafe {
+        let o = t as *mut OsTls
+        if (o[0].slots as usize) != 0 {
+            munmap(o[0].slots as *mut u8, u64(o[0].cap * 24))
+        }
+        munmap(t, 64)
+    }
+}

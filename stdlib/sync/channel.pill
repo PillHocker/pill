@@ -1,0 +1,530 @@
+// stdlib/sync/channel.pill — Bounded MPMC Channel[T] with blocking condvar-backed select2/select3
+// Zero busy-spinning; lock order is strictly ch.mtx -> waiter.mtx to prevent deadlocks.
+
+import std.core.alloc { * }
+import std.core.os { * }
+import std.sync.atomic { * }
+import std.sync.os_sync { * }
+
+fn ch_drop_at[T](p: *mut T, idx: usize) {
+    unsafe {
+        let addr = p as usize
+        let q = addr as *mut T
+        let _d: T = q[idx]
+    }
+}
+
+fn ch_write_at[T](p: *mut T, idx: usize, val: sink T) {
+    unsafe {
+        let addr = p as usize
+        let q = addr as *mut T
+        q[idx] = val
+    }
+}
+
+fn ch_take_at[T](p: *mut T, idx: usize) -> T {
+    unsafe {
+        let addr = p as usize
+        let q = addr as *mut T
+        return q[idx]
+    }
+}
+
+struct SelectState {
+    mtx: *mut u8,
+    cv: *mut u8,
+    signalled: i32,
+}
+
+struct ChanInner {
+    mtx: *mut u8,
+    not_full: *mut u8,
+    not_empty: *mut u8,
+    buf: *mut u8,
+    cap: usize,
+    head: usize,
+    tail: usize,
+    len: usize,
+    senders: i64,
+    receivers: i64,
+    refs: i64,
+    closed: i32,
+    pad: i32,
+    waiters: *mut u64,
+    waiters_len: usize,
+    waiters_cap: usize,
+}
+
+fn ch_notify_waiters_locked(ci: *mut ChanInner) {
+    unsafe {
+        let wl = ci[0].waiters_len
+        var i: usize = 0
+        while i < wl {
+            let wp = ci[0].waiters[i] as *mut SelectState
+            if (wp as usize) != 0 {
+                let wm = wp[0].mtx
+                let wc = wp[0].cv
+                os_mutex_lock(wm)
+                atomic_i32_ptr_store(&wp[0].signalled, 1, ORDER_RELEASE())
+                os_cond_notify_one(wc)
+                os_mutex_unlock(wm)
+            }
+            i += 1
+        }
+    }
+}
+
+fn ch_add_waiter(raw: *mut u8, st: *mut SelectState) {
+    unsafe {
+        let ci = raw as *mut ChanInner
+        os_mutex_lock(ci[0].mtx)
+        if ci[0].waiters_len >= ci[0].waiters_cap {
+            var ncap = ci[0].waiters_cap * 2
+            if ncap < 8 { ncap = 8 }
+            let np = pill_alloc_zeroed(ncap * 8, 8) as *mut u64
+            if (np as usize) != 0 {
+                var k: usize = 0
+                while k < ci[0].waiters_len {
+                    np[k] = ci[0].waiters[k]
+                    k += 1
+                }
+                if (ci[0].waiters as usize) != 0 {
+                    pill_alloc_free(ci[0].waiters as *mut u8, ci[0].waiters_cap * 8, 8)
+                }
+                ci[0].waiters = np
+                ci[0].waiters_cap = ncap
+            }
+        }
+        if ci[0].waiters_len < ci[0].waiters_cap {
+            ci[0].waiters[ci[0].waiters_len] = u64(st as usize)
+            ci[0].waiters_len += 1
+        }
+        os_mutex_unlock(ci[0].mtx)
+    }
+}
+
+fn ch_remove_waiter(raw: *mut u8, st: *mut SelectState) {
+    unsafe {
+        let ci = raw as *mut ChanInner
+        let target = u64(st as usize)
+        os_mutex_lock(ci[0].mtx)
+        var i: usize = 0
+        while i < ci[0].waiters_len {
+            if ci[0].waiters[i] == target {
+                let last = ci[0].waiters_len - 1
+                ci[0].waiters[i] = ci[0].waiters[last]
+                ci[0].waiters_len = last
+                break
+            }
+            i += 1
+        }
+        os_mutex_unlock(ci[0].mtx)
+    }
+}
+
+fn ch_release_ref[T](raw: *mut u8) {
+    unsafe {
+        let ci = raw as *mut ChanInner
+        if atomic_i64_ptr_fetch_add(&ci[0].refs, -1, ORDER_ACQ_REL()) == 1 {
+            let esz = @size_of(T)
+            let bp = ci[0].buf as *mut T
+            var i: usize = 0
+            while i < ci[0].len {
+                let idx = (ci[0].head + i) % ci[0].cap
+                ch_drop_at(bp, idx)
+                i += 1
+            }
+            if (ci[0].buf as usize) != 0 and ci[0].cap > 0 and esz > 0 {
+                pill_alloc_free(ci[0].buf, ci[0].cap * esz, 8)
+            }
+            if (ci[0].waiters as usize) != 0 and ci[0].waiters_cap > 0 {
+                pill_alloc_free(ci[0].waiters as *mut u8, ci[0].waiters_cap * 8, 8)
+            }
+            os_cond_free(ci[0].not_empty)
+            os_cond_free(ci[0].not_full)
+            os_mutex_free(ci[0].mtx)
+            pill_alloc_free(raw, 128, 8)
+        }
+    }
+}
+
+pub enum TryRecv[T] {
+    Ok(T),
+    Empty,
+    Disconnected,
+}
+
+@unsafe_send
+@unsafe_sync_send
+pub struct Sender[T] {
+    priv inner: *mut u8,
+}
+
+@unsafe_send
+@unsafe_sync_send
+pub struct Receiver[T] {
+    priv inner: *mut u8,
+}
+
+pub struct ChannelPair[T] {
+    pub tx: Sender[T],
+    pub rx: Receiver[T],
+}
+
+pub fn channel[T: Send](cap: usize) -> ChannelPair[T] {
+    var req_cap = cap
+    if req_cap == 0 { req_cap = 1 }
+    let esz = @size_of(T)
+    var buf_sz = req_cap * esz
+    if buf_sz == 0 { buf_sz = 8 }
+    unsafe {
+        let raw = pill_alloc_zeroed(128, 8)
+        if (raw as usize) == 0 { os_panic("channel out of memory\n") }
+        let buf = pill_alloc_zeroed(buf_sz, 8)
+        if (buf as usize) == 0 {
+            pill_alloc_free(raw, 128, 8)
+            os_panic("channel buffer out of memory\n")
+        }
+        let ci = raw as *mut ChanInner
+        ci[0].mtx = os_mutex_new()
+        ci[0].not_full = os_cond_new()
+        ci[0].not_empty = os_cond_new()
+        ci[0].buf = buf
+        ci[0].cap = req_cap
+        ci[0].head = 0
+        ci[0].tail = 0
+        ci[0].len = 0
+        ci[0].senders = 1
+        ci[0].receivers = 1
+        ci[0].refs = 2
+        ci[0].closed = 0
+        ci[0].waiters = 0 as *mut u64
+        ci[0].waiters_len = 0
+        ci[0].waiters_cap = 0
+        return ChannelPair[T] {
+            tx: Sender[T] { inner: raw },
+            rx: Receiver[T] { inner: raw },
+        }
+    }
+}
+
+impl[T: Send] Sender[T] {
+    pub fn clone_sender(self) -> Sender[T] {
+        unsafe {
+            let ci = self.inner as *mut ChanInner
+            let _o1 = atomic_i64_ptr_fetch_add(&ci[0].refs, 1, ORDER_RELAXED())
+            os_mutex_lock(ci[0].mtx)
+            ci[0].senders += 1
+            os_mutex_unlock(ci[0].mtx)
+            return Sender[T] { inner: self.inner }
+        }
+    }
+
+    pub fn close(self) {
+        unsafe {
+            let ci = self.inner as *mut ChanInner
+            os_mutex_lock(ci[0].mtx)
+            ci[0].closed = 1
+            os_cond_notify_all(ci[0].not_empty)
+            os_cond_notify_all(ci[0].not_full)
+            ch_notify_waiters_locked(ci)
+            os_mutex_unlock(ci[0].mtx)
+        }
+    }
+
+    pub fn send(self, v: sink T) -> bool {
+        unsafe {
+            let ci = self.inner as *mut ChanInner
+            let mtx = ci[0].mtx
+            os_mutex_lock(mtx)
+            while ci[0].len >= ci[0].cap and ci[0].closed == 0 and ci[0].receivers > 0 {
+                os_cond_wait(ci[0].not_full, mtx)
+            }
+            if ci[0].closed != 0 or ci[0].receivers == 0 {
+                os_mutex_unlock(mtx)
+                let _d: T = v
+                return false
+            }
+            let bp = ci[0].buf as *mut T
+            ch_write_at(bp, ci[0].tail, sink v)
+            ci[0].tail = (ci[0].tail + 1) % ci[0].cap
+            ci[0].len += 1
+            os_cond_notify_one(ci[0].not_empty)
+            ch_notify_waiters_locked(ci)
+            os_mutex_unlock(mtx)
+            return true
+        }
+    }
+
+    // Returns 0=sent, 1=full, 2=closed
+    pub fn try_send(self, v: sink T) -> i32 {
+        unsafe {
+            let ci = self.inner as *mut ChanInner
+            let mtx = ci[0].mtx
+            os_mutex_lock(mtx)
+            if ci[0].closed != 0 or ci[0].receivers == 0 {
+                os_mutex_unlock(mtx)
+                let _d: T = v
+                return 2
+            }
+            if ci[0].len >= ci[0].cap {
+                os_mutex_unlock(mtx)
+                let _d: T = v
+                return 1
+            }
+            let bp = ci[0].buf as *mut T
+            ch_write_at(bp, ci[0].tail, sink v)
+            ci[0].tail = (ci[0].tail + 1) % ci[0].cap
+            ci[0].len += 1
+            os_cond_notify_one(ci[0].not_empty)
+            ch_notify_waiters_locked(ci)
+            os_mutex_unlock(mtx)
+            return 0
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        let raw = self.inner
+        if (raw as usize) == 0 { return }
+        unsafe {
+            let ci = raw as *mut ChanInner
+            os_mutex_lock(ci[0].mtx)
+            if ci[0].senders > 0 {
+                ci[0].senders -= 1
+            }
+            if ci[0].senders == 0 {
+                ci[0].closed = 1
+                os_cond_notify_all(ci[0].not_empty)
+                ch_notify_waiters_locked(ci)
+            }
+            os_mutex_unlock(ci[0].mtx)
+            ch_release_ref[T](raw)
+        }
+    }
+}
+
+impl[T: Send] Receiver[T] {
+    pub fn clone_receiver(self) -> Receiver[T] {
+        unsafe {
+            let ci = self.inner as *mut ChanInner
+            let _o1 = atomic_i64_ptr_fetch_add(&ci[0].refs, 1, ORDER_RELAXED())
+            os_mutex_lock(ci[0].mtx)
+            ci[0].receivers += 1
+            os_mutex_unlock(ci[0].mtx)
+            return Receiver[T] { inner: self.inner }
+        }
+    }
+
+    pub fn try_recv(self) -> TryRecv[T] {
+        unsafe {
+            let ci = self.inner as *mut ChanInner
+            let mtx = ci[0].mtx
+            os_mutex_lock(mtx)
+            if ci[0].len > 0 {
+                let bp = ci[0].buf as *mut T
+                let out = ch_take_at(bp, ci[0].head)
+                ci[0].head = (ci[0].head + 1) % ci[0].cap
+                ci[0].len -= 1
+                os_cond_notify_one(ci[0].not_full)
+                os_mutex_unlock(mtx)
+                return TryRecv[T].Ok(out)
+            }
+            let disc = ci[0].closed != 0 or ci[0].senders == 0
+            os_mutex_unlock(mtx)
+            if disc {
+                return TryRecv[T].Disconnected
+            }
+            return TryRecv[T].Empty
+        }
+    }
+
+    pub fn recv(self) -> Option[T] {
+        unsafe {
+            let ci = self.inner as *mut ChanInner
+            let mtx = ci[0].mtx
+            os_mutex_lock(mtx)
+            while ci[0].len == 0 and ci[0].closed == 0 and ci[0].senders > 0 {
+                os_cond_wait(ci[0].not_empty, mtx)
+            }
+            if ci[0].len > 0 {
+                let bp = ci[0].buf as *mut T
+                let out = ch_take_at(bp, ci[0].head)
+                ci[0].head = (ci[0].head + 1) % ci[0].cap
+                ci[0].len -= 1
+                os_cond_notify_one(ci[0].not_full)
+                os_mutex_unlock(mtx)
+                return Some(out)
+            }
+            os_mutex_unlock(mtx)
+            return None
+        }
+    }
+
+    pub fn is_closed(self) -> bool {
+        unsafe {
+            let ci = self.inner as *mut ChanInner
+            os_mutex_lock(ci[0].mtx)
+            let c = (ci[0].closed != 0 or ci[0].senders == 0) and ci[0].len == 0
+            os_mutex_unlock(ci[0].mtx)
+            return c
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        let raw = self.inner
+        if (raw as usize) == 0 { return }
+        unsafe {
+            let ci = raw as *mut ChanInner
+            os_mutex_lock(ci[0].mtx)
+            if ci[0].receivers > 0 {
+                ci[0].receivers -= 1
+            }
+            if ci[0].receivers == 0 {
+                ci[0].closed = 1
+                os_cond_notify_all(ci[0].not_full)
+                ch_notify_waiters_locked(ci)
+            }
+            os_mutex_unlock(ci[0].mtx)
+            ch_release_ref[T](raw)
+        }
+    }
+}
+
+pub enum Select2[A, B] {
+    First(A),
+    Second(B),
+    Closed,
+}
+
+pub enum Select3[A, B, C] {
+    First(A),
+    Second(B),
+    Third(C),
+    Closed,
+}
+
+pub fn select2[A: Send, B: Send](a: let Receiver[A], b: let Receiver[B]) -> Select2[A, B] {
+    match a.try_recv() {
+        Ok(v) => { return Select2[A, B].First(v) }
+        _ => {}
+    }
+    match b.try_recv() {
+        Ok(v) => { return Select2[A, B].Second(v) }
+        _ => {}
+    }
+    if a.is_closed() and b.is_closed() {
+        return Select2[A, B].Closed
+    }
+    unsafe {
+        let st = pill_alloc_zeroed(24, 8) as *mut SelectState
+        st[0].mtx = os_mutex_new()
+        st[0].cv = os_cond_new()
+        st[0].signalled = 0
+        ch_add_waiter(a.inner, st)
+        ch_add_waiter(b.inner, st)
+        var got = Select2[A, B].Closed
+        var done = false
+        while not done {
+            atomic_i32_ptr_store(&st[0].signalled, 0, ORDER_SEQ_CST())
+            match a.try_recv() {
+                Ok(v) => { got = Select2[A, B].First(v); done = true }
+                _ => {}
+            }
+            if not done {
+                match b.try_recv() {
+                    Ok(v) => { got = Select2[A, B].Second(v); done = true }
+                    _ => {}
+                }
+            }
+            if not done and a.is_closed() and b.is_closed() {
+                got = Select2[A, B].Closed
+                done = true
+            }
+            if not done {
+                let wm = st[0].mtx
+                let wc = st[0].cv
+                os_mutex_lock(wm)
+                if atomic_i32_ptr_load(&st[0].signalled, ORDER_ACQUIRE()) == 0 {
+                    os_cond_wait(wc, wm)
+                }
+                os_mutex_unlock(wm)
+            }
+        }
+        ch_remove_waiter(a.inner, st)
+        ch_remove_waiter(b.inner, st)
+        os_cond_free(st[0].cv)
+        os_mutex_free(st[0].mtx)
+        pill_alloc_free(st as *mut u8, 24, 8)
+        return got
+    }
+}
+
+pub fn select3[A: Send, B: Send, C: Send](a: let Receiver[A], b: let Receiver[B], c: let Receiver[C]) -> Select3[A, B, C] {
+    match a.try_recv() {
+        Ok(v) => { return Select3[A, B, C].First(v) }
+        _ => {}
+    }
+    match b.try_recv() {
+        Ok(v) => { return Select3[A, B, C].Second(v) }
+        _ => {}
+    }
+    match c.try_recv() {
+        Ok(v) => { return Select3[A, B, C].Third(v) }
+        _ => {}
+    }
+    if a.is_closed() and b.is_closed() and c.is_closed() {
+        return Select3[A, B, C].Closed
+    }
+    unsafe {
+        let st = pill_alloc_zeroed(24, 8) as *mut SelectState
+        st[0].mtx = os_mutex_new()
+        st[0].cv = os_cond_new()
+        st[0].signalled = 0
+        ch_add_waiter(a.inner, st)
+        ch_add_waiter(b.inner, st)
+        ch_add_waiter(c.inner, st)
+        var got = Select3[A, B, C].Closed
+        var done = false
+        while not done {
+            atomic_i32_ptr_store(&st[0].signalled, 0, ORDER_SEQ_CST())
+            match a.try_recv() {
+                Ok(v) => { got = Select3[A, B, C].First(v); done = true }
+                _ => {}
+            }
+            if not done {
+                match b.try_recv() {
+                    Ok(v) => { got = Select3[A, B, C].Second(v); done = true }
+                    _ => {}
+                }
+            }
+            if not done {
+                match c.try_recv() {
+                    Ok(v) => { got = Select3[A, B, C].Third(v); done = true }
+                    _ => {}
+                }
+            }
+            if not done and a.is_closed() and b.is_closed() and c.is_closed() {
+                got = Select3[A, B, C].Closed
+                done = true
+            }
+            if not done {
+                let wm = st[0].mtx
+                let wc = st[0].cv
+                os_mutex_lock(wm)
+                if atomic_i32_ptr_load(&st[0].signalled, ORDER_ACQUIRE()) == 0 {
+                    os_cond_wait(wc, wm)
+                }
+                os_mutex_unlock(wm)
+            }
+        }
+        ch_remove_waiter(a.inner, st)
+        ch_remove_waiter(b.inner, st)
+        ch_remove_waiter(c.inner, st)
+        os_cond_free(st[0].cv)
+        os_mutex_free(st[0].mtx)
+        pill_alloc_free(st as *mut u8, 24, 8)
+        return got
+    }
+}

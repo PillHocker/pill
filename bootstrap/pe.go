@@ -171,7 +171,7 @@ func WritePE32Plus(outPath string, code *CodeBuf, rdata []byte) error {
 	binary.LittleEndian.PutUint32(opt[60:], peHeaderSize)                          // SizeOfHeaders
 	binary.LittleEndian.PutUint16(opt[68:], 3)                                     // Subsystem: CUI (console)
 	binary.LittleEndian.PutUint16(opt[70:], 0x8560)                                // DllCharacteristics: HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | NO_SEH | TERMINAL_SERVER_AWARE
-	binary.LittleEndian.PutUint64(opt[72:], 0x00100000)                            // SizeOfStackReserve (1 MB)
+	binary.LittleEndian.PutUint64(opt[72:], 0x00800000)                            // SizeOfStackReserve (8 MB)
 	binary.LittleEndian.PutUint64(opt[80:], 0x00010000)                            // SizeOfStackCommit (64 KB)
 	binary.LittleEndian.PutUint64(opt[88:], 0x00100000)                            // SizeOfHeapReserve (1 MB)
 	binary.LittleEndian.PutUint64(opt[96:], 0x00001000)                            // SizeOfHeapCommit (4 KB)

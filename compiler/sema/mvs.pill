@@ -12,19 +12,25 @@
 
 // Path segment: kind 0 = field (name slice), kind 1 = wildcard [*]
 // reason: 0 = moved, 1 = view invalidated by source mutation or move
+
+import frontend.ast { * }
+import frontend.token { * }
+import sema.types { * }
+import support.core { * }
+
 pub struct AccessPath {
-    valid: bool,
-    reason: i32,
-    root: [u8],
-    depth: i32,
-    s0_kind: i32,
-    s0_name: [u8],
-    s1_kind: i32,
-    s1_name: [u8],
-    s2_kind: i32,
-    s2_name: [u8],
-    s3_kind: i32,
-    s3_name: [u8],
+    pub valid: bool,
+    pub reason: i32,
+    pub root: [u8],
+    pub depth: i32,
+    pub s0_kind: i32,
+    pub s0_name: [u8],
+    pub s1_kind: i32,
+    pub s1_name: [u8],
+    pub s2_kind: i32,
+    pub s2_name: [u8],
+    pub s3_kind: i32,
+    pub s3_name: [u8],
 }
 
 fn ap_empty() -> AccessPath {
@@ -161,39 +167,41 @@ fn extract_path(ar: let AstArena, eid: i32) -> AccessPath {
 
 // Active access entry for one call site
 pub struct ActiveAccess {
-    path: AccessPath,
-    mode: i32,
-    ty_id: i32,
-    line: i32,
-    col: i32,
+    pub path: AccessPath,
+    pub mode: i32,
+    pub ty_id: i32,
+    pub line: i32,
+    pub col: i32,
 }
 
 // Live local binding state (mutability + escape + view provenance + scope depth)
 pub struct MvsLocal {
-    name: [u8],
-    is_mut: bool,
-    is_local_ptr: bool,
-    is_inout_param: bool,
-    is_let_param: bool,
-    ty_id: i32,
-    scope_depth: i32,
-    local_ptr_scope: i32,
-    view_src: [u8],
-    view_src_scope: i32,
-    pad0: i32,
+    pub name: [u8],
+    pub is_mut: bool,
+    pub is_local_ptr: bool,
+    pub is_inout_param: bool,
+    pub is_let_param: bool,
+    pub ty_id: i32,
+    pub scope_depth: i32,
+    pub local_ptr_scope: i32,
+    pub view_src: [u8],
+    pub view_src_scope: i32,
+    pub clos_id: i32,
 }
 
 // MVS Checker state
 pub struct MvsChecker {
-    locals: *mut MvsLocal,
-    locals_len: usize,
-    locals_cap: usize,
-    moved: *mut AccessPath,
-    moved_len: usize,
-    moved_cap: usize,
-    scope_depth: i32,
-    call_checks: i32,
-    move_checks: i32,
+    pub locals: *mut MvsLocal,
+    pub locals_len: usize,
+    pub locals_cap: usize,
+    pub moved: *mut AccessPath,
+    pub moved_len: usize,
+    pub moved_cap: usize,
+    pub scope_depth: i32,
+    pub call_checks: i32,
+    pub move_checks: i32,
+    pub sync_borrows: ArgList,
+    pub sync_depths: IntPool,
 }
 
 // sizeof(MvsLocal) = 56 bytes (16 + 4*1 + 3*4 + 16 + 2*4 -> 56)
@@ -218,6 +226,8 @@ pub fn mvs_new() -> MvsChecker {
             scope_depth: 0,
             call_checks: 0,
             move_checks: 0,
+            sync_borrows: ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 },
+            sync_depths: intpool_new(16),
         }
     }
 }
@@ -254,7 +264,7 @@ fn mvs_push_local_full(
             local_ptr_scope: local_ptr_scope,
             view_src: view_src,
             view_src_scope: view_src_scope,
-            pad0: 0,
+            clos_id: -1,
         }
         m.locals_len += 1
     }
@@ -298,6 +308,40 @@ fn mvs_expr_local_ptr_scope(m: let MvsChecker, env: let TypeEnv, ar: let AstAren
             }
             return 0
         }
+        if e.kind == NK_FN_REF() {
+            return 0
+        }
+        if e.kind == NK_FSTRING() {
+            return m.scope_depth
+        }
+        if e.kind == NK_CLOSURE() {
+            if e.int_val > 0 {
+                let cid = usize(e.int_val - 1)
+                if cid < env.closures_len {
+                    let ce = env.closures[cid]
+                    if ce.is_move == 0 and ce.caps_count > 0 {
+                        var best: i32 = 0
+                        var ci: i32 = 0
+                        while ci < ce.caps_count {
+                            let cidx = usize(ce.caps_start + ci)
+                            if env.clos_cap_from_outer.ptr[cidx] == 0 {
+                                let lid = mvs_find_local(m, env.clos_cap_names.ptr[cidx])
+                                if lid >= 0 {
+                                    let sd = m.locals[usize(lid)].scope_depth
+                                    if sd > best { best = sd }
+                                }
+                            } else if m.scope_depth > best {
+                                best = m.scope_depth
+                            }
+                            ci += 1
+                        }
+                        if best <= 0 { best = m.scope_depth }
+                        return best
+                    }
+                }
+            }
+            return 0
+        }
         if e.kind == NK_IDENT() {
             let lid = mvs_find_local(m, ast_name(ar, eid))
             if lid >= 0 and m.locals[usize(lid)].is_local_ptr {
@@ -329,6 +373,37 @@ fn mvs_expr_local_ptr_scope(m: let MvsChecker, env: let TypeEnv, ar: let AstAren
                 return m.scope_depth
             }
             return mvs_expr_local_ptr_scope(m, env, ar, e.a)
+        }
+        if e.kind == NK_FN_REF() {
+            return 0
+        }
+        if e.kind == NK_CLOSURE() {
+            if e.int_val > 0 {
+                let cid = usize(e.int_val - 1)
+                if cid < env.closures_len {
+                    let ce = env.closures[cid]
+                    if ce.is_move == 0 and ce.caps_count > 0 {
+                        var best: i32 = 0
+                        var ci: i32 = 0
+                        while ci < ce.caps_count {
+                            let cidx = usize(ce.caps_start + ci)
+                            if env.clos_cap_from_outer.ptr[cidx] == 0 {
+                                let lid = mvs_find_local(m, env.clos_cap_names.ptr[cidx])
+                                if lid >= 0 {
+                                    let sd = m.locals[usize(lid)].scope_depth
+                                    if sd > best { best = sd }
+                                }
+                            } else if m.scope_depth > best {
+                                best = m.scope_depth
+                            }
+                            ci += 1
+                        }
+                        if best <= 0 { best = m.scope_depth }
+                        return best
+                    }
+                }
+            }
+            return 0
         }
         if e.kind == NK_ARRAY_LIT() {
             var best: i32 = 0
@@ -415,7 +490,33 @@ fn mvs_expr_view_src(m: let MvsChecker, env: let TypeEnv, ar: let AstArena, eid:
             return
         }
         let e = ar.ptr[usize(eid)]
-        if e.kind == NK_STRING() {
+        if e.kind == NK_STRING() or e.kind == NK_FN_REF() {
+            return
+        }
+        if e.kind == NK_CLOSURE() {
+            if e.int_val > 0 {
+                let cid = usize(e.int_val - 1)
+                if cid < env.closures_len {
+                    let ce = env.closures[cid]
+                    if ce.is_move == 0 and ce.caps_count > 0 {
+                        var ci: i32 = 0
+                        while ci < ce.caps_count {
+                            let cidx = usize(ce.caps_start + ci)
+                            if env.clos_cap_from_outer.ptr[cidx] == 0 {
+                                let lid = mvs_find_local(m, env.clos_cap_names.ptr[cidx])
+                                if lid >= 0 {
+                                    let loc = m.locals[usize(lid)]
+                                    if loc.scope_depth > out_scope {
+                                        out_src = loc.name
+                                        out_scope = loc.scope_depth
+                                    }
+                                }
+                            }
+                            ci += 1
+                        }
+                    }
+                }
+            }
             return
         }
         if e.kind == NK_UNARY() and e.a == TK_AMP() {
@@ -558,7 +659,7 @@ fn mvs_expr_view_src(m: let MvsChecker, env: let TypeEnv, ar: let AstArena, eid:
     }
 }
 
-fn mvs_invalidate_views_of(m: inout MvsChecker, src_name: [u8]) {
+fn mvs_invalidate_views_of(m: inout MvsChecker, env: let TypeEnv, src_name: [u8]) {
     unsafe {
         if src_name.len == 0 {
             return
@@ -566,7 +667,22 @@ fn mvs_invalidate_views_of(m: inout MvsChecker, src_name: [u8]) {
         var i: usize = 0
         while i < m.locals_len {
             let loc = m.locals[i]
-            if loc.view_src.len > 0 and bytes_eq(loc.view_src, src_name) {
+            var hit = loc.view_src.len > 0 and bytes_eq(loc.view_src, src_name)
+            if not hit and loc.clos_id >= 0 and usize(loc.clos_id) < env.closures_len {
+                let ce = env.closures[usize(loc.clos_id)]
+                if ce.is_move == 0 {
+                    var ci: i32 = 0
+                    while ci < ce.caps_count {
+                        let cidx = usize(ce.caps_start + ci)
+                        if bytes_eq(env.clos_cap_names.ptr[cidx], src_name) {
+                            hit = true
+                            break
+                        }
+                        ci += 1
+                    }
+                }
+            }
+            if hit {
                 var vp = ap_empty()
                 vp.valid = true
                 vp.root = loc.name
@@ -596,7 +712,51 @@ fn mvs_consume_owned_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstAren
             return
         }
         mvs_mark_moved_ex(inout m, p, 0)
-        mvs_invalidate_views_of(inout m, p.root)
+        mvs_invalidate_views_of(inout m, env, p.root)
+    }
+}
+
+fn mvs_consume_owned_for_dst(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, dst_ty: i32, eid: i32, diag: inout DiagBuf) {
+    unsafe {
+        if dst_ty >= 0 and usize(dst_ty) < env.types_len and env.types[usize(dst_ty)].kind == TY_FN() {
+            if env.fn_sigs[usize(env.types[usize(dst_ty)].elem_or_sym)].is_owned == 0 {
+                return
+            }
+        }
+        mvs_consume_owned_expr(inout m, env, ar, eid, inout diag)
+    }
+}
+
+fn mvs_is_sync_borrowed(m: let MvsChecker, name: [u8]) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < m.sync_borrows.len {
+            if bytes_eq(m.sync_borrows.ptr[i], name) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+}
+
+fn mvs_extract_cap_root(ar: let AstArena, nid: i32) -> [u8] {
+    unsafe {
+        if nid <= 0 { return "" }
+        let n = ar.ptr[usize(nid)]
+        if n.kind == NK_FIELD_EXPR() {
+            if n.a > 0 and ar.ptr[usize(n.a)].kind == NK_IDENT() and bytes_eq(ast_name(ar, n.a), "__env") {
+                return ast_name(ar, nid)
+            }
+            return mvs_extract_cap_root(ar, n.a)
+        }
+        if n.kind == NK_UNARY() and n.a == TK_STAR() {
+            return mvs_extract_cap_root(ar, n.b)
+        }
+        if n.kind == NK_INDEX() or n.kind == NK_SLICE() or n.kind == NK_CAST() {
+            return mvs_extract_cap_root(ar, n.a)
+        }
+        return ""
     }
 }
 
@@ -604,6 +764,10 @@ fn mvs_pop_scope(m: inout MvsChecker) {
     unsafe {
         while m.locals_len > 0 and m.locals[m.locals_len - 1].scope_depth == m.scope_depth {
             m.locals_len -= 1
+        }
+        while m.sync_depths.len > 0 and m.sync_depths.ptr[m.sync_depths.len - 1] == m.scope_depth {
+            m.sync_depths.len -= 1
+            m.sync_borrows.len -= 1
         }
         m.scope_depth -= 1
     }
@@ -741,8 +905,8 @@ fn mvs_clear_moved(m: inout MvsChecker, target: let AccessPath) {
 }
 
 pub struct MovedSnap {
-    ptr: *mut AccessPath,
-    len: usize,
+    pub ptr: *mut AccessPath,
+    pub len: usize,
 }
 
 fn mvs_snapshot(m: let MvsChecker) -> MovedSnap {
@@ -795,11 +959,22 @@ pub fn mvs_check_program(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena
                 m.locals_len = 0
                 m.moved_len = 0
                 m.scope_depth = 1
+                var is_borrow_clos_fn = false
+                var ci_k: usize = 0
+                while ci_k < env.closures_len {
+                    if env.closures[ci_k].lifted_fn_idx == i32(fi) and env.closures[ci_k].is_move == 0 {
+                        is_borrow_clos_fn = true
+                        break
+                    }
+                    ci_k += 1
+                }
                 var pi: i32 = 0
                 while pi < fe.params_count {
                     let pe = env.params[usize(fe.params_start + pi)]
                     let can_mut = pe.mode == MODE_INOUT() or pe.mode == MODE_SINK()
-                    mvs_push_local_full(inout m, pe.name, can_mut, false, pe.mode == MODE_INOUT(), pe.mode == MODE_LET(), pe.ty_id, 0, "", 0)
+                    var lp = pe.mode == MODE_LET()
+                    if is_borrow_clos_fn and pi == 0 { lp = true }
+                    mvs_push_local_full(inout m, pe.name, can_mut, false, pe.mode == MODE_INOUT(), lp, pe.ty_id, 0, "", 0)
                     pi += 1
                 }
                 mvs_check_block_ex(inout m, env, ar, fn_node.d, true, inout diag)
@@ -862,19 +1037,28 @@ fn mvs_check_stmt(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, sid: 
             if ty_is_view(env, s.ty_id) and not ty_is_owned(env, ar, s.ty_id) {
                 mvs_expr_view_src(m, env, ar, s.c, inout vs, inout vsc)
             }
-            mvs_consume_owned_expr(inout m, env, ar, s.c, inout diag)
+            mvs_consume_owned_for_dst(inout m, env, ar, s.ty_id, s.c, inout diag)
             // Shadowing / rebinding starts fresh (clear any prior moved/invalidated entries with same name)
             var vp = ap_empty()
             vp.valid = true
             vp.root = name
             mvs_clear_moved(inout m, vp)
             mvs_push_local_full(inout m, name, s.a != 0, lps > 0, false, false, s.ty_id, lps, vs, vsc)
+            if ar.ptr[usize(s.c)].kind == NK_CLOSURE() and ar.ptr[usize(s.c)].int_val > 0 {
+                m.locals[m.locals_len - 1].clos_id = i32(ar.ptr[usize(s.c)].int_val - 1)
+            }
             return
         }
         if s.kind == NK_ASSIGN() {
             mvs_check_expr(inout m, env, ar, s.c, inout diag)
+            if (ar.ptr[usize(s.a)].pad & 2097152) != 0 {
+                diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "exclusivity violation: cannot mutate immutable closure capture")
+            }
             let tp = extract_path(ar, s.a)
             if tp.valid {
+                if mvs_is_sync_borrowed(m, tp.root) {
+                    diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "data race rejected: cannot mutate variable while borrowed by an active scoped thread")
+                }
                 let lid = mvs_find_local(m, tp.root)
                 var mut_via_ptr = false
                 if lid >= 0 and not m.locals[usize(lid)].is_mut {
@@ -914,11 +1098,11 @@ fn mvs_check_stmt(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, sid: 
                     }
                 }
                 if s.b == TK_EQ() {
-                    mvs_consume_owned_expr(inout m, env, ar, s.c, inout diag)
+                    mvs_consume_owned_for_dst(inout m, env, ar, ar.ptr[usize(s.a)].ty_id, s.c, inout diag)
                     // Plain assignment re-initializes the target path and invalidates views of the mutated source
                     mvs_clear_moved(inout m, tp)
                     if lid >= 0 {
-                        mvs_invalidate_views_of(inout m, tp.root)
+                        mvs_invalidate_views_of(inout m, env, tp.root)
                         if tp.depth == 0 {
                             m.locals[usize(lid)].is_local_ptr = ps > 0
                             m.locals[usize(lid)].local_ptr_scope = ps
@@ -928,6 +1112,11 @@ fn mvs_check_stmt(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, sid: 
                             } else {
                                 m.locals[usize(lid)].view_src = ""
                                 m.locals[usize(lid)].view_src_scope = 0
+                            }
+                            if ar.ptr[usize(s.c)].kind == NK_CLOSURE() and ar.ptr[usize(s.c)].int_val > 0 {
+                                m.locals[usize(lid)].clos_id = i32(ar.ptr[usize(s.c)].int_val - 1)
+                            } else {
+                                m.locals[usize(lid)].clos_id = -1
                             }
                         } else {
                             if ps > 0 {
@@ -946,10 +1135,14 @@ fn mvs_check_stmt(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, sid: 
                     // Compound assignment reads target first
                     mvs_check_not_invalid(inout m, ar, sid, s.line, s.col, tp, inout diag)
                     if lid >= 0 {
-                        mvs_invalidate_views_of(inout m, tp.root)
+                        mvs_invalidate_views_of(inout m, env, tp.root)
                     }
                 }
             } else {
+                let cap_root = mvs_extract_cap_root(ar, s.a)
+                if cap_root.len > 0 and mvs_is_sync_borrowed(m, cap_root) {
+                    diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "data race rejected: cannot mutate variable while borrowed by an active scoped thread")
+                }
                 mvs_check_expr(inout m, env, ar, s.a, inout diag)
             }
             return
@@ -1048,6 +1241,72 @@ fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: 
             return
         }
         let e = ar.ptr[usize(eid)]
+        if e.kind == NK_FN_REF() {
+            return
+        }
+        if e.kind == NK_FSTRING() {
+            if e.pad != 0 {
+                let cap_sz = e.b
+                var arr_tid: i32 = -1
+                var ti_f: usize = 0
+                while ti_f < env.types_len {
+                    let tt_f = env.types[ti_f]
+                    if tt_f.kind == TY_ARRAY() and tt_f.elem_or_sym == TID_U8() and tt_f.signed_or_mut == cap_sz {
+                        arr_tid = i32(ti_f)
+                        break
+                    }
+                    ti_f += 1
+                }
+                var bnb = bytebuf_new(24); bytebuf_append(inout bnb, "__fstr_buf_"); bytebuf_append_i64(inout bnb, i64(eid))
+                var lnb = bytebuf_new(24); bytebuf_append(inout lnb, "__fstr_len_"); bytebuf_append_i64(inout lnb, i64(eid))
+                let saved_ll = m.locals_len
+                mvs_push_local(inout m, bytebuf_slice(bnb), true, arr_tid)
+                mvs_push_local(inout m, bytebuf_slice(lnb), true, TID_USIZE())
+                mvs_check_block(inout m, env, ar, e.a, inout diag)
+                m.locals_len = saved_ll
+                mem_free(bnb.ptr)
+                mem_free(lnb.ptr)
+            }
+            return
+        }
+        if e.kind == NK_CLOSURE() {
+            if e.int_val > 0 {
+                let cid = usize(e.int_val - 1)
+                if cid < env.closures_len {
+                    let ce = env.closures[cid]
+                    var ci: i32 = 0
+                    while ci < ce.caps_count {
+                        let cidx = usize(ce.caps_start + ci)
+                        if env.clos_cap_from_outer.ptr[cidx] == 0 {
+                            let cname = env.clos_cap_names.ptr[cidx]
+                            var cp = ap_empty()
+                            cp.valid = true
+                            cp.root = cname
+                            mvs_check_not_invalid(inout m, ar, eid, e.line, e.col, cp, inout diag)
+                            if ce.is_move != 0 {
+                                let lid = mvs_find_local(m, cname)
+                                if lid >= 0 {
+                                    let loc = m.locals[usize(lid)]
+                                    if loc.local_ptr_scope > 0 or (ty_is_view(env, loc.ty_id) and not ty_is_owned(env, ar, loc.ty_id) and loc.view_src_scope > 1) {
+                                        diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot capture local pointer or view in 'move' closure: local escapes function scope")
+                                    }
+                                    if ty_is_owned(env, ar, loc.ty_id) {
+                                        if loc.is_let_param or loc.is_inout_param {
+                                            diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot move owned value out of borrowed parameter")
+                                        } else {
+                                            mvs_mark_moved_ex(inout m, cp, 0)
+                                            mvs_invalidate_views_of(inout m, env, cname)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ci += 1
+                    }
+                }
+            }
+            return
+        }
         if e.kind == NK_IDENT() {
             let p = extract_path(ar, eid)
             mvs_check_not_invalid(inout m, ar, eid, e.line, e.col, p, inout diag)
@@ -1070,7 +1329,7 @@ fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: 
                             diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot move owned value out of borrowed parameter")
                         } else {
                             mvs_mark_moved_ex(inout m, p, 0)
-                            mvs_invalidate_views_of(inout m, p.root)
+                            mvs_invalidate_views_of(inout m, env, p.root)
                         }
                     } else if not ty_is_copy(env, e.ty_id) {
                         mvs_mark_moved_ex(inout m, p, 0)
@@ -1121,11 +1380,15 @@ fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: 
             return
         }
         if e.kind == NK_ARRAY_LIT() {
+            var elem_dst: i32 = -1
+            if e.ty_id >= 0 and usize(e.ty_id) < env.types_len and env.types[usize(e.ty_id)].kind == TY_ARRAY() {
+                elem_dst = env.types[usize(e.ty_id)].elem_or_sym
+            }
             var ai: i32 = 0
             while ai < e.b {
                 let el = ar.extra.ptr[usize(e.a + ai)]
                 mvs_check_expr(inout m, env, ar, el, inout diag)
-                mvs_consume_owned_expr(inout m, env, ar, el, inout diag)
+                mvs_consume_owned_for_dst(inout m, env, ar, elem_dst, el, inout diag)
                 ai += 1
             }
             return
@@ -1140,12 +1403,27 @@ fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: 
             return
         }
         if e.kind == NK_STRUCT_LIT() {
+            var st_sym: i32 = -1
+            if e.ty_id >= 0 and usize(e.ty_id) < env.types_len and env.types[usize(e.ty_id)].kind == TY_STRUCT() {
+                st_sym = env.types[usize(e.ty_id)].elem_or_sym
+            }
             var fi: i32 = 0
             while fi < e.b {
                 let fid = ar.extra.ptr[usize(e.a + fi)]
                 let fval = ar.ptr[usize(fid)].a
+                var fdst: i32 = -1
+                if st_sym >= 0 {
+                    let se = env.structs[usize(st_sym)]
+                    let fname = ast_name(ar, fid)
+                    var fk: i32 = 0
+                    while fk < se.fields_count {
+                        let fe = env.fields[usize(se.fields_start + fk)]
+                        if bytes_eq(fe.name, fname) { fdst = fe.ty_id; break }
+                        fk += 1
+                    }
+                }
                 mvs_check_expr(inout m, env, ar, fval, inout diag)
-                mvs_consume_owned_expr(inout m, env, ar, fval, inout diag)
+                mvs_consume_owned_for_dst(inout m, env, ar, fdst, fval, inout diag)
                 fi += 1
             }
             return
@@ -1224,9 +1502,22 @@ fn mvs_check_call(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, cid: 
     unsafe {
         m.call_checks += 1
         let c = ar.ptr[usize(cid)]
+        let callee_n = ar.ptr[usize(c.a)]
+        if callee_n.ty_id >= 0 and usize(callee_n.ty_id) < env.types_len and env.types[usize(callee_n.ty_id)].kind == TY_FN() {
+            mvs_check_expr(inout m, env, ar, c.a, inout diag)
+        }
         var active = mem_alloc(usize(32) * (ap_byte_size() + 24)) as *mut ActiveAccess
         var active_len: usize = 0
         var active_cap: usize = 32
+
+        // Resolve callee parameter list so `/ sync` thread spawns register live borrows
+        var sync_callee_fidx: i32 = -1
+        var sync_callee_sig: i32 = -1
+        if callee_n.ty_id >= 0 and usize(callee_n.ty_id) < env.types_len and env.types[usize(callee_n.ty_id)].kind == TY_FN() {
+            sync_callee_sig = env.types[usize(callee_n.ty_id)].elem_or_sym
+        } else if callee_n.kind == NK_IDENT() {
+            sync_callee_fidx = ty_find_fn(env, ast_name(ar, c.a))
+        }
 
         var ai: i32 = 0
         while ai < c.c {
@@ -1236,6 +1527,9 @@ fn mvs_check_call(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, cid: 
             let path = extract_path(ar, arg_n.b)
 
             if path.valid {
+                if (mode == MODE_INOUT() or mode == MODE_SINK()) and mvs_is_sync_borrowed(m, path.root) {
+                    diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "data race rejected: cannot mutate variable while borrowed by an active scoped thread")
+                }
                 // 1. Check if path was previously consumed (moved) or invalidated as a view
                 mvs_check_not_invalid(inout m, ar, aid, arg_n.line, arg_n.col, path, inout diag)
 
@@ -1267,8 +1561,69 @@ fn mvs_check_call(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, cid: 
                     active_len += 1
                 }
             } else {
+                if mode == MODE_INOUT() or mode == MODE_SINK() {
+                    let cap_root = mvs_extract_cap_root(ar, arg_n.b)
+                    if cap_root.len > 0 and mvs_is_sync_borrowed(m, cap_root) {
+                        diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "data race rejected: cannot mutate variable while borrowed by an active scoped thread")
+                    }
+                }
+                if mode == MODE_INOUT() and (ar.ptr[usize(arg_n.b)].pad & 2097152) != 0 {
+                    diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "exclusivity violation: cannot pass immutable closure capture as inout")
+                }
                 // Non-path expression (e.g. nested call, binary expr, struct lit)
                 mvs_check_expr(inout m, env, ar, arg_n.b, inout diag)
+            }
+            var param_needs_sync = false
+            var ptid_chk: i32 = -1
+            if sync_callee_sig >= 0 {
+                let csig = env.fn_sigs[usize(sync_callee_sig)]
+                if ai < csig.params_count {
+                    ptid_chk = env.fn_sig_param_tys.ptr[usize(csig.params_start + ai)]
+                }
+            } else if sync_callee_fidx >= 0 {
+                let cfe = env.funcs[usize(sync_callee_fidx)]
+                if ai < cfe.params_count {
+                    ptid_chk = env.params[usize(cfe.params_start + ai)].ty_id
+                }
+            }
+            if ptid_chk >= 0 and usize(ptid_chk) < env.types_len and env.types[usize(ptid_chk)].kind == TY_FN() {
+                if (env.fn_sigs[usize(env.types[usize(ptid_chk)].elem_or_sym)].eff_bits & 8388608) != 0 {
+                    param_needs_sync = true
+                }
+            }
+            if param_needs_sync {
+                var sb_cid: i32 = -1
+                let aexpr = ar.ptr[usize(arg_n.b)]
+                if aexpr.kind == NK_CLOSURE() and aexpr.int_val > 0 {
+                    sb_cid = i32(aexpr.int_val - 1)
+                } else if aexpr.kind == NK_IDENT() {
+                    let lid_sb = mvs_find_local(m, ast_name(ar, arg_n.b))
+                    if lid_sb >= 0 { sb_cid = m.locals[usize(lid_sb)].clos_id }
+                }
+                if sb_cid >= 0 and usize(sb_cid) < env.closures_len {
+                    var scope_lid: i32 = -1
+                    if c.c >= 2 and ai > 0 {
+                        let a0_id = ar.extra.ptr[usize(c.b)]
+                        let a0_p = extract_path(ar, ar.ptr[usize(a0_id)].b)
+                        if a0_p.valid {
+                            scope_lid = mvs_find_local(m, a0_p.root)
+                        }
+                    }
+                    let sce = env.closures[usize(sb_cid)]
+                    var sci: i32 = 0
+                    while sci < sce.caps_count {
+                        let sidx = usize(sce.caps_start + sci)
+                        if env.clos_cap_from_outer.ptr[sidx] == 0 and scope_lid >= 0 {
+                            let cap_lid = mvs_find_local(m, env.clos_cap_names.ptr[sidx])
+                            if cap_lid >= 0 and cap_lid > scope_lid {
+                                diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "data race rejected: scoped thread cannot borrow local variable declared after the Scope")
+                            }
+                        }
+                        arglist_push(inout m.sync_borrows, env.clos_cap_names.ptr[sidx])
+                        intpool_push(inout m.sync_depths, m.scope_depth)
+                        sci += 1
+                    }
+                }
             }
             ai += 1
         }
@@ -1296,13 +1651,13 @@ fn mvs_check_call(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, cid: 
                         diag_error(inout diag, ast_file(ar, cid), act.line, act.col, "cannot move owned value out of borrowed parameter")
                     } else {
                         mvs_mark_moved_ex(inout m, act.path, 0)
-                        mvs_invalidate_views_of(inout m, act.path.root)
+                        mvs_invalidate_views_of(inout m, env, act.path.root)
                     }
                 } else if not ty_is_copy(env, act.ty_id) {
                     mvs_mark_moved_ex(inout m, act.path, 0)
                 }
             } else if act.mode == MODE_INOUT() {
-                mvs_invalidate_views_of(inout m, act.path.root)
+                mvs_invalidate_views_of(inout m, env, act.path.root)
             }
             ki += 1
         }

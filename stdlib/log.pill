@@ -1,0 +1,90 @@
+// stdlib/log.pill — Structured key-value logger (zero global state)
+
+import std.io { eprintln }
+import std.string { String }
+import std.time { UtcDateTime }
+
+pub pea fn LOG_DEBUG() -> i32 { return 0 }
+pub pea fn LOG_INFO() -> i32  { return 1 }
+pub pea fn LOG_WARN() -> i32  { return 2 }
+pub pea fn LOG_ERROR() -> i32 { return 3 }
+
+pea fn log_level_name(level: i32) -> [u8] {
+    if level <= 0 { return "DEBUG" }
+    if level == 1 { return "INFO" }
+    if level == 2 { return "WARN" }
+    return "ERROR"
+}
+
+pea fn log_needs_quote(s: [u8]) -> bool {
+    if s.len == 0 { return true }
+    var i: usize = 0
+    while i < s.len {
+        let b = s[i]
+        if b == b' ' or b == b'\t' or b == b'\n' or b == b'\r' or b == b'"' or b == b'=' or b == b'\\' {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn log_push_val(out: inout String, s: [u8]) {
+    if not log_needs_quote(s) {
+        out.push_str(s)
+        return
+    }
+    out.push_byte(b'"')
+    var i: usize = 0
+    while i < s.len {
+        let b = s[i]
+        if b == b'"' { out.push_str("\\\"") }
+        else if b == b'\\' { out.push_str("\\\\") }
+        else if b == b'\n' { out.push_str("\\n") }
+        else if b == b'\r' { out.push_str("\\r") }
+        else if b == b'\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+        i += 1
+    }
+    out.push_byte(b'"')
+}
+
+pub struct Logger {
+    pub min_level: i32,
+    pub include_time: bool,
+}
+
+impl Logger {
+    pub fn format_record(self, level: i32, msg: [u8], keys: [[u8]], vals: [[u8]]) -> String {
+        var out = String.with_cap(96)
+        if self.include_time {
+            let ts = UtcDateTime.now().format_iso8601()
+            out.push_str("time=")
+            out.push_str(ts.as_bytes())
+            out.push_byte(b' ')
+        }
+        out.push_str("level=")
+        out.push_str(log_level_name(level))
+        out.push_str(" msg=")
+        log_push_val(inout out, msg)
+        var pairs = keys.len
+        if vals.len < pairs { pairs = vals.len }
+        var i: usize = 0
+        while i < pairs {
+            out.push_byte(b' ')
+            out.push_str(keys[i])
+            out.push_byte(b'=')
+            log_push_val(inout out, vals[i])
+            i += 1
+        }
+        return out
+    }
+
+    pub fn emit(self, level: i32, msg: [u8], keys: [[u8]], vals: [[u8]]) {
+        if level < self.min_level {
+            return
+        }
+        let line = self.format_record(level, msg, keys, vals)
+        eprintln(line.as_bytes())
+    }
+}

@@ -22,8 +22,43 @@ All MVS exclusivity and move rules are checked statically by `compiler/sema/mvs.
 - Functions annotated with `/ no_alloc` are statically verified not to call heap allocators (`HeapAlloc`, `VirtualAlloc`, `malloc`, `calloc`, `realloc`, or transitive callees that allocate).
 - Functions annotated with `@kernel` target GPU compute backends (SPIR-V, PTX) and must obey flat-value, `/ no_alloc` constraints.
 
-## 4. Structured Concurrency & Memory Ordering
+## 4. C11 Memory Ordering, Hardware Atomics & Optimizer Barriers
 
-- **Structured Scopes (`std.async.runtime`):** Tasks spawned within an `AsyncScope` are guaranteed to complete or transition to `cancelled` before the scope exits.
-- **Happens-Before:** Spawning a task happens-before its body executes; completing a task happens-before observing its result after scope join; setting `async_cancel` happens-before any subsequently polled task observes cancellation.
-- **Atomic Orderings (reserved for multi-threaded runtimes):** `Relaxed` (atomicity only), `Acquire` (prevents later reads/writes from moving before the load), `Release` (prevents earlier reads/writes from moving after the store), and `SeqCst` (total global modification order).
+Pill adopts the **C11 memory model** for atomic accesses (`std.sync.atomic`), using five ordering strengths:
+
+| Constant | Value | Semantics |
+|---|---|---|
+| `ORDER_RELAXED` | `0` | Atomicity and per-location modification order only; no cross-location synchronization. |
+| `ORDER_ACQUIRE` | `1` | Load barrier: subsequent reads/writes cannot be reordered before the load. |
+| `ORDER_RELEASE` | `2` | Store barrier: preceding reads/writes cannot be reordered after the store. |
+| `ORDER_ACQ_REL` | `3` | Combined acquire + release barrier on read-modify-write operations. |
+| `ORDER_SEQ_CST` | `4` | Total global modification order across all `SeqCst` operations and fences. |
+
+### x86-64 Hardware Instruction Mapping (Implemented)
+
+On x86-64 (Total Store Order, TSO), Pill lowers `MOP_ATOMIC_*` and `MOP_FENCE` directly to:
+
+| MIR Opcode | Ordering | x86-64 Instruction |
+|---|---|---|
+| `MOP_ATOMIC_LOAD` | all (`0..4`) | aligned `MOV` (load; 32-bit sign/zero-extended) |
+| `MOP_ATOMIC_STORE` | `Relaxed`/`Release` | aligned `MOV` (store) |
+| `MOP_ATOMIC_STORE` | `SeqCst` | `XCHG [ptr], reg` (implicitly locked full barrier) |
+| `MOP_ATOMIC_XADD` | all (`0..4`) | `LOCK XADD [ptr], reg` (+ `MOVSXD` for signed `i32`) |
+| `MOP_ATOMIC_XCHG` | all (`0..4`) | `XCHG [ptr], reg` (+ `MOVSXD` for signed `i32`) |
+| `MOP_ATOMIC_CMPXCHG` | all (`0..4`) | `LOCK CMPXCHG [ptr], desired` (+ `MOVSXD` for signed `i32`) |
+| `MOP_FENCE` | `0..3` | compiler barrier only (0 machine bytes on x86-64 TSO) |
+| `MOP_FENCE` | `4` (`SeqCst`) | `MFENCE` |
+| `MOP_FENCE` | `99` (`cpu_pause`) | `PAUSE` |
+
+### MIR Optimizer Barrier Guarantees
+
+Every MIR pass in `compiler/mir/` (`ir.pill`, `opt.pill`, `loops.pill`, `vectorize.pill`) treats all `MOP_ATOMIC_*` and `MOP_FENCE` instructions as **non-removable full memory barriers**:
+- Dead-code elimination (`mir_dce`) never removes atomic operations or fences.
+- Load/store forwarding (`mir_opt_load_fwd`) flushes all cached loads and stores (`elen = 0`) across every atomic operation and fence.
+- Read-only promotion, SROA, BCE caching (`mir_bce`), GVN (`mir_gvn`), LICM (`mir_licm`), branch simplification (`mir_opt_branches`), and loop vectorization (`mir_vectorize`) never move, merge, eliminate, or vectorize across atomic operations or fences.
+- Register allocation (`mir_x64.pill`) treats atomic pointer/value operands as escaped and disallows allocating short-lived `R11` across atomic ops.
+
+### Platform Status & Honest Limitations
+
+- **x86-64 (Windows PE32+ and Linux ELF64):** Implemented, disassembly-verified (`objdump -d`), optimizer-barrier verified, and multi-thread stress/litmus tested.
+- **ARM64:** Hardware atomics are **not yet implemented** or tested on real ARM64 hardware. Do not claim ARM64 atomic correctness until `LDAR`/`STLR`/`CAS`/`DMB` lowering and real-hardware litmus tests pass.

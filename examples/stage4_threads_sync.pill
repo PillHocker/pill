@@ -1,0 +1,134 @@
+// examples/stage4_threads_sync.pill — Stage 4 OS threads, scoped threads, Mutex, Condvar, Once, TLS, Arc, Channel+select, ThreadPool, and parallel_for
+// Works identically on Windows x86-64 and Linux x86-64 (zero libc, zero external linker).
+
+import std.core.io { * }
+import std.sync.atomic { * }
+import std.sync.channel { * }
+import std.sync.mutex { * }
+import std.sync.tls { * }
+import std.thread { * }
+
+struct Counter {
+    val: i64,
+}
+
+fn main() -> i32 {
+    // 1. Detached spawn + join returning a value
+    let h = spawn(|| -> i64 { return 21 * 2 })
+    if h.join() != 42 { return 1 }
+
+    // 2. Scoped threads sharing immutable slice + Mutex[T] + SharedAtomicI64
+    let data: [i64; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let slice_view = data[0..8]
+    let mtx = Mutex[Counter].new(Counter { val: 0 })
+    let atom = SharedAtomicI64.new(0)
+    scope(|s: sink Scope| {
+        s.spawn(|| {
+            var sum: i64 = 0
+            for i in 0..4 {
+                sum += slice_view[usize(i)]
+            }
+            mtx.with_lock(|c: inout Counter| { c.val += sum })
+            let _o = atom.fetch_add(sum, ORDER_ACQ_REL())
+        })
+        s.spawn(|| {
+            var sum: i64 = 0
+            for i in 4..8 {
+                sum += slice_view[usize(i)]
+            }
+            mtx.with_lock(|c: inout Counter| { c.val += sum })
+            let _o = atom.fetch_add(sum, ORDER_ACQ_REL())
+        })
+    })
+    if mtx.with_lock_ret(|c: inout Counter| -> i64 { return c.val }) != 36 { return 2 }
+    if atom.load(ORDER_ACQUIRE()) != 36 { return 3 }
+
+    // 3. Condvar handoff
+    let ready = Mutex[i64].new(0)
+    let cv = Condvar.new()
+    let r2 = ready.share()
+    let cv2 = cv.share()
+    let producer = spawn(move || -> i64 {
+        r2.with_lock(|v: inout i64| { v = 77 })
+        cv2.notify_one()
+        return 1
+    })
+    cv.wait_while(ready, |v: let i64| -> bool { return v == 0 })
+    let _pr = producer.join()
+    if ready.with_lock_ret(|v: inout i64| -> i64 { return v }) != 77 { return 4 }
+
+    // 4. Once runs initialization strictly once
+    let once = Once.new()
+    let init_cnt = SharedAtomicI64.new(0)
+    scope(|s| {
+        var wi: i64 = 0
+        while wi < 4 {
+            s.spawn(|| {
+                once.call_once(|| {
+                    let _o = init_cnt.fetch_add(1, ORDER_SEQ_CST())
+                })
+            })
+            wi += 1
+        }
+    })
+    if not once.is_completed() or init_cnt.load(ORDER_ACQUIRE()) != 1 { return 5 }
+
+    // 5. Thread-local storage isolation
+    let tls = TlsKey.new()
+    tls.set(999)
+    let t1 = tls.share()
+    let child_tls = spawn(move || -> u64 {
+        t1.set(123)
+        return t1.get()
+    })
+    if child_tls.join() != 123 or tls.get() != 999 { return 6 }
+
+    // 6. Arc[T] shared read-only state
+    let arc = Arc[Counter].new(Counter { val: 55 })
+    let arc2 = arc.share()
+    let j_arc = spawn(move || -> i64 {
+        return arc2.with_ref(|c: let Counter| -> i64 { return c.val })
+    })
+    if j_arc.join() != 55 or arc.strong_count() != 1 { return 7 }
+
+    // 7. Bounded Channel + select2
+    let p1 = channel[i64](4)
+    let p2 = channel[i64](4)
+    let tx2 = p2.tx.clone_sender()
+    let s_th = spawn(move || -> i64 {
+        let _ok = tx2.send(88)
+        return 0
+    })
+    var sel_got: i64 = 0
+    match select2(p1.rx, p2.rx) {
+        Second(v) => { sel_got = v }
+        _ => { return 8 }
+    }
+    let _sr = s_th.join()
+    if sel_got != 88 { return 9 }
+
+    // 8. Work-stealing ThreadPool
+    let pool = ThreadPool.new(4)
+    let pool_sum = SharedAtomicI64.new(0)
+    var ji: i64 = 1
+    while ji <= 50 {
+        let ps = pool_sum.share()
+        let v = ji
+        pool.execute(move || {
+            let _o = ps.fetch_add(v, ORDER_RELAXED())
+        })
+        ji += 1
+    }
+    pool.shutdown()
+    if pool_sum.load(ORDER_ACQUIRE()) != 1275 { return 10 }
+
+    // 9. parallel_for across scoped threads
+    let pf_sum = SharedAtomicI64.new(0)
+    parallel_for(1, 101, 4, |k: i64| {
+        let _o = pf_sum.fetch_add(k, ORDER_RELAXED())
+    })
+    if pf_sum.load(ORDER_ACQUIRE()) != 5050 { return 11 }
+
+    println("stage4_threads_sync ok")
+    return 0
+}

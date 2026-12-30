@@ -1,5 +1,9 @@
 // compiler/frontend/lexer.pill — Fast flat-buffer lexer for Pill
 
+
+import frontend.token { * }
+import support.core { * }
+
 fn is_alpha(ch: u8) -> bool {
     return (ch >= b'a' and ch <= b'z') or (ch >= b'A' and ch <= b'Z') or ch == b'_'
 }
@@ -45,8 +49,8 @@ fn lex_escape(src: [u8], pos: inout usize) -> u8 {
 }
 
 struct FloatBigInt {
-    limbs: *mut u32,
-    len: i32,
+    pub limbs: *mut u32,
+    pub len: i32,
 }
 
 fn fbi_new() -> FloatBigInt {
@@ -531,6 +535,115 @@ pub fn lex_source(file_name: [u8], file_id: i32, src: [u8], out: inout TokenVec,
         let start = pos
         let tline = line
         let tcol = col
+
+        // Interpolated format string literal f"..."
+        if ch == b'f' and pos + 1 < src.len and src[pos + 1] == b'"' {
+            pos += 2
+            col += 2
+            var brace_depth: i32 = 0
+            var closed = false
+            while pos < src.len {
+                let c = src[pos]
+                if brace_depth == 0 {
+                    if c == b'"' {
+                        pos += 1
+                        col += 1
+                        closed = true
+                        break
+                    }
+                    if c == b'\\' {
+                        pos += 1
+                        let _ign = lex_escape(src, inout pos)
+                        col += 2
+                    } else if c == b'{' {
+                        if pos + 1 < src.len and src[pos + 1] == b'{' {
+                            pos += 2
+                            col += 2
+                        } else {
+                            brace_depth = 1
+                            pos += 1
+                            col += 1
+                        }
+                    } else if c == b'}' {
+                        if pos + 1 < src.len and src[pos + 1] == b'}' {
+                            pos += 2
+                            col += 2
+                        } else {
+                            pos += 1
+                            col += 1
+                        }
+                    } else if c == b'\n' {
+                        pos += 1
+                        line += 1
+                        col = 1
+                    } else {
+                        pos += 1
+                        col += 1
+                    }
+                } else {
+                    if c == b'{' {
+                        brace_depth += 1
+                        pos += 1
+                        col += 1
+                    } else if c == b'}' {
+                        brace_depth -= 1
+                        pos += 1
+                        col += 1
+                    } else if c == b'"' {
+                        pos += 1
+                        col += 1
+                        while pos < src.len and src[pos] != b'"' {
+                            if src[pos] == b'\\' {
+                                pos += 1
+                                let _ign = lex_escape(src, inout pos)
+                                col += 2
+                            } else if src[pos] == b'\n' {
+                                pos += 1
+                                line += 1
+                                col = 1
+                            } else {
+                                pos += 1
+                                col += 1
+                            }
+                        }
+                        if pos < src.len and src[pos] == b'"' {
+                            pos += 1
+                            col += 1
+                        }
+                    } else if c == b'b' and pos + 1 < src.len and src[pos + 1] == b'\'' {
+                        pos += 2
+                        col += 2
+                        if pos < src.len and src[pos] == b'\\' {
+                            pos += 1
+                            let _ign = lex_escape(src, inout pos)
+                            col += 2
+                        } else if pos < src.len {
+                            pos += 1
+                            col += 1
+                        }
+                        if pos < src.len and src[pos] == b'\'' {
+                            pos += 1
+                            col += 1
+                        }
+                    } else if c == b'\n' {
+                        pos += 1
+                        line += 1
+                        col = 1
+                    } else {
+                        pos += 1
+                        col += 1
+                    }
+                }
+            }
+            if not closed {
+                diag_error(inout diag, file_name, tline, tcol, "unterminated format string literal")
+            }
+            tokvec_push(inout out, Token {
+                kind: TK_FSTRING(), line: tline, col: tcol, file_id: file_id,
+                start: i32(start), len: i32(pos - start), int_val: 0,
+            })
+            continue
+        }
 
         // Byte literal b'x'
         if ch == b'b' and pos + 1 < src.len and src[pos + 1] == b'\'' {

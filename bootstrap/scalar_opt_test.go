@@ -338,7 +338,7 @@ func TestStage1RotatesAndBitops(t *testing.T) {
 		wantRot32 ^= bits.RotateLeft32(x32, -int(k)) * 3
 	}
 
-	src := fmt.Sprintf(`import std.core.math
+	src := fmt.Sprintf(`import std.core.math { * }
 
 fn rotl64_v(x: u64, k: u64) -> u64 { return (x << k) | (x >> (64 - k)) }
 fn rotr64_v(x: u64, k: u64) -> u64 { return (x >> k) | (x << (64 - k)) }

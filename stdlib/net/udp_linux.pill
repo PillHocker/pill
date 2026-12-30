@@ -1,0 +1,111 @@
+// stdlib/net/udp_linux.pill — Zero-libc Linux IPv4/IPv6 UDP sockets with read timeouts (Linux x86-64)
+// Automatically selected for `import std.net.udp` when building with --target=linux.
+
+import std.net.tcp { * }
+
+extern "C" fn socket(domain: i32, sock_type: i32, proto: i32) -> i32
+extern "C" fn setsockopt(fd: i32, level: i32, optname: i32, optval: *u8, optlen: u32) -> i32
+extern "C" fn bind(fd: i32, addr: *u8, addrlen: u32) -> i32
+extern "C" fn getsockname(fd: i32, addr: *mut u8, addrlen: *mut u32) -> i32
+extern "C" fn sendto(fd: i32, buf: *u8, len: usize, flags: i32, addr: *u8, addrlen: u32) -> i64
+extern "C" fn recvfrom(fd: i32, buf: *mut u8, len: usize, flags: i32, addr: *mut u8, addrlen: *mut u32) -> i64
+extern "C" fn close(fd: i32) -> i32
+
+struct UdpTimeVal {
+    tv_sec: i64,
+    tv_usec: i64,
+}
+
+pub fn udp_bind_ipv4(ip_be: u32, port: u16, out_port: inout u16) -> i64 {
+    unsafe {
+        let fd = socket(2, 2, 17)
+        if fd < 0 { return i64(fd) }
+        var sa = SockAddrIn { family: 2, port_be: net_htons(port), addr_be: ip_be, zero: 0 }
+        if bind(fd, (&sa) as *u8, 16) < 0 {
+            close(fd)
+            return -1
+        }
+        var bound = SockAddrIn { family: 0, port_be: 0, addr_be: 0, zero: 0 }
+        var blen: u32 = 16
+        if getsockname(fd, (&bound) as *mut u8, &blen) < 0 {
+            close(fd)
+            return -1
+        }
+        out_port = net_htons(bound.port_be)
+        return i64(fd)
+    }
+}
+
+pub fn udp_bind_ipv6(addr: [u8; 16], port: u16, out_port: inout u16) -> i64 {
+    unsafe {
+        let fd = socket(10, 2, 17)
+        if fd < 0 { return i64(fd) }
+        var one: i32 = 1
+        let _v6 = setsockopt(fd, 41, 26, (&one) as *u8, 4)
+        var sa = SockAddrIn6 { family: 10, port_be: net_htons(port), flowinfo: 0, addr: addr, scope_id: 0 }
+        if bind(fd, (&sa) as *u8, 28) < 0 {
+            close(fd)
+            return -1
+        }
+        var bound = SockAddrIn6 { family: 0, port_be: 0, flowinfo: 0, addr: [0; 16], scope_id: 0 }
+        var blen: u32 = 28
+        if getsockname(fd, (&bound) as *mut u8, &blen) < 0 {
+            close(fd)
+            return -1
+        }
+        out_port = net_htons(bound.port_be)
+        return i64(fd)
+    }
+}
+
+pub fn udp_set_read_timeout_ms(fd: i64, ms: u64) -> bool {
+    var tv = UdpTimeVal {
+        tv_sec: i64(ms / 1000),
+        tv_usec: i64((ms % 1000) * 1000),
+    }
+    return unsafe { setsockopt(i32(fd), 1, 20, (&tv) as *u8, 16) } == 0
+}
+
+pub fn udp_send_to_ipv4(fd: i64, ip_be: u32, port: u16, data: [u8]) -> i64 {
+    unsafe {
+        var sa = SockAddrIn { family: 2, port_be: net_htons(port), addr_be: ip_be, zero: 0 }
+        return sendto(i32(fd), data.ptr, data.len, 0, (&sa) as *u8, 16)
+    }
+}
+
+pub fn udp_recv_from_ipv4(fd: i64, buf: *mut u8, cap: usize, out_ip: inout u32, out_port: inout u16) -> i64 {
+    unsafe {
+        var from = SockAddrIn { family: 0, port_be: 0, addr_be: 0, zero: 0 }
+        var flen: u32 = 16
+        let n = recvfrom(i32(fd), buf, cap, 0, (&from) as *mut u8, &flen)
+        if n >= 0 {
+            out_ip = from.addr_be
+            out_port = net_htons(from.port_be)
+        }
+        return n
+    }
+}
+
+pub fn udp_send_to_ipv6(fd: i64, addr: [u8; 16], port: u16, data: [u8]) -> i64 {
+    unsafe {
+        var sa = SockAddrIn6 { family: 10, port_be: net_htons(port), flowinfo: 0, addr: addr, scope_id: 0 }
+        return sendto(i32(fd), data.ptr, data.len, 0, (&sa) as *u8, 28)
+    }
+}
+
+pub fn udp_recv_from_ipv6(fd: i64, buf: *mut u8, cap: usize, out_addr: inout [u8; 16], out_port: inout u16) -> i64 {
+    unsafe {
+        var from = SockAddrIn6 { family: 0, port_be: 0, flowinfo: 0, addr: [0; 16], scope_id: 0 }
+        var flen: u32 = 28
+        let n = recvfrom(i32(fd), buf, cap, 0, (&from) as *mut u8, &flen)
+        if n >= 0 {
+            out_addr = from.addr
+            out_port = net_htons(from.port_be)
+        }
+        return n
+    }
+}
+
+pub fn udp_close(fd: i64) -> i32 {
+    return unsafe { close(i32(fd)) }
+}

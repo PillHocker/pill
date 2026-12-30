@@ -1,0 +1,274 @@
+// stdlib/set.pill — Cross-platform generic hash set `Set[T]`
+// Open addressing with tombstones, random per-set hash seed (from OS CSPRNG),
+// private backing arrays, overflow-safe growth, and RAII element Drop.
+
+import std.core.alloc { * }
+import std.core.os { * }
+
+fn set_raw_copy(dst: *mut u8, src: *u8, n: usize) {
+    // SAFETY: caller guarantees `dst` and `src` are non-overlapping and valid for `n` bytes.
+    unsafe {
+        var i: usize = 0
+        while i < n {
+            dst[i] = src[i]
+            i += 1
+        }
+    }
+}
+
+fn set_drop_at[T](p: *mut T, idx: usize) {
+    // SAFETY: caller guarantees `p[idx]` is initialized and will not be dropped again.
+    unsafe {
+        let addr = p as usize
+        let q = addr as *mut T
+        let _d: T = q[idx]
+    }
+}
+
+fn set_write_at[T](p: *mut T, idx: usize, val: sink T) {
+    // SAFETY: caller guarantees `idx < cap` and slot is free.
+    unsafe {
+        p[idx] = val
+    }
+}
+
+pea fn set_mix(h: u64, seed: u64) -> usize {
+    var x = h ^ seed
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB
+    x = x ^ (x >> 31)
+    return usize(x)
+}
+
+// state: 0 = empty, 1 = occupied, 2 = tombstone
+@unsafe_send
+@unsafe_sync
+pub struct Set[T] {
+    priv states: *mut u8,
+    priv keys: *mut T,
+    priv len: usize,
+    priv cap: usize,
+    priv seed: u64,
+}
+
+impl[T: Hash + Eq] Set[T] {
+    pub fn new() -> Set[T] {
+        return Self.with_seed(0, os_random_u64() | 1)
+    }
+
+    pub fn with_cap(cap: usize) -> Set[T] {
+        return Self.with_seed(cap, os_random_u64() | 1)
+    }
+
+    pub fn with_seed(init_cap: usize, seed: u64) -> Set[T] {
+        if init_cap == 0 {
+            return Self {
+                states: unsafe { 0 as *mut u8 },
+                keys: unsafe { 0 as *mut T },
+                len: 0,
+                cap: 0,
+                seed: seed | 1,
+            }
+        }
+        var ksz = @size_of(T); if ksz == 0 { ksz = 1 }
+        var kal = @align_of(T); if kal == 0 { kal = 1 }
+        if init_cap > 0x0200000000000000 {
+            os_panic("panic: Set allocation size overflow\n")
+        }
+        var c: usize = 16
+        while c < init_cap { c = c << 1 }
+        if c > (0x7FFFFFFFFFFFFFFF / ksz) {
+            os_panic("panic: Set allocation size overflow\n")
+        }
+        let st = pill_alloc_zeroed(c, 1)
+        let ks = pill_alloc_zeroed(c * ksz, kal)
+        if (st as usize) == 0 or (ks as usize) == 0 {
+            if (st as usize) != 0 { pill_alloc_free(st, c, 1) }
+            if (ks as usize) != 0 { pill_alloc_free(ks, c * ksz, kal) }
+            os_panic("panic: Set out of memory\n")
+        }
+        return Self {
+            states: st,
+            keys: unsafe { ks as *mut T },
+            len: 0,
+            cap: c,
+            seed: seed | 1,
+        }
+    }
+
+    pub fn len(self) -> usize { return self.len }
+    pub fn is_empty(self) -> bool { return self.len == 0 }
+    pub fn seed_val(self) -> u64 { return self.seed }
+
+    fn grow(inout self) {
+        let old_cap = self.cap
+        let old_st = self.states
+        let old_ks = self.keys
+        let seed = self.seed
+        var ksz = @size_of(T); if ksz == 0 { ksz = 1 }
+        var kal = @align_of(T); if kal == 0 { kal = 1 }
+        var ncap: usize = 16
+        if old_cap > 0 {
+            if old_cap > 0x0100000000000000 {
+                os_panic("panic: Set capacity overflow\n")
+            }
+            ncap = old_cap << 1
+        }
+        if ncap > (0x7FFFFFFFFFFFFFFF / ksz) {
+            os_panic("panic: Set allocation size overflow\n")
+        }
+        // SAFETY: raw byte copies rehash keys without invoking Drop on moved entries.
+        unsafe {
+            let nst = pill_alloc_zeroed(ncap, 1)
+            let nks = pill_alloc_zeroed(ncap * ksz, kal)
+            if (nst as usize) == 0 or (nks as usize) == 0 {
+                if (nst as usize) != 0 { pill_alloc_free(nst, ncap, 1) }
+                if (nks as usize) != 0 { pill_alloc_free(nks, ncap * ksz, kal) }
+                os_panic("panic: Set out of memory\n")
+            }
+            let mask = ncap - 1
+            var i: usize = 0
+            while i < old_cap {
+                if old_st[i] == 1 {
+                    var idx = set_mix(old_ks[i].hash(), seed) & mask
+                    while nst[idx] == 1 {
+                        idx = (idx + 1) & mask
+                    }
+                    nst[idx] = 1
+                    set_raw_copy(((nks as usize) + idx * ksz) as *mut u8, ((old_ks as usize) + i * ksz) as *u8, ksz)
+                }
+                i += 1
+            }
+            if (old_st as usize) != 0 and old_cap > 0 {
+                pill_alloc_free(old_st, old_cap, 1)
+                pill_alloc_free(old_ks as *mut u8, old_cap * ksz, kal)
+            }
+            self.states = nst
+            self.keys = nks as *mut T
+        }
+        self.cap = ncap
+    }
+
+    // Returns true if inserted (was not already present); false if already in set.
+    pub fn insert(inout self, val: sink T) -> bool {
+        if self.cap == 0 or (self.len + 1) * 10 >= self.cap * 7 {
+            self.grow()
+        }
+        let cap = self.cap
+        let seed = self.seed
+        let mask = cap - 1
+        var idx = set_mix(val.hash(), seed) & mask
+        var first_tomb: isize = -1
+        var target: usize = 0
+        var found_empty = false
+        var step: usize = 0
+        // SAFETY: `cap` is a non-zero power of two, so `idx` and `target` stay `< cap`.
+        unsafe {
+            while step < cap {
+                let st = self.states[idx]
+                if st == 0 {
+                    target = idx
+                    if first_tomb >= 0 { target = usize(first_tomb) }
+                    found_empty = true
+                    break
+                }
+                if st == 1 and self.keys[idx] == val {
+                    return false
+                }
+                if st == 2 and first_tomb < 0 {
+                    first_tomb = isize(idx)
+                }
+                idx = (idx + 1) & mask
+                step += 1
+            }
+            if found_empty {
+                self.states[target] = 1
+                set_write_at(self.keys, target, val)
+                self.len = self.len + 1
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fn contains(self, val: T) -> bool {
+        if self.cap == 0 or self.len == 0 { return false }
+        let mask = self.cap - 1
+        var idx = set_mix(val.hash(), self.seed) & mask
+        var step: usize = 0
+        unsafe {
+            while step < self.cap {
+                let st = self.states[idx]
+                if st == 0 { return false }
+                if st == 1 and self.keys[idx] == val { return true }
+                idx = (idx + 1) & mask
+                step += 1
+            }
+        }
+        return false
+    }
+
+    pub fn remove(inout self, val: T) -> bool {
+        if self.cap == 0 or self.len == 0 { return false }
+        let cap = self.cap
+        let seed = self.seed
+        let mask = cap - 1
+        var idx = set_mix(val.hash(), seed) & mask
+        var step: usize = 0
+        unsafe {
+            while step < cap {
+                let st = self.states[idx]
+                if st == 0 { return false }
+                if st == 1 and self.keys[idx] == val {
+                    set_drop_at(self.keys, idx)
+                    self.states[idx] = 2
+                    self.len = self.len - 1
+                    return true
+                }
+                idx = (idx + 1) & mask
+                step += 1
+            }
+        }
+        return false
+    }
+
+    pub fn clear(inout self) {
+        let cap = self.cap
+        let st = self.states
+        let ks = self.keys
+        unsafe {
+            var i: usize = 0
+            while i < cap {
+                if st[i] == 1 {
+                    set_drop_at(ks, i)
+                }
+                st[i] = 0
+                i += 1
+            }
+        }
+        self.len = 0
+    }
+}
+
+impl[T] Drop for Set[T] {
+    fn drop(sink self) {
+        var ksz = @size_of(T); if ksz == 0 { ksz = 1 }
+        var kal = @align_of(T); if kal == 0 { kal = 1 }
+        let cap = self.cap
+        let st = self.states
+        let ks = self.keys
+        if cap > 0 and (st as usize) != 0 {
+            unsafe {
+                var i: usize = 0
+                while i < cap {
+                    if st[i] == 1 {
+                        set_drop_at(ks, i)
+                    }
+                    i += 1
+                }
+                pill_alloc_free(st, cap, 1)
+                pill_alloc_free(ks as *mut u8, cap * ksz, kal)
+            }
+        }
+    }
+}

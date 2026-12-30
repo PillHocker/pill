@@ -1,6 +1,9 @@
 // compiler/backend/dwarf.pill — Native DWARF v4 `.debug_line` encoder (zero external dependencies)
 // Maps compiled machine-code PC offsets to source filenames and line numbers for gdb/lldb/readelf/perf.
 
+
+import support.core { * }
+
 fn dwarf_put_uleb128(b: inout ByteBuf, val: u64) {
     var v = val
     while true {

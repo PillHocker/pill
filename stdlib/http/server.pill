@@ -1,0 +1,210 @@
+// stdlib/http/server.pill — Multi-threaded HTTP/1.1 server with keep-alive, chunked bodies,
+// header/body limits (400/413/431), slow-client timeouts, IPv4/IPv6 loopback, and clean shutdown.
+
+import std.core.os { * }
+import std.http.http { * }
+import std.net.tcp { * }
+import std.sync.atomic { * }
+import std.sync.mutex { * }
+import std.thread { * }
+import std.vec { * }
+
+pub struct HttpServerConfig {
+    pub max_header_bytes: usize,
+    pub max_body_bytes: usize,
+    pub max_headers: usize,
+    pub read_timeout_ms: u64,
+    pub write_timeout_ms: u64,
+    pub keepalive_timeout_ms: u64,
+    pub max_requests_per_conn: usize,
+    pub workers: usize,
+}
+
+impl HttpServerConfig {
+    pub pea fn default() -> HttpServerConfig {
+        return Self {
+            max_header_bytes: 16384,
+            max_body_bytes: 1048576,
+            max_headers: 64,
+            read_timeout_ms: 5000,
+            write_timeout_ms: 5000,
+            keepalive_timeout_ms: 15000,
+            max_requests_per_conn: 1000,
+            workers: 4,
+        }
+    }
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct HttpServer {
+    priv listen_fd: i64,
+    priv bound_port: u16,
+    priv cfg: HttpServerConfig,
+    priv stop_flag: SharedAtomicI64,
+    priv conn_count: SharedAtomicI64,
+    priv req_count: SharedAtomicI64,
+}
+
+fn srv_send_simple_err(fd: i64, code: i32, reason: [u8], msg: [u8]) {
+    let bytes = http_format_response_ex(code, reason, "text/plain", msg, false, false)
+    let sl = bytes.as_slice()
+    let _w = unsafe { tcp_write_all_fd(fd, sl.ptr, sl.len) }
+}
+
+fn srv_serve_conn(
+    cfd: i64,
+    cfg: HttpServerConfig,
+    stop_flag: let SharedAtomicI64,
+    req_count: let SharedAtomicI64,
+    handler: fn(let HttpRequestOwned) -> HttpResponseOwned / sync,
+) {
+    let _wt = tcp_set_write_timeout_ms(cfd, cfg.write_timeout_ms)
+    var leftover = Vec[u8].with_cap(4096)
+    var served: usize = 0
+    while served < cfg.max_requests_per_conn {
+        if stop_flag.load(ORDER_ACQUIRE()) != 0 {
+            break
+        }
+        var tmo = cfg.read_timeout_ms
+        if served > 0 { tmo = cfg.keepalive_timeout_ms }
+        let deadline = os_monotonic_ns() + tmo * 1000000
+        let req = http_read_request_from_fd(
+            cfd,
+            inout leftover,
+            cfg.max_header_bytes,
+            cfg.max_body_bytes,
+            cfg.max_headers,
+            deadline,
+        )
+        if not req.ok {
+            if req.status_err == 431 {
+                srv_send_simple_err(cfd, 431, "Request Header Fields Too Large", "headers too large\n")
+            } else if req.status_err == 413 {
+                srv_send_simple_err(cfd, 413, "Payload Too Large", "payload too large\n")
+            } else if req.status_err == 400 {
+                srv_send_simple_err(cfd, 400, "Bad Request", "bad request\n")
+            }
+            break
+        }
+        let _rc = req_count.fetch_add(1, ORDER_RELAXED())
+        let resp = handler(req)
+        var keep = req.keep_alive and stop_flag.load(ORDER_ACQUIRE()) == 0
+        if served + 1 >= cfg.max_requests_per_conn {
+            keep = false
+        }
+        let raw_resp = http_format_response_ex(
+            resp.status,
+            resp.reason.as_bytes(),
+            resp.content_type.as_bytes(),
+            resp.body.as_slice(),
+            keep,
+            resp.chunked,
+        )
+        let rsl = raw_resp.as_slice()
+        let w = unsafe { tcp_write_all_fd(cfd, rsl.ptr, rsl.len) }
+        if w < 0 or not keep {
+            break
+        }
+        served += 1
+    }
+    let _c = tcp_close_fd(cfd)
+}
+
+impl HttpServer {
+    pub fn bind_loopback(port: u16, cfg: HttpServerConfig) -> HttpServer {
+        var bp = port
+        var fd: i64 = -1
+        if port == 0 {
+            fd = tcp_listen_ipv4_ephemeral(net_ipv4(127, 0, 0, 1), 128, inout bp)
+        } else {
+            fd = i64(tcp_listen_ipv4(net_ipv4(127, 0, 0, 1), port, 128))
+        }
+        return Self {
+            listen_fd: fd,
+            bound_port: bp,
+            cfg: cfg,
+            stop_flag: SharedAtomicI64.new(0),
+            conn_count: SharedAtomicI64.new(0),
+            req_count: SharedAtomicI64.new(0),
+        }
+    }
+
+    pub fn bind_loopback_v6(port: u16, cfg: HttpServerConfig) -> HttpServer {
+        var bp = port
+        let fd = tcp_listen_ipv6(net_ipv6_loopback(), port, 128, inout bp)
+        return Self {
+            listen_fd: fd,
+            bound_port: bp,
+            cfg: cfg,
+            stop_flag: SharedAtomicI64.new(0),
+            conn_count: SharedAtomicI64.new(0),
+            req_count: SharedAtomicI64.new(0),
+        }
+    }
+
+    pub fn share(self) -> HttpServer {
+        return Self {
+            listen_fd: self.listen_fd,
+            bound_port: self.bound_port,
+            cfg: self.cfg,
+            stop_flag: self.stop_flag.share(),
+            conn_count: self.conn_count.share(),
+            req_count: self.req_count.share(),
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        return self.listen_fd >= 0
+    }
+
+    pub fn port(self) -> u16 {
+        return self.bound_port
+    }
+
+    pub fn connections_served(self) -> i64 {
+        return self.conn_count.load(ORDER_ACQUIRE())
+    }
+
+    pub fn requests_served(self) -> i64 {
+        return self.req_count.load(ORDER_ACQUIRE())
+    }
+
+    pub fn request_shutdown(self) {
+        self.stop_flag.store(1, ORDER_RELEASE())
+    }
+
+    pub fn serve(self, handler: fn(let HttpRequestOwned) -> HttpResponseOwned / sync) {
+        if self.listen_fd < 0 { return }
+        let lfd = self.listen_fd
+        let cfg = self.cfg
+        var nw = cfg.workers
+        if nw == 0 { nw = 1 }
+        let stop_f = self.stop_flag.share()
+        let conn_c = self.conn_count.share()
+        let req_c = self.req_count.share()
+
+        let _nb = tcp_set_nonblocking(lfd, true)
+        // Fixed worker pool using scoped threads guarantees every in-flight connection drains before serve() returns.
+        scope(|s: sink Scope| {
+            var wi: usize = 0
+            while wi < nw {
+                s.spawn(|| {
+                    while stop_f.load(ORDER_ACQUIRE()) == 0 {
+                        let cfd = tcp_accept_timeout_ms(lfd, 25)
+                        if cfd == -2 { continue }
+                        if cfd < 0 {
+                            if stop_f.load(ORDER_ACQUIRE()) != 0 { break }
+                            continue
+                        }
+                        let _nb_c = tcp_set_nonblocking(cfd, false)
+                        let _cc = conn_c.fetch_add(1, ORDER_RELAXED())
+                        srv_serve_conn(cfd, cfg, stop_f, req_c, handler)
+                    }
+                })
+                wi += 1
+            }
+        })
+        let _lc = tcp_close_fd(lfd)
+    }
+}

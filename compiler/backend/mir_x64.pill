@@ -1,21 +1,38 @@
 // compiler/backend/mir_x64.pill — Full-parity optimizing SSA MIR -> x86-64 native backend
 // Features:
 //   - Scalar alloca promotion (mem2reg) into GPRs & XMMs + direct stack slots
-//   - Dual-class loop-weighted linear-scan register allocation (GPRs + XMM2..XMM15, Windows 128-bit
-//     callee-saved XMM6..XMM15, typed spill-slot reuse, .rdata float constant pool & sign masks)
+//   - Dual-class loop-weighted linear-scan register allocation (GPRs + XMM2..XMM15/YMM2..YMM15, Windows
+//     128-bit callee-saved XMM6..XMM15, YMM volatile-across-call safety, 3-address VFMA coalescing,
+//     direct home-register promotion for incoming volatile params, leaf R10/R11 overflow, frame-pointer
+//     omission reusing RBP as a callee-saved GPR, typed spill-slot reuse, .rdata float constant pool & sign masks)
 //   - Native Windows x64 & Linux SysV float ABI (xmm0..xmm3 by slot / xmm0..xmm7 by count, mixed & >8 stack args,
 //     extern calls, effect handlers) + direct XMM ALU, SIB loads/stores, sqrt, and NaN-safe comparisons
-//   - Block layout: side blocks behind `x == const` tests move out of line
+//   - Block layout: side blocks behind `x == const` tests move out of line; early-exit shrink-wrapping
+//     for `param <cmp> const` and `param <cmp> param` guard clauses
 //   - Loop rotation: small loop-header tests are re-emitted at the back edge; loop bodies are 32-byte aligned
 //   - On-demand constant propagation, immediate/shift ALU folding, strength reduction
 //   - Constant div/mod via shift+sign-fix (pow2) and Hacker's Delight magic multiply (32/64-bit, signed/unsigned)
 //   - Rotate lowering (`rol`/`ror`), hardware bit-count intrinsics (`popcnt`/`lzcnt`/`tzcnt`)
-//   - Shared dominator-tree loop analysis (`compiler/mir/loops.pill`), GVN, LICM, and IV strength reduction
-//   - Intra-block peepholes: RMW on promoted GPRs, fused `test reg, imm`, fused cmp+br_cond, branchless `cmov`,
-//     fallthrough skip, scaled `[base + idx*scale + disp]` load/store & 4-way SIB compare-and-branch
+//   - Shared dominator-tree loop analysis (`compiler/mir/loops.pill`), SROA, dominator-tree BCE, GVN, LICM, and IV strength reduction
+//   - Intra-block peepholes: RMW on promoted GPRs, fused `test reg, imm`, fused `bt` bit-tests,
+//     BMI1 (`andn`, `blsi`, `blsr`), `test r, r`, fused cmp+br_cond, branchless `cmov`, fallthrough skip,
+//     scaled `[base + idx*scale + disp]` load/store, 4-way SIB compare-and-branch, SIB `lea` reuse,
+//     `val_zext_sz` shift-cast elision, dead `use_cnt == 0` spill elimination, `mir_opt_bitmasks`, `mir_opt_branches`
 //   - Microsoft x64 ABI (sret, inout/agg ptrs, >4 stack args, XMM float C ABI, 16-byte align, __chkstk)
 //   - Dynamic multi-DLL PE32+ imports via pe_write_exe_dyn (zero external tools)
 //   - Scalar f32 / f64 SSE/VEX arithmetic, comparisons & casts + 256-bit AVX2 / FMA3 SIMD
+
+
+import backend.dwarf { * }
+import backend.elf { * }
+import backend.pe { * }
+import backend.x64 { * }
+import frontend.ast { * }
+import frontend.token { * }
+import mir.ir { * }
+import mir.loops { * }
+import sema.types { * }
+import support.core { * }
 
 fn mx_arg_reg(slot: i32) -> i32 {
     if slot == 0 { return REG_RCX() }
@@ -292,14 +309,14 @@ fn mx_find_fn_lbl(env: let TypeEnv, lbls: let IntPool, name: [u8]) -> i32 {
 
 // .rdata deduplicated pool for f64/f32 constants and 16-byte negate sign masks
 struct MxConstPool {
-    f64_bits: *mut u64,
-    f64_offs: IntPool,
-    f64_cap: usize,
-    f32_bits: *mut u32,
-    f32_offs: IntPool,
-    f32_cap: usize,
-    neg_f64_off: i32,
-    neg_f32_off: i32,
+    pub f64_bits: *mut u64,
+    pub f64_offs: IntPool,
+    pub f64_cap: usize,
+    pub f32_bits: *mut u32,
+    pub f32_offs: IntPool,
+    pub f32_cap: usize,
+    pub neg_f64_off: i32,
+    pub neg_f32_off: i32,
 }
 
 fn mx_cp_new() -> MxConstPool {
@@ -410,34 +427,38 @@ fn mx_inst_val_class(ins: let MirInst) -> u8 {
 
 // Per-function analysis & allocation state (owned inside mx_emit_func)
 struct MxFnAlloc {
-    val_reg: IntPool,       // GPR (if val_class==0) or XMM 2..15 (if val_class!=0) for SSA value, or -1
-    val_class: *mut u8,     // 0 = GPR, 1 = XMM f32, 2 = XMM f64
-    val_slot: IntPool,      // reusable typed spill slot index, or -1 (-2 if rax/xmm0-only)
-    val_off: IntPool,       // [rbp - val_off] byte offset for spilled value
-    used_regs: IntPool,     // callee-saved GPRs to push/pop in prologue/epilogue
-    used_xmms: IntPool,     // Windows callee-saved XMMs (6..15) to save/restore (128-bit)
-    use_cnt: IntPool,       // total live use count per SSA value
-    is_const: *mut u8,      // 1 if materialized on demand (int imm or float .rdata/vxorps)
-    const_val: *mut u64,    // constant payload (raw bits for floats)
-    val_zext_sz: *mut u8,   // 1/2/4 if value is already zero-extended to 64 bits (e.g. unsigned narrow load)
-    promo_kind: *mut u8,    // 0 = normal, 1 = GPR, 2 = stack slot, 3 = XMM (f32/f64)
-    promo_reg: IntPool,     // GPR for promo_kind == 1, or -1
-    promo_xmm: IntPool,     // XMM reg (2..15) for promo_kind == 3, or -1
-    promo_off: IntPool,     // [rbp - promo_off] for promo_kind == 2
-    promo_sz: IntPool,      // byte width of promoted scalar alloca
-    promo_sig: *mut u8,     // 1 if signed
-    param_is_flt: IntPool,  // per incoming arg slot: 0=GPR, 1=f32, 2=f64
-    param_reg: IntPool,     // per incoming arg slot: reg index or -1 if stack
-    param_off: IntPool,     // per incoming arg slot: [rbp + param_off] if stack
-    num_spill: i32,         // GPR spill slots
-    num_xmm_spill: i32,     // XMM float spill slots
-    num_promo_stack: i32,
-    num_params: i32,        // incoming argument slots
-    num_fparams: i32,       // incoming float argument slots
-    has_stack_params: bool,
-    has_avx2_inst: bool,
-    has_vec_inst: bool,
-    is_linux: bool,
+    pub val_reg: IntPool,       // GPR (if val_class==0) or XMM 2..15 (if val_class!=0) for SSA value, or -1
+    pub val_class: *mut u8,     // 0 = GPR, 1 = XMM f32, 2 = XMM f64
+    pub val_slot: IntPool,      // reusable typed spill slot index, or -1 (-2 if rax/xmm0-only)
+    pub val_off: IntPool,       // [rbp - val_off] byte offset for spilled value
+    pub used_regs: IntPool,     // callee-saved GPRs to push/pop in prologue/epilogue
+    pub used_xmms: IntPool,     // Windows callee-saved XMMs (6..15) to save/restore (128-bit)
+    pub use_cnt: IntPool,       // total live use count per SSA value
+    pub is_const: *mut u8,      // 1 if materialized on demand (int imm or float .rdata/vxorps)
+    pub const_val: *mut u64,    // constant payload (raw bits for floats)
+    pub val_zext_sz: *mut u8,   // 1/2/4 if value is already zero-extended to 64 bits (e.g. unsigned narrow load)
+    pub promo_kind: *mut u8,    // 0 = normal, 1 = GPR, 2 = stack slot, 3 = XMM (f32/f64)
+    pub promo_reg: IntPool,     // GPR for promo_kind == 1, or -1
+    pub promo_xmm: IntPool,     // XMM reg (2..15) for promo_kind == 3, or -1
+    pub promo_off: IntPool,     // [rbp - promo_off] for promo_kind == 2
+    pub promo_sz: IntPool,      // byte width of promoted scalar alloca
+    pub promo_sig: *mut u8,     // 1 if signed
+    pub param_is_flt: IntPool,  // per incoming arg slot: 0=GPR, 1=f32, 2=f64
+    pub param_reg: IntPool,     // per incoming arg slot: reg index or -1 if stack
+    pub param_off: IntPool,     // per incoming arg slot: [rbp + param_off] if stack
+    pub param_direct_promo: IntPool, // per SSA value: promo_kind==2 alloca dst if single-use reg param stores straight there, else -1
+    pub num_spill: i32,         // GPR spill slots
+    pub num_xmm_spill: i32,     // XMM float spill slots
+    pub num_promo_stack: i32,
+    pub num_params: i32,        // incoming argument slots
+    pub num_fparams: i32,       // incoming float argument slots
+    pub has_stack_params: bool,
+    pub has_avx2_inst: bool,
+    pub has_vec_inst: bool,
+    pub uses_r10: bool,
+    pub uses_r11: bool,
+    pub uses_rbp: bool,
+    pub is_linux: bool,
 }
 
 fn mx_mark_escape(promo_cand: *mut u8, nv: usize, v: i32) {
@@ -497,6 +518,10 @@ fn mx_pick_reg(reg_end: let IntPool, p: i32, lo: i32, total_callee: i32, num_cal
 }
 
 fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool) -> MxFnAlloc {
+    return mx_analyze_fn_ex(m, env, fn_id, is_linux, false)
+}
+
+fn mx_analyze_fn_ex(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool, allow_rbp: bool) -> MxFnAlloc {
     unsafe {
         let fe = m.funcs[usize(fn_id)]
         let nv = usize(fe.next_val)
@@ -520,6 +545,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             param_is_flt: intpool_new(16),
             param_reg: intpool_new(16),
             param_off: intpool_new(16),
+            param_direct_promo: intpool_new(nv + 1),
             num_spill: 0,
             num_xmm_spill: 0,
             num_promo_stack: 0,
@@ -528,6 +554,9 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             has_stack_params: false,
             has_avx2_inst: false,
             has_vec_inst: false,
+            uses_r10: false,
+            uses_r11: false,
+            uses_rbp: false,
             is_linux: is_linux,
         }
         if nv == 0 {
@@ -543,6 +572,9 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
         var promo_weight = intpool_new(nv + 1)
         var is_alloca_float = mem_alloc(nv + 1)
         let is_fconst_def = mem_alloc(nv + 1)
+        let was_be_extended = mem_alloc(nv + 1)
+        var has_mem_copy_zero = false
+        var has_div_mod = false
 
         var i: usize = 0
         while i < nv {
@@ -554,6 +586,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             intpool_push(inout fa.promo_xmm, -1)
             intpool_push(inout fa.promo_off, 0)
             intpool_push(inout fa.promo_sz, 0)
+            intpool_push(inout fa.param_direct_promo, -1)
             intpool_push(inout def_pos, -1)
             intpool_push(inout end_pos, -1)
             intpool_push(inout bannable, 0)
@@ -568,6 +601,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             promo_access_seen[i] = 0
             is_alloca_float[i] = 0
             is_fconst_def[i] = 0
+            was_be_extended[i] = 0
             i += 1
         }
 
@@ -712,6 +746,12 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                     if mir_is_vec_op(op) {
                         fa.has_vec_inst = true
                     }
+                    if op == MOP_MEMCOPY() or op == MOP_MEMZERO() {
+                        has_mem_copy_zero = true
+                    }
+                    if (op == MOP_DIV() or op == MOP_MOD()) and not mx_is_float(ins.ty_id) and not mx_is_float(ins.c) {
+                        has_div_mod = true
+                    }
                     if op == MOP_LOAD() {
                         let pa = ins.a
                         if ins.dst >= 0 and usize(ins.dst) < nv and not mx_is_float(ins.ty_id) and not mir_is_vec_tid(ins.ty_id) {
@@ -763,6 +803,19 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                         if op == MOP_RET() and ins.c == 1 {
                             mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, ins.b, pos, w)
                             mx_mark_escape(promo_cand, nv, ins.b)
+                        }
+                    } else if mir_is_atomic_op(op) {
+                        if op != MOP_FENCE() {
+                            mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, ins.a, pos, w)
+                            mx_mark_escape(promo_cand, nv, ins.a)
+                        }
+                        if op == MOP_ATOMIC_STORE() or op == MOP_ATOMIC_XADD() or op == MOP_ATOMIC_XCHG() or op == MOP_ATOMIC_CMPXCHG() {
+                            mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, ins.b, pos, w)
+                            mx_mark_escape(promo_cand, nv, ins.b)
+                        }
+                        if op == MOP_ATOMIC_CMPXCHG() {
+                            mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, ins.c, pos, w)
+                            mx_mark_escape(promo_cand, nv, ins.c)
                         }
                     } else if op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) {
                         mx_record_use(inout def_pos, inout end_pos, inout bannable, inout fa.use_cnt, inout val_weight, nv, ins.a, pos, w)
@@ -851,6 +904,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                         let vi = usize(ext_vals.ptr[evi])
                         if def_pos.ptr[vi] < lstart and end_pos.ptr[vi] >= lstart and bpos > end_pos.ptr[vi] {
                             end_pos.ptr[vi] = bpos
+                            was_be_extended[vi] = 1
                             changed = true
                         }
                         evi += 1
@@ -899,6 +953,12 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             intpool_push(inout fa.param_off, 0)
             pi_k += 1
         }
+        let param_used = mem_alloc(usize(num_params) + 1)
+        pi_k = 0
+        while pi_k < num_params {
+            param_used[usize(pi_k)] = 0
+            pi_k += 1
+        }
         oi = 0
         while oi < rpo.len {
             var ccur = m.blocks[usize(fe.blocks_start + rpo.ptr[oi])].insts_start
@@ -908,6 +968,9 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                 if cins.dead == 0 and cins.op == MOP_BLOCK_PARAM() and cins.a >= 0 and cins.a < num_params {
                     if cins.ty_id == TID_F32() { fa.param_is_flt.ptr[usize(cins.a)] = 1 }
                     else if cins.ty_id == TID_F64() { fa.param_is_flt.ptr[usize(cins.a)] = 2 }
+                    if cins.dst >= 0 and usize(cins.dst) < nv and fa.use_cnt.ptr[usize(cins.dst)] > 0 {
+                        param_used[usize(cins.a)] = 1
+                    }
                 }
             }
             oi += 1
@@ -920,12 +983,13 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
         pi_k = 0
         while pi_k < num_params {
             let pflt = fa.param_is_flt.ptr[usize(pi_k)]
+            let pused = param_used[usize(pi_k)] != 0
             if pflt != 0 { fa.num_fparams += 1 }
             if is_linux {
                 if pflt != 0 {
                     if x_pidx < 8 {
                         fa.param_reg.ptr[usize(pi_k)] = x_pidx
-                        incoming_xmm_mask = incoming_xmm_mask | (u32(1) << u32(x_pidx))
+                        if pused { incoming_xmm_mask = incoming_xmm_mask | (u32(1) << u32(x_pidx)) }
                     } else {
                         fa.param_off.ptr[usize(pi_k)] = 0x10 + s_pidx * 8
                         fa.has_stack_params = true
@@ -936,7 +1000,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                     if g_pidx < 6 {
                         let gr = mx_arg_reg_ex(g_pidx, true)
                         fa.param_reg.ptr[usize(pi_k)] = gr
-                        incoming_gpr_mask = incoming_gpr_mask | (u32(1) << u32(gr))
+                        if pused { incoming_gpr_mask = incoming_gpr_mask | (u32(1) << u32(gr)) }
                     } else {
                         fa.param_off.ptr[usize(pi_k)] = 0x10 + s_pidx * 8
                         fa.has_stack_params = true
@@ -948,11 +1012,11 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                 if pi_k < 4 {
                     if pflt != 0 {
                         fa.param_reg.ptr[usize(pi_k)] = pi_k
-                        incoming_xmm_mask = incoming_xmm_mask | (u32(1) << u32(pi_k))
+                        if pused { incoming_xmm_mask = incoming_xmm_mask | (u32(1) << u32(pi_k)) }
                     } else {
                         let gr = mx_arg_reg(pi_k)
                         fa.param_reg.ptr[usize(pi_k)] = gr
-                        incoming_gpr_mask = incoming_gpr_mask | (u32(1) << u32(gr))
+                        if pused { incoming_gpr_mask = incoming_gpr_mask | (u32(1) << u32(gr)) }
                     }
                 } else {
                     fa.param_off.ptr[usize(pi_k)] = 0x30 + (pi_k - 4) * 8
@@ -961,17 +1025,19 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             }
             pi_k += 1
         }
+        mem_free(param_used)
+
+        var entry_has_pred = false
+        var ebp_i: usize = 0
+        while ebp_i < be_bi_start.len {
+            if be_bi_start.ptr[ebp_i] == 0 { entry_has_pred = true; break }
+            ebp_i += 1
+        }
 
         // Single-store entry-block constant-alloca propagation (mem2reg for immutable 64-bit `let` constants).
         // Frees callee-saved GPRs and eliminates loop-header reloads (e.g. mask, n, cap, w, h, max_iter).
         if rpo.len > 0 {
             let entry_bi = rpo.ptr[0]
-            var entry_has_pred = false
-            var ebp_i: usize = 0
-            while ebp_i < be_bi_start.len {
-                if be_bi_start.ptr[ebp_i] == 0 { entry_has_pred = true; break }
-                ebp_i += 1
-            }
             if not entry_has_pred {
                 var a_scnt = intpool_new(nv + 1)
                 var a_sval = intpool_new(nv + 1)
@@ -1045,14 +1111,99 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             }
         }
 
+        // Propagate val_zext_sz across COPY, unsigned/widening CAST, AND-const, unsigned SHR, and narrow SHL.
+        var zsweep: i32 = 0
+        while zsweep < 2 {
+            oi = 0
+            while oi < rpo.len {
+                var zcur = m.blocks[usize(fe.blocks_start + rpo.ptr[oi])].insts_start
+                while zcur >= 0 {
+                    let zins = m.insts[usize(zcur)]
+                    zcur = zins.pad
+                    if zins.dead == 0 and zins.dst >= 0 and usize(zins.dst) < nv and fa.val_class[usize(zins.dst)] == 0 {
+                        let zd = usize(zins.dst)
+                        let zop = zins.op
+                        if zop == MOP_COPY() and zins.a >= 0 and usize(zins.a) < nv {
+                            let az = fa.val_zext_sz[usize(zins.a)]
+                            if az > 0 and (fa.val_zext_sz[zd] == 0 or az < fa.val_zext_sz[zd]) {
+                                fa.val_zext_sz[zd] = az
+                            }
+                        } else if zop == MOP_CAST() and zins.ty_id != TID_BOOL() and not mx_is_float(zins.ty_id) and not mx_is_float(zins.c) and zins.a >= 0 and usize(zins.a) < nv {
+                            let dsz = mx_ty_size(env, zins.ty_id)
+                            let dsig = mx_ty_signed(env, zins.ty_id)
+                            let az = fa.val_zext_sz[usize(zins.a)]
+                            let src_nn = zins.c == TID_BOOL() or not mx_ty_signed(env, zins.c)
+                            if not dsig and dsz > 0 and dsz < 8 {
+                                var nz: u8 = u8(dsz)
+                                if az > 0 and az < nz and src_nn { nz = az }
+                                if fa.val_zext_sz[zd] == 0 or nz < fa.val_zext_sz[zd] { fa.val_zext_sz[zd] = nz }
+                            } else if dsz == 8 and az > 0 and src_nn {
+                                if fa.val_zext_sz[zd] == 0 or az < fa.val_zext_sz[zd] { fa.val_zext_sz[zd] = az }
+                            }
+                        } else if zop == MOP_AND() and not mx_is_float(zins.ty_id) and zins.a >= 0 and zins.b >= 0 and usize(zins.a) < nv and usize(zins.b) < nv {
+                            var has_m = false
+                            var mv: u64 = 0
+                            if fa.is_const[usize(zins.b)] != 0 { has_m = true; mv = fa.const_val[usize(zins.b)] }
+                            else if fa.is_const[usize(zins.a)] != 0 { has_m = true; mv = fa.const_val[usize(zins.a)] }
+                            if has_m {
+                                var cz: u8 = 0
+                                if mv <= 0xFF { cz = 1 }
+                                else if mv <= 0xFFFF { cz = 2 }
+                                else if mv <= 0xFFFFFFFF { cz = 4 }
+                                if cz > 0 and (fa.val_zext_sz[zd] == 0 or cz < fa.val_zext_sz[zd]) {
+                                    fa.val_zext_sz[zd] = cz
+                                }
+                            }
+                        } else if zop == MOP_SHR() and not mx_is_float(zins.ty_id) and not mx_ty_signed(env, zins.ty_id) and zins.a >= 0 and zins.b >= 0 and usize(zins.a) < nv and usize(zins.b) < nv and fa.is_const[usize(zins.b)] != 0 {
+                            let az = i32(fa.val_zext_sz[usize(zins.a)])
+                            let k = fa.const_val[usize(zins.b)]
+                            if az > 0 and k < 64 {
+                                let top = az * 8 - i32(k)
+                                var nz: u8 = 0
+                                if top <= 8 { nz = 1 }
+                                else if top <= 16 { nz = 2 }
+                                else if top <= 32 { nz = 4 }
+                                if nz > 0 and (fa.val_zext_sz[zd] == 0 or nz < fa.val_zext_sz[zd]) {
+                                    fa.val_zext_sz[zd] = nz
+                                }
+                            }
+                        } else if zop == MOP_SHL() and not mx_is_float(zins.ty_id) and not mx_ty_signed(env, zins.ty_id) {
+                            let ssz = mx_ty_size(env, zins.ty_id)
+                            if ssz > 0 and ssz < 8 {
+                                var nz: u8 = u8(ssz)
+                                if zins.a >= 0 and zins.b >= 0 and usize(zins.a) < nv and usize(zins.b) < nv and fa.is_const[usize(zins.b)] != 0 {
+                                    let az = i32(fa.val_zext_sz[usize(zins.a)])
+                                    let k = fa.const_val[usize(zins.b)]
+                                    if az > 0 and k < 64 {
+                                        let top = az * 8 + i32(k)
+                                        if top <= 8 and nz > 1 { nz = 1 }
+                                        else if top <= 16 and nz > 2 { nz = 2 }
+                                        else if top <= 32 and nz > 4 { nz = 4 }
+                                    }
+                                }
+                                if fa.val_zext_sz[zd] == 0 or nz < fa.val_zext_sz[zd] { fa.val_zext_sz[zd] = nz }
+                            }
+                        }
+                    }
+                }
+                oi += 1
+            }
+            zsweep += 1
+        }
+
         // Allocatable GPRs: callee-saved ones, and volatile ones that do not carry an incoming argument.
         // Leaf functions use the volatile ones first, since those need no save and restore.
-        let total_callee = mx_max_callee_regs(is_linux)
+        let std_callee = mx_max_callee_regs(is_linux)
+        var total_callee = std_callee
+        if allow_rbp { total_callee += 1 }
         var regs = intpool_new(16)
         var rk: i32 = 0
-        while num_calls > 0 and rk < total_callee {
+        while num_calls > 0 and rk < std_callee {
             intpool_push(inout regs, mx_callee_reg_ex(rk, is_linux))
             rk += 1
+        }
+        if num_calls > 0 and allow_rbp {
+            intpool_push(inout regs, REG_RBP())
         }
         rk = 0
         while mx_volatile_reg(rk, is_linux) >= 0 {
@@ -1063,9 +1214,18 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             rk += 1
         }
         rk = 0
-        while num_calls == 0 and rk < total_callee {
+        while num_calls == 0 and rk < std_callee {
             intpool_push(inout regs, mx_callee_reg_ex(rk, is_linux))
             rk += 1
+        }
+        if num_calls == 0 and allow_rbp {
+            intpool_push(inout regs, REG_RBP())
+        }
+        if num_calls == 0 and not fa.has_avx2_inst and not has_mem_copy_zero {
+            intpool_push(inout regs, REG_R11())
+            if not has_div_mod {
+                intpool_push(inout regs, REG_R10())
+            }
         }
         let total_regs = i32(regs.len)
 
@@ -1073,10 +1233,12 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
         // Compute backedge-closed live intervals [p_lo, p_hi] for all promotable allocas.
         var p_lo = intpool_new(nv + 1)
         var p_hi = intpool_new(nv + 1)
+        var alloca_st_cnt = intpool_new(nv + 1)
         var pi_z: usize = 0
         while pi_z < nv {
             intpool_push(inout p_lo, -1)
             intpool_push(inout p_hi, -1)
+            intpool_push(inout alloca_st_cnt, 0)
             pi_z += 1
         }
         var ppos: i32 = 0
@@ -1089,6 +1251,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                 if pins.dead == 0 {
                     if (pins.op == MOP_LOAD() or pins.op == MOP_STORE()) and pins.a >= 0 and usize(pins.a) < nv {
                         let ua = usize(pins.a)
+                        if pins.op == MOP_STORE() { alloca_st_cnt.ptr[ua] += 1 }
                         if promo_cand[ua] != 0 and promo_access_seen[ua] != 0 and (bannable.ptr[ua] & 2) == 0 {
                             if p_lo.ptr[ua] < 0 { p_lo.ptr[ua] = ppos }
                             p_hi.ptr[ua] = ppos
@@ -1120,6 +1283,58 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             }
             i += 1
         }
+
+        // Direct home-register promotion for incoming volatile GPR params (R8/R9 on Windows, R8/R9/RSI/RDI on Linux).
+        // When an 8-byte promotable alloca receives a volatile reg param and never crosses a call, keep it in its arrival reg.
+        var home_claimed_mask: u32 = 0
+        if rpo.len > 0 and not entry_has_pred {
+            let e_head_h = m.blocks[usize(fe.blocks_start + rpo.ptr[0])].insts_start
+            var hcur = e_head_h
+            var hpos: i32 = 0
+            while hcur >= 0 {
+                let hins = m.insts[usize(hcur)]
+                hcur = hins.pad
+                if hins.dead != 0 { continue }
+                if hins.op == MOP_STORE() and hins.a >= 0 and hins.b >= 0 and usize(hins.a) < nv and usize(hins.b) < nv {
+                    let ua = usize(hins.a)
+                    let ub = usize(hins.b)
+                    if promo_cand[ua] != 0 and fa.promo_kind[ua] == 0 and promo_access_seen[ua] != 0 and is_alloca_float[ua] == 0 and fa.promo_sz.ptr[ua] == 8 and (bannable.ptr[ua] & 2) == 0 and p_lo.ptr[ua] >= 0 and fa.val_reg.ptr[ub] < 0 and (bannable.ptr[ub] & 2) == 0 {
+                        var b_slot: i32 = -1
+                        var bpcur = e_head_h
+                        while bpcur >= 0 {
+                            let bpi = m.insts[usize(bpcur)]
+                            bpcur = bpi.pad
+                            if bpi.dead == 0 and bpi.op == MOP_BLOCK_PARAM() and bpi.dst == hins.b {
+                                b_slot = bpi.a
+                                break
+                            }
+                        }
+                        if b_slot >= 0 and b_slot < num_params and fa.param_is_flt.ptr[usize(b_slot)] == 0 {
+                            let vr = fa.param_reg.ptr[usize(b_slot)]
+                            var is_vol_home = false
+                            var vk: i32 = 0
+                            while mx_volatile_reg(vk, is_linux) >= 0 {
+                                if mx_volatile_reg(vk, is_linux) == vr { is_vol_home = true; break }
+                                vk += 1
+                            }
+                            if is_vol_home and (home_claimed_mask & (u32(1) << u32(vr))) == 0 {
+                                let no_call_a = num_calls == 0 or calls_upto.ptr[usize(p_hi.ptr[ua])] == 0
+                                let no_call_b = num_calls == 0 or calls_upto.ptr[usize(end_pos.ptr[ub])] == 0
+                                let sound_wr = alloca_st_cnt.ptr[ua] == 1 or (end_pos.ptr[ub] == hpos and p_lo.ptr[ua] == hpos)
+                                if no_call_a and no_call_b and sound_wr {
+                                    fa.promo_kind[ua] = 1
+                                    fa.promo_reg.ptr[ua] = vr
+                                    fa.val_reg.ptr[ub] = vr
+                                    home_claimed_mask = home_claimed_mask | (u32(1) << u32(vr))
+                                }
+                            }
+                        }
+                    }
+                }
+                hpos += 1
+            }
+        }
+        mem_free(alloca_st_cnt.ptr as *mut u8)
 
         var num_pinned: i32 = 0
         var max_promo_regs: i32 = total_callee
@@ -1264,13 +1479,15 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             } else {
                 let b_lo = p_lo.ptr[usize(best_xv)]
                 let b_hi = p_hi.ptr[usize(best_xv)]
+                let is_ymm_promo = fa.promo_sz.ptr[usize(best_xv)] == 32
                 let p_crosses = num_calls > 0 and calls_upto.ptr[usize(b_hi)] > calls_upto.ptr[usize(b_lo)]
                 var reuse_xr: i32 = -1
                 var xk: i32 = 0
                 while xk < total_xmm_regs and reuse_xr < 0 {
                     if xmm_reg_end.ptr[usize(xk)] > pos {
                         let cand_xr = xmm_regs.ptr[usize(xk)]
-                        let is_cs_slot = not is_linux and cand_xr >= 6
+                        // Windows x64 saves only low 128 bits of XMM6..XMM15; upper YMM lanes are volatile across calls
+                        let is_cs_slot = not is_linux and cand_xr >= 6 and not is_ymm_promo
                         if not p_crosses or is_cs_slot {
                             var fits = true
                             var pi_p: usize = 0
@@ -1298,7 +1515,9 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                     // Keep at least 2 XMM regs free for SSA temporaries when total_xmm_regs >= 6
                     var max_xp = total_xmm_regs - 2
                     if max_xp < 2 { max_xp = total_xmm_regs }
-                    let slot = mx_pick_reg(xmm_reg_end, 0, 0, total_xmm_callee, num_calls, p_crosses)
+                    var eff_xcallee = total_xmm_callee
+                    if is_ymm_promo { eff_xcallee = 0 }
+                    let slot = mx_pick_reg(xmm_reg_end, 0, 0, eff_xcallee, num_calls, p_crosses)
                     if slot >= 0 and num_xmm_pinned < max_xp {
                         fa.promo_kind[usize(best_xv)] = 3
                         fa.promo_xmm.ptr[usize(best_xv)] = xmm_regs.ptr[usize(slot)]
@@ -1378,6 +1597,38 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             }
         }
 
+        // Direct param-to-stack-promo forwarding: skip double-spilling single-use reg params
+        // stored straight into a promo_kind==2 alloca in the entry block with no prior access to that alloca.
+        if rpo.len > 0 and not entry_has_pred and fa.num_promo_stack > 0 {
+            let e_head_d = m.blocks[usize(fe.blocks_start + rpo.ptr[0])].insts_start
+            var dcur = e_head_d
+            while dcur >= 0 {
+                let dins = m.insts[usize(dcur)]
+                dcur = dins.pad
+                if dins.dead == 0 and dins.op == MOP_STORE() and dins.a >= 0 and dins.b >= 0 and usize(dins.a) < nv and usize(dins.b) < nv {
+                    let ua = usize(dins.a)
+                    let ub = usize(dins.b)
+                    if fa.promo_kind[ua] == 2 and fa.promo_off.ptr[ua] > 0 and fa.promo_sz.ptr[ua] == 8 and fa.val_class[ub] == 0 and fa.use_cnt.ptr[ub] == 1 and fa.val_reg.ptr[ub] < 0 and fa.val_slot.ptr[ub] == -1 and bannable.ptr[ub] == 0 and end_pos.ptr[ub] >= 0 and calls_upto.ptr[usize(end_pos.ptr[ub])] == 0 {
+                        var b_slot: i32 = -1
+                        var prior_touch = false
+                        var sc = e_head_d
+                        while sc >= 0 and sc != dcur {
+                            let si = m.insts[usize(sc)]
+                            sc = si.pad
+                            if si.dead == 0 {
+                                if si.op == MOP_BLOCK_PARAM() and si.dst == dins.b { b_slot = si.a }
+                                if (si.op == MOP_LOAD() or si.op == MOP_STORE()) and si.a == dins.a { prior_touch = true }
+                            }
+                        }
+                        if b_slot >= 0 and b_slot < num_params and fa.param_is_flt.ptr[usize(b_slot)] == 0 and fa.param_reg.ptr[usize(b_slot)] >= 0 and not prior_touch {
+                            fa.param_direct_promo.ptr[ub] = dins.a
+                            fa.val_slot.ptr[ub] = -3
+                        }
+                    }
+                }
+            }
+        }
+
         // Zero-cost register alias forwarding for MOP_LOAD of promoted GPR (kind==1) and XMM (kind==3) allocas!
         // O(pos) reverse scan: track next_st_pos[tag] = smallest position > pp writing promoted register `tag`.
         if num_pinned > 0 or num_xmm_pinned > 0 {
@@ -1426,7 +1677,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                                 target_r = fa.promo_reg.ptr[usize(ins.a)]
                                 tag_r = target_r
                                 if crosses {
-                                    let is_cs = target_r == REG_RBX() or target_r == REG_R12() or target_r == REG_R13() or target_r == REG_R14() or target_r == REG_R15() or (not is_linux and (target_r == REG_RSI() or target_r == REG_RDI()))
+                                    let is_cs = target_r == REG_RBX() or target_r == REG_R12() or target_r == REG_R13() or target_r == REG_R14() or target_r == REG_R15() or (allow_rbp and target_r == REG_RBP()) or (not is_linux and (target_r == REG_RSI() or target_r == REG_RDI()))
                                     if not is_cs { reg_ok = false }
                                 }
                             } else {
@@ -1458,7 +1709,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                     let v = usize(ins.dst)
                     if fa.val_class[v] == 0 {
                         let is_rax_load = ins.op == MOP_LOAD() and not mx_is_float(ins.ty_id) and (ins.a < 0 or fa.promo_kind[usize(ins.a)] != 1)
-                        let in_rax = is_rax_load or ins.op == MOP_CALL() or mir_is_bitcount(ins.op) or (mir_is_binop(ins.op) and not mx_is_float(ins.ty_id) and not mx_is_float(ins.c))
+                        let in_rax = is_rax_load or ins.op == MOP_CALL() or ins.op == MOP_CAST() or ins.op == MOP_NEG() or ins.op == MOP_NOT() or mir_is_bitcount(ins.op) or (mir_is_binop(ins.op) and not mx_is_float(ins.ty_id) and not mx_is_float(ins.c))
                         if in_rax and bannable.ptr[v] == 0 and fa.is_const[v] == 0 and fa.val_reg.ptr[v] < 0 and mx_rax_only(m, ins.dst, rcur, fa) {
                             fa.val_slot.ptr[v] = -2
                         }
@@ -1503,7 +1754,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             rk = 0
             while mx_volatile_reg(rk, is_linux) >= 0 {
                 let vr = mx_volatile_reg(rk, is_linux)
-                if (incoming_gpr_mask & (u32(1) << u32(vr))) != 0 {
+                if (incoming_gpr_mask & (u32(1) << u32(vr))) != 0 and (home_claimed_mask & (u32(1) << u32(vr))) == 0 {
                     intpool_push(inout regs, vr)
                     intpool_push(inout reg_end, param_max_end)
                 }
@@ -1539,19 +1790,27 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             }
         }
 
-        // Assign remaining XMMs to hottest loop-live float SSA values (including hoisted float constants!)
-        var xpinning = total_xmm_regs > 0 and nv <= 512
+        // Assign remaining XMMs/YMMs to hottest multi-use float/vec SSA values (incl. hoisted broadcasts).
+        // Keep headroom for linear-scan temporaries so single-use inner-loop temps or cold 1-use splats don't evict hot work.
+        var x_pinned_count = num_xmm_pinned
+        var max_xpin = total_xmm_regs
+        if total_xmm_regs >= 6 { max_xpin = total_xmm_regs - 3 }
+        var xpinning = total_xmm_regs > 0 and nv <= 512 and x_pinned_count < max_xpin
         while xpinning {
             var best_v: i32 = -1
             var best_r: i32 = -1
             var best_w: i32 = 19
-            let free_across = mx_pick_reg(xmm_reg_end, 0, 0, total_xmm_callee, num_calls, true)
+            let free_across_x = mx_pick_reg(xmm_reg_end, 0, 0, total_xmm_callee, num_calls, true)
+            let free_across_y = mx_pick_reg(xmm_reg_end, 0, 0, 0, num_calls, true)
             let free_local = mx_pick_reg(xmm_reg_end, 0, 0, total_xmm_callee, num_calls, false)
             i = 0
             while i < nv {
-                if fa.val_class[i] != 0 and val_weight.ptr[i] > best_w and fa.val_reg.ptr[i] < 0 and fa.val_slot.ptr[i] == -1 and fa.promo_kind[i] == 0 and fa.is_const[i] == 0 and bannable.ptr[i] == 0 and def_pos.ptr[i] >= 0 and end_pos.ptr[i] > def_pos.ptr[i] {
+                if fa.val_class[i] != 0 and fa.use_cnt.ptr[i] >= 2 and val_weight.ptr[i] > best_w and fa.val_reg.ptr[i] < 0 and fa.val_slot.ptr[i] == -1 and fa.promo_kind[i] == 0 and fa.is_const[i] == 0 and bannable.ptr[i] == 0 and def_pos.ptr[i] >= 0 and end_pos.ptr[i] > def_pos.ptr[i] {
                     var r = free_local
-                    if calls_upto.ptr[usize(end_pos.ptr[i])] > calls_upto.ptr[usize(def_pos.ptr[i])] { r = free_across }
+                    if calls_upto.ptr[usize(end_pos.ptr[i])] > calls_upto.ptr[usize(def_pos.ptr[i])] {
+                        if fa.val_class[i] == 3 { r = free_across_y }
+                        else { r = free_across_x }
+                    }
                     if r >= 0 {
                         best_w = val_weight.ptr[i]
                         best_v = i32(i)
@@ -1565,6 +1824,8 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             } else {
                 fa.val_reg.ptr[usize(best_v)] = xmm_regs.ptr[usize(best_r)]
                 xmm_reg_end.ptr[usize(best_r)] = end_pos.ptr[usize(best_v)]
+                x_pinned_count += 1
+                if x_pinned_count >= max_xpin { xpinning = false }
             }
         }
 
@@ -1597,6 +1858,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                     if ins.dst >= 0 and usize(ins.dst) < nv {
                         let v = usize(ins.dst)
                         if ins.op == MOP_BLOCK_PARAM() and fa.use_cnt.ptr[v] == 0 { p += 1; continue }
+                        if fa.use_cnt.ptr[v] == 0 and (bannable.ptr[v] & 2) == 0 { p += 1; continue }
                         if def_pos.ptr[v] == p and fa.promo_kind[v] == 0 and fa.is_const[v] == 0 and fa.val_reg.ptr[v] < 0 and fa.val_slot.ptr[v] == -1 {
                             let ban = bannable.ptr[v]
                             let ev = end_pos.ptr[v]
@@ -1605,11 +1867,43 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                                 if allow_regs and ban == 0 and ev > p {
                                     var chosen: i32 = -1
                                     let crosses = calls_upto.ptr[usize(ev)] > calls_upto.ptr[usize(p)]
-                                    // Coalesce with dying LHS of 2-address integer binops (eliminates mov before sub/add/mul/and/or/xor)
+                                    // Coalesce with dying LHS (or commutative RHS, or unary/shift source) to eliminate register moves
                                     if (ins.op == MOP_ADD() or ins.op == MOP_SUB() or ins.op == MOP_MUL() or ins.op == MOP_AND() or ins.op == MOP_OR() or ins.op == MOP_XOR()) and ins.a >= 0 and usize(ins.a) < nv and end_pos.ptr[usize(ins.a)] == p and fa.val_reg.ptr[usize(ins.a)] >= 0 {
                                         let ar = fa.val_reg.ptr[usize(ins.a)]
                                         let b_diff = ins.b < 0 or usize(ins.b) >= nv or fa.val_reg.ptr[usize(ins.b)] != ar or ins.a == ins.b
                                         if b_diff {
+                                            var ri: i32 = 0
+                                            while ri < total_scan_regs {
+                                                if regs.ptr[usize(ri)] == ar and reg_end.ptr[usize(ri)] == p {
+                                                    if not crosses or ri < total_callee {
+                                                        chosen = ri
+                                                    }
+                                                    break
+                                                }
+                                                ri += 1
+                                            }
+                                        }
+                                    }
+                                    if chosen < 0 and (ins.op == MOP_ADD() or ins.op == MOP_MUL() or ins.op == MOP_AND() or ins.op == MOP_OR() or ins.op == MOP_XOR()) and ins.b >= 0 and usize(ins.b) < nv and end_pos.ptr[usize(ins.b)] == p and fa.val_reg.ptr[usize(ins.b)] >= 0 {
+                                        let br = fa.val_reg.ptr[usize(ins.b)]
+                                        let a_diff = ins.a < 0 or usize(ins.a) >= nv or fa.val_reg.ptr[usize(ins.a)] != br
+                                        if a_diff {
+                                            var ri: i32 = 0
+                                            while ri < total_scan_regs {
+                                                if regs.ptr[usize(ri)] == br and reg_end.ptr[usize(ri)] == p {
+                                                    if not crosses or ri < total_callee {
+                                                        chosen = ri
+                                                    }
+                                                    break
+                                                }
+                                                ri += 1
+                                            }
+                                        }
+                                    }
+                                    if chosen < 0 and (ins.op == MOP_COPY() or ins.op == MOP_NEG() or ins.op == MOP_NOT() or ins.op == MOP_SHL() or ins.op == MOP_SHR()) and ins.a >= 0 and usize(ins.a) < nv and end_pos.ptr[usize(ins.a)] == p and fa.val_reg.ptr[usize(ins.a)] >= 0 {
+                                        let ar = fa.val_reg.ptr[usize(ins.a)]
+                                        let sh_ok = (ins.op != MOP_SHL() and ins.op != MOP_SHR()) or ins.b < 0 or usize(ins.b) >= nv or fa.is_const[usize(ins.b)] != 0 or fa.val_reg.ptr[usize(ins.b)] != ar
+                                        if sh_ok {
                                             var ri: i32 = 0
                                             while ri < total_scan_regs {
                                                 if regs.ptr[usize(ri)] == ar and reg_end.ptr[usize(ri)] == p {
@@ -1650,7 +1944,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                                             let cins = m.insts[usize(chk_c)]
                                             chk_c = cins.pad
                                             if cins.dead == 0 {
-                                                if cins.op == MOP_BR() or cins.op == MOP_BR_COND() or cins.op == MOP_AVX2() { r11_ok = false; break }
+                                                if cins.op == MOP_BR() or cins.op == MOP_BR_COND() or cins.op == MOP_AVX2() or cins.op == MOP_CALL_INDIRECT() or cins.op == MOP_MEMCOPY() or mir_is_atomic_op(cins.op) { r11_ok = false; break }
                                                 chk_p += 1
                                             }
                                         }
@@ -1684,7 +1978,65 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
                                 }
                             } else {
                                 if allow_xregs and ban == 0 and ev > p {
-                                    let chosen = mx_pick_reg(xmm_reg_end, p, 0, total_xmm_callee, num_calls, calls_upto.ptr[usize(ev)] > calls_upto.ptr[usize(p)])
+                                    let crosses_x = calls_upto.ptr[usize(ev)] > calls_upto.ptr[usize(p)]
+                                    var eff_xc = total_xmm_callee
+                                    if fa.val_class[v] == 3 { eff_xc = 0 }
+                                    var chosen: i32 = -1
+                                    // 3-address VFMA coalescing: prefer dying accumulator c (vfmadd231), else dying a/b if c in reg (vfmadd213)
+                                    if ins.op == MOP_VFMA() {
+                                        if ins.c >= 0 and usize(ins.c) < nv and end_pos.ptr[usize(ins.c)] == p and fa.val_reg.ptr[usize(ins.c)] >= 0 {
+                                            let cr = fa.val_reg.ptr[usize(ins.c)]
+                                            var ri: i32 = 0
+                                            while ri < total_xmm_regs {
+                                                if xmm_regs.ptr[usize(ri)] == cr and xmm_reg_end.ptr[usize(ri)] == p {
+                                                    if not crosses_x or ri < eff_xc { chosen = ri }
+                                                    break
+                                                }
+                                                ri += 1
+                                            }
+                                        }
+                                        if chosen < 0 and ins.c >= 0 and usize(ins.c) < nv and fa.val_reg.ptr[usize(ins.c)] >= 0 {
+                                            if ins.a >= 0 and usize(ins.a) < nv and ins.a != ins.c and end_pos.ptr[usize(ins.a)] == p and fa.val_reg.ptr[usize(ins.a)] >= 0 {
+                                                let ar = fa.val_reg.ptr[usize(ins.a)]
+                                                var ri: i32 = 0
+                                                while ri < total_xmm_regs {
+                                                    if xmm_regs.ptr[usize(ri)] == ar and xmm_reg_end.ptr[usize(ri)] == p {
+                                                        if not crosses_x or ri < eff_xc { chosen = ri }
+                                                        break
+                                                    }
+                                                    ri += 1
+                                                }
+                                            }
+                                            if chosen < 0 and ins.b >= 0 and usize(ins.b) < nv and ins.b != ins.c and end_pos.ptr[usize(ins.b)] == p and fa.val_reg.ptr[usize(ins.b)] >= 0 {
+                                                let br = fa.val_reg.ptr[usize(ins.b)]
+                                                var ri: i32 = 0
+                                                while ri < total_xmm_regs {
+                                                    if xmm_regs.ptr[usize(ri)] == br and xmm_reg_end.ptr[usize(ri)] == p {
+                                                        if not crosses_x or ri < eff_xc { chosen = ri }
+                                                        break
+                                                    }
+                                                    ri += 1
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if chosen < 0 {
+                                        var take_xreg = true
+                                        if was_be_extended[v] != 0 and fa.use_cnt.ptr[v] <= 1 {
+                                            var free_xmm_cnt: i32 = 0
+                                            var ri_f: i32 = 0
+                                            while ri_f < total_xmm_regs {
+                                                if xmm_reg_end.ptr[usize(ri_f)] < p and (not crosses_x or ri_f < eff_xc) {
+                                                    free_xmm_cnt += 1
+                                                }
+                                                ri_f += 1
+                                            }
+                                            if free_xmm_cnt <= 3 { take_xreg = false }
+                                        }
+                                        if take_xreg {
+                                            chosen = mx_pick_reg(xmm_reg_end, p, 0, eff_xc, num_calls, crosses_x)
+                                        }
+                                    }
                                     if chosen >= 0 {
                                         xmm_reg_end.ptr[usize(chosen)] = ev
                                         fa.val_reg.ptr[v] = xmm_regs.ptr[usize(chosen)]
@@ -1738,9 +2090,9 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             i += 1
         }
 
-        // Save exactly the callee-saved GPRs that something was assigned to
+        // Save exactly the callee-saved GPRs that something was assigned to (incl. RBP when allow_rbp)
         s = 0
-        while s < total_callee {
+        while s < std_callee {
             let cr = mx_callee_reg_ex(s, is_linux)
             var used = false
             i = 0
@@ -1750,6 +2102,33 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
             }
             if used { intpool_push(inout fa.used_regs, cr) }
             s += 1
+        }
+        if allow_rbp {
+            var rbp_used = false
+            i = 0
+            while i < nv and not rbp_used {
+                if (fa.val_class[i] == 0 and fa.val_reg.ptr[i] == REG_RBP()) or (fa.promo_kind[i] == 1 and fa.promo_reg.ptr[i] == REG_RBP()) { rbp_used = true }
+                i += 1
+            }
+            if rbp_used {
+                intpool_push(inout fa.used_regs, REG_RBP())
+                fa.uses_rbp = true
+            }
+        }
+        // Track whether overflow leaf scratch regs R10/R11 were assigned so emitter guards scratch sites
+        i = 0
+        while i < nv {
+            if fa.val_class[i] == 0 {
+                let vr = fa.val_reg.ptr[i]
+                if vr == REG_R10() { fa.uses_r10 = true }
+                else if vr == REG_R11() { fa.uses_r11 = true }
+            }
+            if fa.promo_kind[i] == 1 {
+                let pr = fa.promo_reg.ptr[i]
+                if pr == REG_R10() { fa.uses_r10 = true }
+                else if pr == REG_R11() { fa.uses_r11 = true }
+            }
+            i += 1
         }
         // Windows x64 ABI: save exactly the callee-saved XMMs (xmm6..xmm15) assigned to any value/alloca
         if not is_linux {
@@ -1793,6 +2172,7 @@ fn mx_analyze_fn(m: let MirModule, env: let TypeEnv, fn_id: i32, is_linux: bool)
         mem_free(promo_weight.ptr as *mut u8)
         mem_free(is_alloca_float)
         mem_free(is_fconst_def)
+        mem_free(was_be_extended)
         return fa
     }
 }
@@ -1818,6 +2198,7 @@ fn mx_free_alloc(fa: inout MxFnAlloc) {
         mem_free(fa.param_is_flt.ptr as *mut u8)
         mem_free(fa.param_reg.ptr as *mut u8)
         mem_free(fa.param_off.ptr as *mut u8)
+        mem_free(fa.param_direct_promo.ptr as *mut u8)
     }
 }
 
@@ -1936,6 +2317,7 @@ fn mx_finish_xmm_dst(cb: inout CodeBuf, v: i32, dst_x: i32, cur: i32, m: let Mir
     unsafe {
         if dst_x != 0 { return xmm0_val }
         if v < 0 { return -1 }
+        if fa.use_cnt.ptr[usize(v)] == 0 { return -1 }
         if mx_xmm0_only(m, v, cur, fa) { return v }
         let off = fa.val_off.ptr[usize(v)]
         if off > 0 {
@@ -1986,6 +2368,7 @@ fn mx_store_v(cb: inout CodeBuf, v: i32, src_r: i32, fa: let MxFnAlloc) {
     unsafe {
         if v < 0 { return }
         let uv = usize(v)
+        if fa.use_cnt.ptr[uv] == 0 { return }
         let vr = fa.val_reg.ptr[uv]
         if vr >= 0 {
             cb_mov_rr(inout cb, vr, src_r)
@@ -2096,8 +2479,9 @@ fn mx_store_rax_v(cb: inout CodeBuf, v: i32, cur: i32, m: let MirModule, fa: let
     unsafe {
         if v < 0 { return -1 }
         let uv = usize(v)
-        // Sole use is the next instruction, which reads RAX: no home location needed
-        if mx_rax_only(m, v, cur, fa) { return v }
+        if fa.use_cnt.ptr[uv] == 0 { return -1 }
+        // Sole use is the next instruction, which reads RAX: no home location needed (only if no reg was assigned)
+        if fa.val_reg.ptr[uv] < 0 and mx_rax_only(m, v, cur, fa) { return v }
         let vr = fa.val_reg.ptr[uv]
         if vr >= 0 {
             cb_mov_rr(inout cb, vr, REG_RAX())
@@ -2182,6 +2566,14 @@ fn mx_emit_rmw_gpr(cb: inout CodeBuf, dst_r: i32, op: i32, rhs: i32, sig: bool, 
     }
 }
 
+fn mx_emit_cmp_imm_zero_opt(cb: inout CodeBuf, r: i32, imm: i32, op: i32) {
+    if imm == 0 and (op == MOP_EQ() or op == MOP_NE()) {
+        cb_test_rr(inout cb, r, r)
+    } else {
+        cb_cmp_ri(inout cb, r, imm)
+    }
+}
+
 fn mx_emit_cmp_branch(
     cb: inout CodeBuf,
     lhs_r: i32,
@@ -2196,12 +2588,12 @@ fn mx_emit_cmp_branch(
 ) {
     unsafe {
         if rhs >= 0 and fa.is_const[usize(rhs)] != 0 and mx_fits_i32(fa.const_val[usize(rhs)]) {
-            cb_cmp_ri(inout cb, lhs_r, i32(fa.const_val[usize(rhs)]))
+            mx_emit_cmp_imm_zero_opt(inout cb, lhs_r, i32(fa.const_val[usize(rhs)]), op)
         } else if rhs >= 0 {
             let rr = mx_get_reg(inout cb, rhs, REG_RCX(), fa)
             cb_cmp_rr(inout cb, lhs_r, rr)
         } else {
-            cb_cmp_ri(inout cb, lhs_r, 0)
+            mx_emit_cmp_imm_zero_opt(inout cb, lhs_r, 0, op)
         }
         let cc = mx_cmp_cc(op, sig)
         if else_rel == next_bi {
@@ -2520,9 +2912,13 @@ fn mx_uses_avx2_scratch(m: let MirModule, fe: let MirFunc, fa: let MxFnAlloc) ->
                             let au = usize(ins.a)
                             if ((fa.val_class[au] == 0 and mx_is_avx2_scratch_reg(fa.val_reg.ptr[au])) or (fa.val_class[au] != 0 and fa.val_reg.ptr[au] <= 5)) and fa.val_reg.ptr[au] >= 0 and def_blk.ptr[au] != bi { conflict = true; break }
                         }
-                        if ins.b >= 0 and usize(ins.b) < nv and (op == MOP_STORE() or op == MOP_GEP() or op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op)) {
+                        if ins.b >= 0 and usize(ins.b) < nv and (op == MOP_STORE() or op == MOP_GEP() or op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) or op == MOP_ATOMIC_STORE() or op == MOP_ATOMIC_XADD() or op == MOP_ATOMIC_XCHG() or op == MOP_ATOMIC_CMPXCHG()) {
                             let bu = usize(ins.b)
                             if ((fa.val_class[bu] == 0 and mx_is_avx2_scratch_reg(fa.val_reg.ptr[bu])) or (fa.val_class[bu] != 0 and fa.val_reg.ptr[bu] <= 5)) and fa.val_reg.ptr[bu] >= 0 and def_blk.ptr[bu] != bi { conflict = true; break }
+                        }
+                        if op == MOP_ATOMIC_CMPXCHG() and ins.c >= 0 and usize(ins.c) < nv {
+                            let cu = usize(ins.c)
+                            if ((fa.val_class[cu] == 0 and mx_is_avx2_scratch_reg(fa.val_reg.ptr[cu])) or (fa.val_class[cu] != 0 and fa.val_reg.ptr[cu] <= 5)) and fa.val_reg.ptr[cu] >= 0 and def_blk.ptr[cu] != bi { conflict = true; break }
                         }
                     }
                 }
@@ -3672,7 +4068,7 @@ fn mx_emit_early_exit(
     fall_rel: inout i32,
 ) {
     unsafe {
-        if fe.blocks_count < 3 or fa.num_params == 0 or fa.num_fparams > 0 or mx_is_float(fe.ret_ty) { return }
+        if fe.blocks_count < 3 or fa.num_params == 0 or fa.num_fparams > 0 or mx_is_float(fe.ret_ty) or mx_ty_size(env, fe.ret_ty) > 8 { return }
         let max_reg = mx_max_arg_regs(fa.is_linux)
         // Up to the test, only moving parameters and constants into locals is allowed
         var cmp_i: i32 = -1
@@ -3705,12 +4101,23 @@ fn mx_emit_early_exit(
         let cmp = m.insts[usize(cmp_i)]
         let br = m.insts[usize(br_i)]
         if br.a != cmp.dst or cmp.a < 0 or cmp.b < 0 { return }
-        if fa.is_const[usize(cmp.b)] == 0 or not mx_fits_i32(fa.const_val[usize(cmp.b)]) { return }
         if mx_count_preds(m, fe, 0) != 0 { return }
         var ty: i32 = -1
         var cv: u64 = 0
         let slot = mx_entry_value(m, fe, fa, cmp.a, inout cv, inout ty)
         if slot < 0 or slot >= max_reg or not mx_is_int_ty(env, ty) { return }
+        var rhs_is_param = false
+        var slot_b: i32 = -1
+        var cv_b: u64 = 0
+        var ty_b: i32 = -1
+        if fa.is_const[usize(cmp.b)] != 0 and mx_fits_i32(fa.const_val[usize(cmp.b)]) {
+            cv_b = fa.const_val[usize(cmp.b)]
+        } else {
+            slot_b = mx_entry_value(m, fe, fa, cmp.b, inout cv_b, inout ty_b)
+            if slot_b < 0 or slot_b >= max_reg or not mx_is_int_ty(env, ty_b) { return }
+            if mx_ty_signed(env, ty) != mx_ty_signed(env, ty_b) { return }
+            rhs_is_param = true
+        }
 
         var side: i32 = 0
         while side < 2 {
@@ -3727,7 +4134,7 @@ fn mx_emit_early_exit(
                 let ins = m.insts[usize(cur)]
                 if ins.dead == 0 {
                     if ins.op == MOP_ADD() and sum_i < 0 { sum_i = cur }
-                    else if ins.op == MOP_RET() { ret_i = cur }
+                    else if ins.op == MOP_RET() { if ins.c != 0 { ok = false }; ret_i = cur }
                     else if ins.op != MOP_LOAD() and ins.op != MOP_CONST() { ok = false }
                 }
                 cur = ins.pad
@@ -3750,10 +4157,20 @@ fn mx_emit_early_exit(
                 }
                 if ok {
                     let lbl_full = cb_new_label(inout cb)
-                    let sig = mx_ty_signed(env, ty)
+                    var cmp_ty = ty
+                    if cmp.c > 0 { cmp_ty = cmp.c }
+                    let sig = mx_ty_signed(env, cmp_ty)
                     let ar = mx_arg_reg_ex(slot, fa.is_linux)
-                    mx_cast_gpr(inout cb, ar, mx_ty_size(env, ty), sig)
-                    cb_cmp_ri(inout cb, ar, i32(fa.const_val[usize(cmp.b)]))
+                    mx_cast_gpr(inout cb, ar, mx_ty_size(env, ty), mx_ty_signed(env, ty))
+                    if rhs_is_param {
+                        let br_reg = mx_arg_reg_ex(slot_b, fa.is_linux)
+                        if slot_b != slot {
+                            mx_cast_gpr(inout cb, br_reg, mx_ty_size(env, ty_b), mx_ty_signed(env, ty_b))
+                        }
+                        cb_cmp_rr(inout cb, ar, br_reg)
+                    } else {
+                        mx_emit_cmp_imm_zero_opt(inout cb, ar, i32(cv_b), cmp.op)
+                    }
                     var cc = mx_cmp_cc(cmp.op, sig)
                     if side == 1 { cc = mx_inv_cc(cc) }
                     cb_jcc(inout cb, cc, lbl_full)
@@ -3811,7 +4228,7 @@ fn mx_try_emit_cond_inc(
         if mx_count_preds(m, fe, bi) > 1 and mx_can_dup_header(m, fe, bi, fa) { return false }
         let cnt_r = fa.promo_reg.ptr[usize(cnt_a)]
         if fa.is_const[usize(rhs)] != 0 and mx_fits_i32(fa.const_val[usize(rhs)]) {
-            cb_cmp_ri(inout cb, lhs_r, i32(fa.const_val[usize(rhs)]))
+            mx_emit_cmp_imm_zero_opt(inout cb, lhs_r, i32(fa.const_val[usize(rhs)]), op)
         } else {
             cb_cmp_rr(inout cb, lhs_r, mx_get_reg(inout cb, rhs, REG_RCX(), fa))
         }
@@ -4510,8 +4927,8 @@ fn mx_try_emit_cmov_branch(
             cc = mx_cmp_cc(cmp_op, sig)
         }
 
-        // (A) Two-sided pure-ALU diamond
-        if skip_blk[usize(else_rel)] == 0 and hdr_done[usize(else_rel)] == 0 and mx_count_preds(m, fe, then_rel) == 1 and mx_count_preds(m, fe, else_rel) == 1 {
+        // (A) Two-sided pure-ALU diamond (uses R11 as scratch)
+        if not fa.uses_r11 and skip_blk[usize(else_rel)] == 0 and hdr_done[usize(else_rel)] == 0 and mx_count_preds(m, fe, then_rel) == 1 and mx_count_preds(m, fe, else_rel) == 1 {
             if mx_is_non_scratch_gpr(lhs_r) {
                 var rhs_safe = is_test_imm
                 if not is_test_imm and rhs_v >= 0 {
@@ -4546,7 +4963,7 @@ fn mx_try_emit_cmov_branch(
                                 if is_test_imm {
                                     cb_test_ri(inout cb, lhs_r, test_imm)
                                 } else if fa.is_const[usize(rhs_v)] != 0 {
-                                    cb_cmp_ri(inout cb, lhs_r, i32(fa.const_val[usize(rhs_v)]))
+                                    mx_emit_cmp_imm_zero_opt(inout cb, lhs_r, i32(fa.const_val[usize(rhs_v)]), cmp_op)
                                 } else {
                                     cb_cmp_rr(inout cb, lhs_r, fa.val_reg.ptr[usize(rhs_v)])
                                 }
@@ -4604,7 +5021,7 @@ fn mx_try_emit_cmov_branch(
                             if is_test_imm {
                                 cb_test_ri(inout cb, lhs_r, test_imm)
                             } else if rhs_v >= 0 and fa.is_const[usize(rhs_v)] != 0 and mx_fits_i32(fa.const_val[usize(rhs_v)]) {
-                                cb_cmp_ri(inout cb, lhs_r, i32(fa.const_val[usize(rhs_v)]))
+                                mx_emit_cmp_imm_zero_opt(inout cb, lhs_r, i32(fa.const_val[usize(rhs_v)]), cmp_op)
                             } else if rhs_v >= 0 {
                                 let rr = mx_get_reg(inout cb, rhs_v, REG_RCX(), fa)
                                 cb_cmp_rr(inout cb, lhs_r, rr)
@@ -4916,9 +5333,36 @@ fn mx_emit_func(
     unsafe {
         let fe = m.funcs[usize(fn_id)]
         let nv = usize(fe.next_val)
-        var fa = mx_analyze_fn(m, env, fn_id, is_linux)
-        let saved_regs = i32(fa.used_regs.len)
-        let saved_xmms = i32(fa.used_xmms.len)
+        // Quick pre-scan to decide if RBP may be tried as an extra callee-saved GPR (zero-frame functions only)
+        var has_calls_pre = false
+        var has_big_alloca_pre = false
+        var max_param_slot_pre: i32 = -1
+        var max_out_stack_pre_init: i32 = 0
+        var pbi: i32 = 0
+        while pbi < fe.blocks_count {
+            var pcur = m.blocks[usize(fe.blocks_start + pbi)].insts_start
+            while pcur >= 0 {
+                let pins = m.insts[usize(pcur)]
+                pcur = pins.pad
+                if pins.dead == 0 {
+                    if pins.op == MOP_CALL() or pins.op == MOP_CALL_INDIRECT() {
+                        has_calls_pre = true
+                        if is_linux and pins.b > 6 { max_out_stack_pre_init = pins.b - 6 }
+                    } else if pins.op == MOP_ALLOCA() {
+                        if pins.a > 8 and not (pins.a == 32 and mir_is_vec_tid(pins.ty_id)) {
+                            has_big_alloca_pre = true
+                        }
+                    } else if pins.op == MOP_BLOCK_PARAM() and pins.a > max_param_slot_pre {
+                        max_param_slot_pre = pins.a
+                    }
+                }
+            }
+            pbi += 1
+        }
+        let try_rbp = fe.next_val <= 384 and not has_big_alloca_pre and max_param_slot_pre < mx_max_arg_regs(is_linux) and (not has_calls_pre or (is_linux and max_out_stack_pre_init == 0))
+        var fa = mx_analyze_fn_ex(m, env, fn_id, is_linux, try_rbp)
+        var saved_regs = i32(fa.used_regs.len)
+        var saved_xmms = i32(fa.used_xmms.len)
 
         // Estimate worst-case stack frame size to decide if descending stack probing (__chkstk) is needed
         var est_xmm_ssz: i32 = 8
@@ -4968,11 +5412,42 @@ fn mx_emit_func(
             ebi += 1
         }
         est_stack += max_out_pre * 8 + 64
-        let use_chkstk = chkstk_lbl >= 0 and est_stack >= 4096
-        let no_locals = not use_chkstk and saved_xmms == 0 and fa.num_spill == 0 and fa.num_xmm_spill == 0 and fa.num_promo_stack == 0 and not has_unpromo_alloca and (not has_calls or (is_linux and max_out_stack_pre == 0))
-        // Nothing is addressed through RBP: skip the frame. RBP is still pushed if calls need the 8-byte padding.
+        var use_chkstk = chkstk_lbl >= 0 and est_stack >= 4096
+        var no_locals = not use_chkstk and saved_xmms == 0 and fa.num_spill == 0 and fa.num_xmm_spill == 0 and fa.num_promo_stack == 0 and not has_unpromo_alloca and (not has_calls or (is_linux and max_out_stack_pre == 0))
+        // If RBP was allocated as a GPR but a stack frame turned out to be required, re-run without RBP.
+        if fa.uses_rbp and (not no_locals or fa.has_stack_params or use_chkstk) {
+            mx_free_alloc(inout fa)
+            fa = mx_analyze_fn_ex(m, env, fn_id, is_linux, false)
+            saved_regs = i32(fa.used_regs.len)
+            saved_xmms = i32(fa.used_xmms.len)
+            est_xmm_ssz = 8
+            if fa.has_vec_inst { est_xmm_ssz = 32 }
+            est_stack = mx_align_up(saved_regs * 8, 16) + saved_xmms * 16 + fa.num_spill * 8 + (fa.num_xmm_spill + fa.num_promo_stack) * est_xmm_ssz + 64
+            has_unpromo_alloca = false
+            ebi = 0
+            while ebi < fe.blocks_count {
+                let eblk2 = m.blocks[usize(fe.blocks_start + ebi)]
+                var ecur2 = eblk2.insts_start
+                while ecur2 >= 0 {
+                    let eins2 = m.insts[usize(ecur2)]
+                    ecur2 = eins2.pad
+                    if eins2.dead == 0 and eins2.op == MOP_ALLOCA() and eins2.dst >= 0 and fa.promo_kind[usize(eins2.dst)] == 0 {
+                        has_unpromo_alloca = true
+                        var easz2 = eins2.a
+                        if easz2 < 8 { easz2 = 8 }
+                        est_stack += mx_align_up(easz2, 8)
+                    }
+                }
+                ebi += 1
+            }
+            est_stack += max_out_pre * 8 + 64
+            use_chkstk = chkstk_lbl >= 0 and est_stack >= 4096
+            no_locals = not use_chkstk and saved_xmms == 0 and fa.num_spill == 0 and fa.num_xmm_spill == 0 and fa.num_promo_stack == 0 and not has_unpromo_alloca and (not has_calls or (is_linux and max_out_stack_pre == 0))
+        }
+        // Nothing is addressed through RBP: skip the frame. RBP is still pushed if calls need 8-byte padding (unless already saved as a GPR).
         let omit_rbp = no_locals and not fa.has_stack_params
-        let push_rbp = not omit_rbp or (has_calls and (saved_regs % 2) == 0)
+        let push_rbp = not fa.uses_rbp and (not omit_rbp or (has_calls and (saved_regs % 2) == 0))
+        let align_rsp_8 = fa.uses_rbp and has_calls and (saved_regs % 2) == 0
         let skip_sub_rsp = omit_rbp or (no_locals and (not has_calls or (saved_regs % 2) == 0))
 
         var early_cmp_i: i32 = -1
@@ -4988,6 +5463,9 @@ fn mx_emit_func(
         while ri < saved_regs {
             cb_push(inout cb, fa.used_regs.ptr[usize(ri)])
             ri += 1
+        }
+        if align_rsp_8 {
+            cb_sub_rsp_imm(inout cb, 8)
         }
 
         var frame_patch: usize = 0
@@ -5131,8 +5609,8 @@ fn mx_emit_func(
                 if (op == MOP_CONST() or op == MOP_LOAD()) and ins.dst >= 0 and fa.is_const[usize(ins.dst)] != 0 {
                     continue
                 }
-                // Skipped dead stores to unaccessed or constant-propagated allocas
-                if op == MOP_STORE() and ins.a >= 0 and fa.promo_kind[usize(ins.a)] == 2 and fa.promo_off.ptr[usize(ins.a)] == 0 {
+                // Skipped dead stores to unaccessed or constant-propagated allocas (or direct param-to-promo-stack)
+                if op == MOP_STORE() and ins.a >= 0 and fa.promo_kind[usize(ins.a)] == 2 and (fa.promo_off.ptr[usize(ins.a)] == 0 or (ins.b >= 0 and fa.param_direct_promo.ptr[usize(ins.b)] == ins.a)) {
                     continue
                 }
                 // Promoted scalar allocas need no stack pointer computation
@@ -5333,6 +5811,7 @@ fn mx_emit_func(
                 }
 
                 // Fused shl/mul(idx, 2|4|8) + gep(base, scaled) [+ gep(const disp)] + load/store -> [base + idx*scale + disp]
+                // Also falls back to a single `lea dst, [base + idx*scale + disp]` when addr_dst has multiple uses!
                 if (op == MOP_SHL() or op == MOP_MUL()) and ins.dst >= 0 and fa.use_cnt.ptr[usize(ins.dst)] == 1 and ins.b >= 0 and fa.is_const[usize(ins.b)] != 0 and not mx_is_float(ins.ty_id) and not mx_is_float(ins.c) {
                     var sc_idx: i32 = -1
                     let sc_cv = fa.const_val[usize(ins.b)]
@@ -5342,19 +5821,22 @@ fn mx_emit_func(
                         let n1_idx = mx_next_live_idx(m, cur, fa)
                         if n1_idx >= 0 {
                             let n1 = m.insts[usize(n1_idx)]
-                            if n1.op == MOP_GEP() and n1.b == ins.dst and n1.a != ins.dst and n1.dst >= 0 and fa.use_cnt.ptr[usize(n1.dst)] == 1 {
+                            if n1.op == MOP_GEP() and n1.b == ins.dst and n1.a != ins.dst and n1.dst >= 0 {
                                 var addr_dst = n1.dst
                                 var disp_val: i32 = 0
+                                var last_pad = n1.pad
                                 var n2_idx = mx_next_live_idx(m, n1.pad, fa)
-                                if n2_idx >= 0 {
+                                if fa.use_cnt.ptr[usize(n1.dst)] == 1 and n2_idx >= 0 {
                                     let cand = m.insts[usize(n2_idx)]
-                                    if cand.op == MOP_GEP() and cand.a == n1.dst and cand.b < 0 and cand.dst >= 0 and fa.use_cnt.ptr[usize(cand.dst)] == 1 and mx_fits_i32(cand.int_val) {
+                                    if cand.op == MOP_GEP() and cand.a == n1.dst and cand.b < 0 and cand.dst >= 0 and mx_fits_i32(cand.int_val) {
                                         addr_dst = cand.dst
                                         disp_val = i32(cand.int_val)
+                                        last_pad = cand.pad
                                         n2_idx = mx_next_live_idx(m, cand.pad, fa)
                                     }
                                 }
-                                if n2_idx >= 0 {
+                                var store_held_rax = false
+                                if fa.use_cnt.ptr[usize(addr_dst)] == 1 and n2_idx >= 0 {
                                     let n2 = m.insts[usize(n2_idx)]
                                     if n2.op == MOP_LOAD() and n2.a == addr_dst {
                                         let sz = mx_ty_size(env, n2.ty_id)
@@ -5450,20 +5932,16 @@ fn mx_emit_func(
                                             cur = n2.pad
                                             continue
                                         }
-                                        if n2.b == rax_val and n2.b >= 0 {
-                                            // Stored value lives in RAX: keep RAX intact, use RCX / R10 for base & index!
+                                        if n2.b == rax_val and n2.b >= 0 and n1.a != n2.b and ins.a != n2.b {
+                                            // Stored value lives in RAX: keep RAX intact using RCX/RDX scratch
                                             let br = mx_get_reg(inout cb, n1.a, REG_RCX(), fa)
-                                            var ir = REG_R10()
-                                            if br == REG_R10() {
-                                                ir = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
-                                            } else {
-                                                ir = mx_get_reg(inout cb, ins.a, REG_R10(), fa)
-                                            }
+                                            let ir = mx_get_reg(inout cb, ins.a, REG_RDX(), fa)
                                             if br != REG_RAX() and ir != REG_RAX() {
                                                 cb_store_sib_s(inout cb, br, ir, sc_idx, disp_val, REG_RAX(), sz)
                                                 cur = n2.pad
                                                 continue
                                             }
+                                            store_held_rax = true
                                         } else {
                                             var br = REG_RAX()
                                             if n1.a != rax_val {
@@ -5477,13 +5955,39 @@ fn mx_emit_func(
                                                     ir = mx_get_reg(inout cb, ins.a, REG_RAX(), fa)
                                                 }
                                             }
-                                            if br != REG_R10() and ir != REG_R10() {
-                                                let vr = mx_get_reg(inout cb, n2.b, REG_R10(), fa)
-                                                cb_store_sib_s(inout cb, br, ir, sc_idx, disp_val, vr, sz)
-                                                cur = n2.pad
-                                                continue
-                                            }
+                                            let vr = mx_get_reg(inout cb, n2.b, REG_RDX(), fa)
+                                            cb_store_sib_s(inout cb, br, ir, sc_idx, disp_val, vr, sz)
+                                            if br == REG_RAX() or ir == REG_RAX() { rax_val = -1 }
+                                            cur = n2.pad
+                                            continue
                                         }
+                                    }
+                                }
+                                // Fallback: fuse shl/mul + gep [+ gep(imm32)] into a single SIB `lea` (reusable address!)
+                                if not store_held_rax {
+                                    var br = REG_RAX()
+                                    if n1.a != rax_val {
+                                        br = mx_get_reg(inout cb, n1.a, REG_RCX(), fa)
+                                    }
+                                    var ir = REG_RAX()
+                                    if ins.a != rax_val {
+                                        if br == REG_RAX() {
+                                            ir = mx_get_reg(inout cb, ins.a, REG_RDX(), fa)
+                                        } else {
+                                            ir = mx_get_reg(inout cb, ins.a, REG_RAX(), fa)
+                                        }
+                                    }
+                                    if ir != REG_RSP() {
+                                        let dst_r = fa.val_reg.ptr[usize(addr_dst)]
+                                        if dst_r >= 0 {
+                                            cb_lea_sib(inout cb, dst_r, br, ir, sc_idx, disp_val)
+                                            if br == REG_RAX() or ir == REG_RAX() { rax_val = -1 }
+                                        } else {
+                                            cb_lea_sib(inout cb, REG_RAX(), br, ir, sc_idx, disp_val)
+                                            rax_val = mx_store_rax_v(inout cb, addr_dst, last_pad, m, fa)
+                                        }
+                                        cur = last_pad
+                                        continue
                                     }
                                 }
                             }
@@ -5586,14 +6090,9 @@ fn mx_emit_func(
                                         cur = n2.pad
                                         continue
                                     }
-                                    if n2.b == rax_val and n2.b >= 0 {
+                                    if n2.b == rax_val and n2.b >= 0 and n1.a != n2.b and ins.a != n2.b {
                                         let br = mx_get_reg(inout cb, n1.a, REG_RCX(), fa)
-                                        var ir = REG_R10()
-                                        if br == REG_R10() {
-                                            ir = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
-                                        } else {
-                                            ir = mx_get_reg(inout cb, ins.a, REG_R10(), fa)
-                                        }
+                                        let ir = mx_get_reg(inout cb, ins.a, REG_RDX(), fa)
                                         if br != REG_RAX() and ir != REG_RAX() {
                                             cb_store_sib_s(inout cb, br, ir, 0, disp, REG_RAX(), sz)
                                             cur = n2.pad
@@ -5612,12 +6111,11 @@ fn mx_emit_func(
                                                 ir = mx_get_reg(inout cb, ins.a, REG_RAX(), fa)
                                             }
                                         }
-                                        if br != REG_R10() and ir != REG_R10() {
-                                            let vr = mx_get_reg(inout cb, n2.b, REG_R10(), fa)
-                                            cb_store_sib_s(inout cb, br, ir, 0, disp, vr, sz)
-                                            cur = n2.pad
-                                            continue
-                                        }
+                                        let vr = mx_get_reg(inout cb, n2.b, REG_RDX(), fa)
+                                        cb_store_sib_s(inout cb, br, ir, 0, disp, vr, sz)
+                                        if br == REG_RAX() or ir == REG_RAX() { rax_val = -1 }
+                                        cur = n2.pad
+                                        continue
                                     }
                                 }
                             }
@@ -5814,51 +6312,240 @@ fn mx_emit_func(
                             let sz = mx_ty_size(env, n1.ty_id)
                             if not mx_is_float(n1.ty_id) and n1.b == rax_val and n1.b >= 0 and ins.a != n1.b and ins.b != n1.b {
                                 let br = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
-                                var ir = REG_R10()
-                                if br == REG_R10() {
-                                    ir = mx_get_reg(inout cb, ins.b, REG_RCX(), fa)
-                                } else {
-                                    ir = mx_get_reg(inout cb, ins.b, REG_R10(), fa)
-                                }
+                                let ir = mx_get_reg(inout cb, ins.b, REG_RDX(), fa)
                                 if br != REG_RAX() and ir != REG_RAX() {
                                     cb_store_sib_s(inout cb, br, ir, 0, 0, REG_RAX(), sz)
                                     cur = n1.pad
                                     continue
                                 }
-                            }
-                            var br = REG_RAX()
-                            if ins.a != rax_val {
-                                br = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
-                            }
-                            var ir = REG_RAX()
-                            if ins.b != rax_val {
-                                if br == REG_RAX() {
-                                    ir = mx_get_reg(inout cb, ins.b, REG_RCX(), fa)
+                            } else {
+                                var br = REG_RAX()
+                                if ins.a != rax_val {
+                                    br = mx_get_reg(inout cb, ins.a, REG_RCX(), fa)
+                                }
+                                var ir = REG_RAX()
+                                if ins.b != rax_val {
+                                    if br == REG_RAX() {
+                                        ir = mx_get_reg(inout cb, ins.b, REG_RCX(), fa)
+                                    } else {
+                                        ir = mx_get_reg(inout cb, ins.b, REG_RAX(), fa)
+                                    }
+                                }
+                                if mx_is_float(n1.ty_id) {
+                                    let vx = mx_get_xmm(inout cb, n1.b, 0, xmm0_val, fa, inout cp, inout rdata)
+                                    if vx == 0 and n1.b != xmm0_val { xmm0_val = -1 }
+                                    if n1.ty_id == TID_F32() {
+                                        cb_vmovss_store_sib(inout cb, br, ir, 0, 0, vx)
+                                    } else {
+                                        cb_vmovsd_store_sib(inout cb, br, ir, 0, 0, vx)
+                                    }
+                                    if br == REG_RAX() or ir == REG_RAX() { rax_val = -1 }
+                                    cur = n1.pad
+                                    continue
+                                }
+                                if sz == 1 and n1.b >= 0 and fa.is_const[usize(n1.b)] != 0 and br != ir {
+                                    cb_store_sib_imm8(inout cb, br, ir, 0, u8(fa.const_val[usize(n1.b)] & 0xFF))
+                                    if br == REG_RAX() or ir == REG_RAX() { rax_val = -1 }
+                                    cur = n1.pad
+                                    continue
                                 } else {
-                                    ir = mx_get_reg(inout cb, ins.b, REG_RAX(), fa)
+                                    let vr = mx_get_reg(inout cb, n1.b, REG_RDX(), fa)
+                                    cb_store_sib_s(inout cb, br, ir, 0, 0, vr, sz)
+                                    if br == REG_RAX() or ir == REG_RAX() { rax_val = -1 }
+                                    cur = n1.pad
+                                    continue
                                 }
                             }
-                            if mx_is_float(n1.ty_id) {
-                                let vx = mx_get_xmm(inout cb, n1.b, 0, xmm0_val, fa, inout cp, inout rdata)
-                                if vx == 0 and n1.b != xmm0_val { xmm0_val = -1 }
-                                if n1.ty_id == TID_F32() {
-                                    cb_vmovss_store_sib(inout cb, br, ir, 0, 0, vx)
-                                } else {
-                                    cb_vmovsd_store_sib(inout cb, br, ir, 0, 0, vx)
+                        }
+                    }
+                }
+
+                // Fused shr(const_u64_mask, idx) -> and(t, 1) -> eq/ne(t2, 0) -> br_cond => movabs mask, rcx; bt rcx, idx; jc/jnc
+                if op == MOP_SHR() and mx_ty_size(env, ins.ty_id) == 8 and not mx_is_float(ins.ty_id) and ins.dst >= 0 and fa.use_cnt.ptr[usize(ins.dst)] == 1 and ins.a >= 0 and fa.is_const[usize(ins.a)] != 0 and ins.b >= 0 and fa.is_const[usize(ins.b)] == 0 {
+                    let n1_idx = mx_next_live_idx(m, cur, fa)
+                    if n1_idx >= 0 {
+                        let n1 = m.insts[usize(n1_idx)]
+                        var is_and1 = false
+                        if n1.op == MOP_AND() and n1.dst >= 0 and fa.use_cnt.ptr[usize(n1.dst)] == 1 {
+                            if n1.a == ins.dst and n1.b >= 0 and fa.is_const[usize(n1.b)] != 0 and fa.const_val[usize(n1.b)] == 1 { is_and1 = true }
+                            else if n1.b == ins.dst and n1.a >= 0 and fa.is_const[usize(n1.a)] != 0 and fa.const_val[usize(n1.a)] == 1 { is_and1 = true }
+                        }
+                        if is_and1 {
+                            let n2_idx = mx_next_live_idx(m, n1.pad, fa)
+                            if n2_idx >= 0 {
+                                let n2 = m.insts[usize(n2_idx)]
+                                var cmp_z = false
+                                if (n2.op == MOP_EQ() or n2.op == MOP_NE()) and n2.dst >= 0 and fa.use_cnt.ptr[usize(n2.dst)] == 1 {
+                                    if n2.a == n1.dst and n2.b >= 0 and fa.is_const[usize(n2.b)] != 0 and fa.const_val[usize(n2.b)] == 0 { cmp_z = true }
+                                    else if n2.b == n1.dst and n2.a >= 0 and fa.is_const[usize(n2.a)] != 0 and fa.const_val[usize(n2.a)] == 0 { cmp_z = true }
                                 }
-                                if br == REG_RAX() or ir == REG_RAX() { rax_val = -1 }
+                                if cmp_z {
+                                    let n3_idx = mx_next_live_idx(m, n2.pad, fa)
+                                    if n3_idx >= 0 {
+                                        let n3 = m.insts[usize(n3_idx)]
+                                        if n3.op == MOP_BR_COND() and n3.a == n2.dst {
+                                            var idx_r = REG_RAX()
+                                            if ins.b != rax_val { idx_r = mx_get_reg(inout cb, ins.b, REG_RAX(), fa) }
+                                            cb_mov_ri64(inout cb, REG_RCX(), fa.const_val[usize(ins.a)])
+                                            cb_bt_rr(inout cb, REG_RCX(), idx_r)
+                                            var cc_bt: u8 = CC_AE()
+                                            if n2.op == MOP_NE() { cc_bt = CC_B() }
+                                            let t_rel = n3.b - fe.blocks_start
+                                            let f_rel = n3.c - fe.blocks_start
+                                            if f_rel == next_bi {
+                                                cb_jcc(inout cb, cc_bt, blk_lbls.ptr[usize(t_rel)])
+                                            } else if t_rel == next_bi {
+                                                cb_jcc(inout cb, mx_inv_cc(cc_bt), blk_lbls.ptr[usize(f_rel)])
+                                            } else if cb.labels.ptr[usize(blk_lbls.ptr[usize(f_rel)])] >= 0 {
+                                                cb_jcc(inout cb, mx_inv_cc(cc_bt), blk_lbls.ptr[usize(f_rel)])
+                                                cb_jmp(inout cb, blk_lbls.ptr[usize(t_rel)])
+                                            } else {
+                                                cb_jcc(inout cb, cc_bt, blk_lbls.ptr[usize(t_rel)])
+                                                cb_jmp(inout cb, blk_lbls.ptr[usize(f_rel)])
+                                            }
+                                            rax_val = -1
+                                            cur = n3.pad
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // BMI1 blsi (+ optional blsr): neg(x) -> and(t, x) [-> xor/sub(x, b) [-> store(p, r)]]
+                if op == MOP_NEG() and mx_ty_size(env, ins.ty_id) == 8 and not mx_is_float(ins.ty_id) and ins.dst >= 0 and fa.use_cnt.ptr[usize(ins.dst)] == 1 and ins.a >= 0 {
+                    let n1_idx = mx_next_live_idx(m, cur, fa)
+                    if n1_idx >= 0 {
+                        let n1 = m.insts[usize(n1_idx)]
+                        if n1.op == MOP_AND() and mx_ty_size(env, n1.ty_id) == 8 and not mx_is_float(n1.ty_id) and n1.dst >= 0 {
+                            var xv: i32 = -1
+                            if n1.a == ins.dst { xv = n1.b }
+                            else if n1.b == ins.dst { xv = n1.a }
+                            let x_match = xv >= 0 and (xv == ins.a or (fa.val_reg.ptr[usize(xv)] >= 0 and fa.val_reg.ptr[usize(xv)] == fa.val_reg.ptr[usize(ins.a)]))
+                            if x_match {
+                                var src_r = REG_RAX()
+                                if ins.a != rax_val { src_r = mx_get_reg(inout cb, ins.a, REG_RAX(), fa) }
+                                var bit_r = fa.val_reg.ptr[usize(n1.dst)]
+                                if bit_r < 0 { bit_r = REG_RAX() }
+                                cb_blsi_rr(inout cb, bit_r, src_r)
+                                if bit_r == REG_RAX() {
+                                    rax_val = mx_store_rax_v(inout cb, n1.dst, n1.pad, m, fa)
+                                    cur = n1.pad
+                                    continue
+                                }
+                                if src_r == REG_RAX() and ins.a != rax_val { rax_val = -1 }
+                                if bit_r != src_r {
+                                    let n2_idx = mx_next_live_idx(m, n1.pad, fa)
+                                    if n2_idx >= 0 {
+                                        let n2 = m.insts[usize(n2_idx)]
+                                        var yv: i32 = -1
+                                        if (n2.op == MOP_XOR() or n2.op == MOP_SUB()) and mx_ty_size(env, n2.ty_id) == 8 and not mx_is_float(n2.ty_id) and n2.dst >= 0 {
+                                            if n2.op == MOP_XOR() {
+                                                if n2.a == n1.dst { yv = n2.b }
+                                                else if n2.b == n1.dst { yv = n2.a }
+                                            } else if n2.b == n1.dst {
+                                                yv = n2.a
+                                            }
+                                        }
+                                        let y_match = yv >= 0 and (yv == ins.a or (fa.val_reg.ptr[usize(yv)] >= 0 and fa.val_reg.ptr[usize(yv)] == src_r))
+                                        if y_match {
+                                            let n3_idx = mx_next_live_idx(m, n2.pad, fa)
+                                            if fa.use_cnt.ptr[usize(n2.dst)] == 1 and n3_idx >= 0 {
+                                                let n3 = m.insts[usize(n3_idx)]
+                                                if n3.op == MOP_STORE() and n3.b == n2.dst and n3.a >= 0 and fa.promo_kind[usize(n3.a)] == 1 and fa.promo_sz.ptr[usize(n3.a)] == 8 {
+                                                    cb_blsr_rr(inout cb, fa.promo_reg.ptr[usize(n3.a)], src_r)
+                                                    cur = n3.pad
+                                                    continue
+                                                }
+                                            }
+                                            if fa.val_reg.ptr[usize(n2.dst)] >= 0 {
+                                                cb_blsr_rr(inout cb, fa.val_reg.ptr[usize(n2.dst)], src_r)
+                                                cur = n2.pad
+                                                continue
+                                            }
+                                        }
+                                    }
+                                }
                                 cur = n1.pad
                                 continue
                             }
-                            if sz == 1 and n1.b >= 0 and fa.is_const[usize(n1.b)] != 0 and br != ir {
-                                cb_store_sib_imm8(inout cb, br, ir, 0, u8(fa.const_val[usize(n1.b)] & 0xFF))
+                        }
+                    }
+                }
+
+                // BMI1 standalone blsr: sub(x, 1) -> and(t, x) [-> store(p, r)]
+                if op == MOP_SUB() and mx_ty_size(env, ins.ty_id) == 8 and not mx_is_float(ins.ty_id) and ins.dst >= 0 and fa.use_cnt.ptr[usize(ins.dst)] == 1 and ins.a >= 0 and ins.b >= 0 and fa.is_const[usize(ins.b)] != 0 and fa.const_val[usize(ins.b)] == 1 {
+                    let n1_idx = mx_next_live_idx(m, cur, fa)
+                    if n1_idx >= 0 {
+                        let n1 = m.insts[usize(n1_idx)]
+                        if n1.op == MOP_AND() and mx_ty_size(env, n1.ty_id) == 8 and not mx_is_float(n1.ty_id) and n1.dst >= 0 {
+                            var xv: i32 = -1
+                            if n1.a == ins.dst { xv = n1.b }
+                            else if n1.b == ins.dst { xv = n1.a }
+                            let x_match = xv >= 0 and (xv == ins.a or (fa.val_reg.ptr[usize(xv)] >= 0 and fa.val_reg.ptr[usize(xv)] == fa.val_reg.ptr[usize(ins.a)]))
+                            if x_match {
+                                var src_r = REG_RAX()
+                                if ins.a != rax_val { src_r = mx_get_reg(inout cb, ins.a, REG_RAX(), fa) }
+                                let n2_idx = mx_next_live_idx(m, n1.pad, fa)
+                                if fa.use_cnt.ptr[usize(n1.dst)] == 1 and n2_idx >= 0 {
+                                    let n2 = m.insts[usize(n2_idx)]
+                                    if n2.op == MOP_STORE() and n2.b == n1.dst and n2.a >= 0 and fa.promo_kind[usize(n2.a)] == 1 and fa.promo_sz.ptr[usize(n2.a)] == 8 {
+                                        cb_blsr_rr(inout cb, fa.promo_reg.ptr[usize(n2.a)], src_r)
+                                        if src_r == REG_RAX() and ins.a != rax_val { rax_val = -1 }
+                                        cur = n2.pad
+                                        continue
+                                    }
+                                }
+                                var dst_r = fa.val_reg.ptr[usize(n1.dst)]
+                                if dst_r < 0 { dst_r = REG_RAX() }
+                                cb_blsr_rr(inout cb, dst_r, src_r)
+                                if dst_r == REG_RAX() {
+                                    rax_val = mx_store_rax_v(inout cb, n1.dst, n1.pad, m, fa)
+                                } else if src_r == REG_RAX() and ins.a != rax_val {
+                                    rax_val = -1
+                                }
                                 cur = n1.pad
                                 continue
-                            } else if br != REG_R10() and ir != REG_R10() {
-                                let vr = mx_get_reg(inout cb, n1.b, REG_R10(), fa)
-                                cb_store_sib_s(inout cb, br, ir, 0, 0, vr, sz)
-                                cur = n1.pad
-                                continue
+                            }
+                        }
+                    }
+                }
+
+                // BMI1 andn: xor(x, -1) -> and(t, y) => andn dst, x, y
+                if op == MOP_XOR() and mx_ty_size(env, ins.ty_id) == 8 and not mx_is_float(ins.ty_id) and ins.dst >= 0 and fa.use_cnt.ptr[usize(ins.dst)] == 1 and ins.a >= 0 and ins.b >= 0 {
+                    var xv: i32 = -1
+                    if fa.is_const[usize(ins.b)] != 0 and fa.const_val[usize(ins.b)] == 0xFFFFFFFFFFFFFFFF { xv = ins.a }
+                    else if fa.is_const[usize(ins.a)] != 0 and fa.const_val[usize(ins.a)] == 0xFFFFFFFFFFFFFFFF { xv = ins.b }
+                    if xv >= 0 {
+                        let n1_idx = mx_next_live_idx(m, cur, fa)
+                        if n1_idx >= 0 {
+                            let n1 = m.insts[usize(n1_idx)]
+                            if n1.op == MOP_AND() and mx_ty_size(env, n1.ty_id) == 8 and not mx_is_float(n1.ty_id) and n1.dst >= 0 {
+                                var yv: i32 = -1
+                                if n1.a == ins.dst { yv = n1.b }
+                                else if n1.b == ins.dst { yv = n1.a }
+                                if yv >= 0 and yv != ins.dst {
+                                    var s2 = REG_RCX()
+                                    if yv == rax_val {
+                                        cb_mov_rr(inout cb, REG_RCX(), REG_RAX())
+                                    } else {
+                                        s2 = mx_get_reg(inout cb, yv, REG_RCX(), fa)
+                                    }
+                                    var s1 = REG_RAX()
+                                    if xv != rax_val { s1 = mx_get_reg(inout cb, xv, REG_RAX(), fa) }
+                                    var dst_r = fa.val_reg.ptr[usize(n1.dst)]
+                                    if dst_r < 0 { dst_r = REG_RAX() }
+                                    cb_andn_rrr(inout cb, dst_r, s1, s2)
+                                    if dst_r == REG_RAX() {
+                                        rax_val = mx_store_rax_v(inout cb, n1.dst, n1.pad, m, fa)
+                                    } else if s1 == REG_RAX() and xv != rax_val {
+                                        rax_val = -1
+                                    }
+                                    cur = n1.pad
+                                    continue
+                                }
                             }
                         }
                     }
@@ -5966,7 +6653,12 @@ fn mx_emit_func(
                         }
                     } else {
                         if preg >= 0 {
-                            mx_store_v(inout cb, ins.dst, preg, fa)
+                            let dp = fa.param_direct_promo.ptr[usize(ins.dst)]
+                            if dp >= 0 {
+                                cb_store(inout cb, REG_RBP(), -fa.promo_off.ptr[usize(dp)], preg, 8)
+                            } else {
+                                mx_store_v(inout cb, ins.dst, preg, fa)
+                            }
                         } else {
                             let s_off = fa.param_off.ptr[usize(pslot)]
                             cb_load(inout cb, REG_RAX(), REG_RBP(), s_off, 8, false)
@@ -6049,6 +6741,98 @@ fn mx_emit_func(
                     intpool_push(inout bc_rb, rb)
                     intpool_push(inout bc_off, pfx_off)
                     intpool_push(inout bc_len, pfx_len)
+                } else if op == MOP_ATOMIC_LOAD() {
+                    let sz = mx_ty_size(env, ins.ty_id)
+                    let signed = mx_ty_signed(env, ins.ty_id)
+                    if ins.a == rax_val {
+                        cb_mov_rr(inout cb, REG_RCX(), REG_RAX())
+                    } else {
+                        mx_load_v(inout cb, REG_RCX(), ins.a, fa)
+                    }
+                    cb_load(inout cb, REG_RAX(), REG_RCX(), 0, sz, signed)
+                    rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+                } else if op == MOP_ATOMIC_STORE() {
+                    let sz = mx_ty_size(env, ins.ty_id)
+                    if ins.b == rax_val and ins.a != rax_val {
+                        cb_mov_rr(inout cb, REG_R10(), REG_RAX())
+                        mx_load_v(inout cb, REG_RCX(), ins.a, fa)
+                        cb_mov_rr(inout cb, REG_RAX(), REG_R10())
+                    } else if ins.a == rax_val {
+                        cb_mov_rr(inout cb, REG_RCX(), REG_RAX())
+                        if ins.b == rax_val {
+                            cb_mov_rr(inout cb, REG_RAX(), REG_RCX())
+                        } else {
+                            mx_load_v(inout cb, REG_RAX(), ins.b, fa)
+                        }
+                    } else {
+                        mx_load_v(inout cb, REG_RCX(), ins.a, fa)
+                        mx_load_v(inout cb, REG_RAX(), ins.b, fa)
+                    }
+                    if ins.int_val == 4 {
+                        cb_xchg_mr(inout cb, REG_RCX(), REG_RAX(), sz)
+                    } else {
+                        cb_store(inout cb, REG_RCX(), 0, REG_RAX(), sz)
+                    }
+                    rax_val = -1
+                } else if op == MOP_ATOMIC_XADD() or op == MOP_ATOMIC_XCHG() {
+                    let sz = mx_ty_size(env, ins.ty_id)
+                    let signed = mx_ty_signed(env, ins.ty_id)
+                    if ins.b == rax_val and ins.a != rax_val {
+                        cb_mov_rr(inout cb, REG_R10(), REG_RAX())
+                        mx_load_v(inout cb, REG_RCX(), ins.a, fa)
+                        cb_mov_rr(inout cb, REG_RAX(), REG_R10())
+                    } else if ins.a == rax_val {
+                        cb_mov_rr(inout cb, REG_RCX(), REG_RAX())
+                        if ins.b == rax_val {
+                            cb_mov_rr(inout cb, REG_RAX(), REG_RCX())
+                        } else {
+                            mx_load_v(inout cb, REG_RAX(), ins.b, fa)
+                        }
+                    } else {
+                        mx_load_v(inout cb, REG_RCX(), ins.a, fa)
+                        mx_load_v(inout cb, REG_RAX(), ins.b, fa)
+                    }
+                    if op == MOP_ATOMIC_XADD() {
+                        cb_lock_xadd_mr(inout cb, REG_RCX(), REG_RAX(), sz)
+                    } else {
+                        cb_xchg_mr(inout cb, REG_RCX(), REG_RAX(), sz)
+                    }
+                    if sz == 4 and signed {
+                        cb_movsxd_rr(inout cb, REG_RAX(), REG_RAX())
+                    }
+                    rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+                } else if op == MOP_ATOMIC_CMPXCHG() {
+                    let sz = mx_ty_size(env, ins.ty_id)
+                    let signed = mx_ty_signed(env, ins.ty_id)
+                    if rax_val >= 0 {
+                        cb_mov_rr(inout cb, REG_R11(), REG_RAX())
+                    }
+                    if ins.a == rax_val {
+                        cb_mov_rr(inout cb, REG_R10(), REG_R11())
+                    } else {
+                        mx_load_v(inout cb, REG_R10(), ins.a, fa)
+                    }
+                    if ins.c == rax_val {
+                        cb_mov_rr(inout cb, REG_RCX(), REG_R11())
+                    } else {
+                        mx_load_v(inout cb, REG_RCX(), ins.c, fa)
+                    }
+                    if ins.b == rax_val {
+                        cb_mov_rr(inout cb, REG_RAX(), REG_R11())
+                    } else {
+                        mx_load_v(inout cb, REG_RAX(), ins.b, fa)
+                    }
+                    cb_lock_cmpxchg_mr(inout cb, REG_R10(), REG_RCX(), sz)
+                    if sz == 4 and signed {
+                        cb_movsxd_rr(inout cb, REG_RAX(), REG_RAX())
+                    }
+                    rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
+                } else if op == MOP_FENCE() {
+                    if ins.int_val == 99 {
+                        cb_pause(inout cb)
+                    } else if ins.int_val == 4 {
+                        cb_mfence(inout cb)
+                    }
                 } else if op == MOP_EV_LOAD() {
                     var pr = REG_RAX()
                     if ins.a != rax_val {
@@ -6189,6 +6973,19 @@ fn mx_emit_func(
                         cb_store(inout cb, pr, 0, vr, sz)
                     }
                 } else if op == MOP_GEP() {
+                    var dst_gpr_g: i32 = -1
+                    if ins.dst >= 0 { dst_gpr_g = fa.val_reg.ptr[usize(ins.dst)] }
+                    if dst_gpr_g >= 0 and ins.b < 0 and mx_fits_i32(ins.int_val) {
+                        var br = REG_RAX()
+                        if ins.a != rax_val { br = mx_get_reg(inout cb, ins.a, REG_RCX(), fa) }
+                        let coff = i32(ins.int_val)
+                        if coff == 0 {
+                            if dst_gpr_g != br { cb_mov_rr(inout cb, dst_gpr_g, br) }
+                        } else {
+                            cb_lea_mem(inout cb, dst_gpr_g, br, coff)
+                        }
+                        continue
+                    }
                     if ins.b < 0 {
                         mx_load_rax_v(inout cb, ins.a, rax_val, fa)
                         let coff = i32(ins.int_val)
@@ -6251,7 +7048,7 @@ fn mx_emit_func(
                         if sz < 8 {
                             let dsig = mx_ty_signed(env, dst_ty)
                             let az = i32(fa.val_zext_sz[usize(ins.a)])
-                            let skip_cast = az > 0 and ((not dsig and az <= sz) or (dsig and az < sz))
+                            let skip_cast = dst_ty != TID_BOOL() and az > 0 and ((not dsig and az <= sz) or (dsig and az < sz))
                             if not skip_cast {
                                 cb_cast_rax(inout cb, sz, dsig)
                             }
@@ -6502,7 +7299,7 @@ fn mx_emit_func(
                                     }
                                 }
                             } else {
-                                cb_cmp_ri(inout cb, REG_RAX(), imm)
+                                mx_emit_cmp_imm_zero_opt(inout cb, REG_RAX(), imm, op)
                                 cb_setcc_rax(inout cb, mx_cmp_cc(op, sig))
                             }
                         } else if op == MOP_AND() and rhs_v >= 0 and fa.is_const[usize(rhs_v)] != 0 and fa.const_val[usize(rhs_v)] == 0xFFFFFFFF {
@@ -6536,7 +7333,20 @@ fn mx_emit_func(
                         }
                         if op == MOP_ADD() or op == MOP_SUB() or op == MOP_MUL() or op == MOP_SHL() {
                             let rsz = mx_ty_size(env, ins.ty_id)
-                            if rsz < 8 { cb_cast_rax(inout cb, rsz, mx_ty_signed(env, ins.ty_id)) }
+                            if rsz < 8 {
+                                let dsig_b = mx_ty_signed(env, ins.ty_id)
+                                var skip_shl_cast = false
+                                if op == MOP_SHL() and not dsig_b and rhs_is_imm and lhs_v >= 0 {
+                                    let sk = i32(fa.const_val[usize(rhs_v)])
+                                    let saz = i32(fa.val_zext_sz[usize(lhs_v)])
+                                    if sk >= 0 and saz > 0 and (saz * 8 + sk <= rsz * 8) {
+                                        skip_shl_cast = true
+                                    }
+                                }
+                                if not skip_shl_cast {
+                                    cb_cast_rax(inout cb, rsz, dsig_b)
+                                }
+                            }
                         }
                         rax_val = mx_store_rax_v(inout cb, ins.dst, cur, m, fa)
                     }
@@ -6546,6 +7356,13 @@ fn mx_emit_func(
                     xmm0_val = -1
                 } else if op == MOP_CALL() or op == MOP_CALL_INDIRECT() {
                     if ins.b > max_out_args { max_out_args = ins.b }
+                    if op == MOP_CALL_INDIRECT() {
+                        if ins.c == rax_val and ins.c >= 0 {
+                            cb_mov_rr(inout cb, REG_R11(), REG_RAX())
+                        } else {
+                            mx_load_v(inout cb, REG_R11(), ins.c, fa)
+                        }
+                    }
                     if not is_linux {
                         // Windows x64 ABI: positional slots 0..3 (xmm0..xmm3 for floats, rcx/rdx/r8/r9 for ints), 4+ on stack
                         // Pass 1: stack args (slot >= 4) using R10 / xmm1 scratch so RAX and xmm0 stay intact
@@ -6668,13 +7485,21 @@ fn mx_emit_func(
                         }
                     }
                     if op == MOP_CALL_INDIRECT() {
-                        var fr = REG_RAX()
-                        if ins.c != rax_val { fr = mx_get_reg(inout cb, ins.c, REG_RAX(), fa) }
-                        cb_call_reg(inout cb, fr)
+                        cb_call_reg(inout cb, REG_R11())
                     } else {
                         let fidx = ty_find_fn(env, ins.sym)
                         if not is_linux and fidx >= 0 and env.funcs[usize(fidx)].is_extern != 0 {
                             cb_call_iat(inout cb, pe_imp_add(inout imp, ty_fn_dll(env, fidx), ins.sym))
+                            let rty = env.funcs[usize(fidx)].ret_ty_id
+                            if ins.dst >= 0 and rty >= 0 and usize(rty) < env.types_len {
+                                let rk = env.types[usize(rty)].kind
+                                if rk == TY_INT() or rk == TY_BOOL() {
+                                    let rsz = mx_ty_size(env, rty)
+                                    if rsz < 8 {
+                                        cb_cast_rax(inout cb, rsz, mx_ty_signed(env, rty))
+                                    }
+                                }
+                            }
                         } else if fidx >= 0 and usize(fidx) < fn_lbls.len {
                             cb_call_label(inout cb, fn_lbls.ptr[usize(fidx)])
                         } else {
@@ -6775,6 +7600,8 @@ fn mx_emit_func(
         if saved_regs > 0 {
             if not skip_sub_rsp {
                 cb_lea_mem(inout cb, REG_RSP(), REG_RBP(), -(saved_regs * 8))
+            } else if align_rsp_8 {
+                cb_add_ri(inout cb, REG_RSP(), 8)
             }
             var pri = saved_regs - 1
             while pri >= 0 {
@@ -6829,7 +7656,7 @@ fn mx_emit_func(
 // Uses zero VEX instructions so older CPUs print a clear message and exit(1) instead of SIGILL.
 fn mx_emit_avx2_startup_check(cb: inout CodeBuf, rdata: inout ByteBuf, imp: inout PeImports, is_linux: bool) {
     let msg_off = i32(rdata.len)
-    let msg = "pill: CPU lacks required AVX2/FMA3 support\n"
+    let msg = "pill: CPU lacks required AVX2/FMA3/BMI1 support\n"
     bytebuf_append(inout rdata, msg)
     let lbl_fail = cb_new_label(inout cb)
     let lbl_ok = cb_new_label(inout cb)
@@ -6847,12 +7674,12 @@ fn mx_emit_avx2_startup_check(cb: inout CodeBuf, rdata: inout ByteBuf, imp: inou
     cb_and_ri(inout cb, REG_RAX(), 6)
     cb_cmp_ri(inout cb, REG_RAX(), 6)
     cb_jcc(inout cb, CC_NE(), lbl_fail)
-    // cpuid(7, 0): check AVX2 (EBX bit 5 => 0x20)
+    // cpuid(7, 0): check AVX2 (EBX bit 5 => 0x20) + BMI1 (EBX bit 3 => 0x08) => 0x28
     cb_mov_ri64(inout cb, REG_RAX(), 7)
     cb_xor_rr(inout cb, REG_RCX(), REG_RCX())
     cb_emit2(inout cb, 0x0F, 0xA2) // cpuid
-    cb_and_ri(inout cb, REG_RBX(), 0x20)
-    cb_cmp_ri(inout cb, REG_RBX(), 0x20)
+    cb_and_ri(inout cb, REG_RBX(), 0x28)
+    cb_cmp_ri(inout cb, REG_RBX(), 0x28)
     cb_jcc(inout cb, CC_E(), lbl_ok)
 
     cb_bind_label(inout cb, lbl_fail)

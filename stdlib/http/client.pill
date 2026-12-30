@@ -1,0 +1,162 @@
+// stdlib/http/client.pill — Persistent keep-alive HTTP/1.1 client with chunked bodies and timeouts
+// Cross-platform (Windows & Linux).
+
+import std.core.os { * }
+import std.http.http { * }
+import std.net.tcp { * }
+import std.vec { * }
+
+pub struct HttpClientConn {
+    priv fd: i64,
+    priv leftover: Vec[u8],
+    priv timeout_ms: u64,
+    priv max_header_bytes: usize,
+    priv max_body_bytes: usize,
+    priv max_headers: usize,
+    priv closed: bool,
+}
+
+fn cli_push_bytes(out: inout Vec[u8], s: [u8]) {
+    var i: usize = 0
+    while i < s.len {
+        out.push(s[i])
+        i += 1
+    }
+}
+
+fn cli_push_u64_dec(out: inout Vec[u8], v: u64) {
+    if v == 0 {
+        out.push(b'0')
+        return
+    }
+    var tmp: [u8; 24] = [0; 24]
+    var n: usize = 0
+    var cur = v
+    while cur > 0 {
+        tmp[n] = b'0' + u8(cur % 10)
+        n += 1
+        cur = cur / 10
+    }
+    while n > 0 {
+        n -= 1
+        out.push(tmp[n])
+    }
+}
+
+impl HttpClientConn {
+    pub fn connect_ipv4(ip_be: u32, port: u16, timeout_ms: u64) -> Option[HttpClientConn] {
+        var res: Option[HttpClientConn] = None
+        let fd = tcp_connect_ipv4_timeout(ip_be, port, timeout_ms)
+        if fd >= 0 {
+            let _wt = tcp_set_write_timeout_ms(fd, timeout_ms)
+            let _rt = tcp_set_read_timeout_ms(fd, timeout_ms)
+            res = Some(Self {
+                fd: fd,
+                leftover: Vec[u8].with_cap(4096),
+                timeout_ms: timeout_ms,
+                max_header_bytes: 16384,
+                max_body_bytes: 4194304,
+                max_headers: 64,
+                closed: false,
+            })
+        }
+        return res
+    }
+
+    pub fn connect_ipv6(addr: [u8; 16], port: u16, timeout_ms: u64) -> Option[HttpClientConn] {
+        var res: Option[HttpClientConn] = None
+        let fd = tcp_connect_ipv6_timeout(addr, port, timeout_ms)
+        if fd >= 0 {
+            let _wt = tcp_set_write_timeout_ms(fd, timeout_ms)
+            let _rt = tcp_set_read_timeout_ms(fd, timeout_ms)
+            res = Some(Self {
+                fd: fd,
+                leftover: Vec[u8].with_cap(4096),
+                timeout_ms: timeout_ms,
+                max_header_bytes: 16384,
+                max_body_bytes: 4194304,
+                max_headers: 64,
+                closed: false,
+            })
+        }
+        return res
+    }
+
+    pub fn request(
+        inout self,
+        method: [u8],
+        path: [u8],
+        host: [u8],
+        content_type: [u8],
+        body: [u8],
+        keep_alive: bool,
+        chunked_req: bool,
+    ) -> Option[HttpResponseOwned] {
+        var res: Option[HttpResponseOwned] = None
+        if not self.closed and self.fd >= 0 {
+            var req = Vec[u8].with_cap(body.len + 160)
+            cli_push_bytes(inout req, method)
+            req.push(b' ')
+            cli_push_bytes(inout req, path)
+            cli_push_bytes(inout req, " HTTP/1.1\r\nHost: ")
+            cli_push_bytes(inout req, host)
+            if content_type.len > 0 {
+                cli_push_bytes(inout req, "\r\nContent-Type: ")
+                cli_push_bytes(inout req, content_type)
+            }
+            if chunked_req {
+                cli_push_bytes(inout req, "\r\nTransfer-Encoding: chunked")
+            } else if body.len > 0 {
+                cli_push_bytes(inout req, "\r\nContent-Length: ")
+                cli_push_u64_dec(inout req, u64(body.len))
+            }
+            if keep_alive {
+                cli_push_bytes(inout req, "\r\nConnection: keep-alive\r\n\r\n")
+            } else {
+                cli_push_bytes(inout req, "\r\nConnection: close\r\n\r\n")
+            }
+            if chunked_req {
+                let enc = http_encode_chunked(body)
+                cli_push_bytes(inout req, enc.as_slice())
+            } else if body.len > 0 {
+                cli_push_bytes(inout req, body)
+            }
+            let rsl = req.as_slice()
+            let w = unsafe { tcp_write_all_fd(self.fd, rsl.ptr, rsl.len) }
+            if w == i64(rsl.len) {
+                var ka = keep_alive
+                let deadline = os_monotonic_ns() + self.timeout_ms * 1000000
+                res = http_read_response_from_fd(
+                    self.fd,
+                    inout self.leftover,
+                    self.max_header_bytes,
+                    self.max_body_bytes,
+                    self.max_headers,
+                    deadline,
+                    inout ka,
+                )
+                if not ka {
+                    self.close()
+                }
+            } else {
+                self.close()
+            }
+        }
+        return res
+    }
+
+    pub fn close(inout self) {
+        if self.fd >= 0 {
+            let _c = tcp_close_fd(self.fd)
+            self.fd = -1
+        }
+        self.closed = true
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        if self.fd >= 0 {
+            let _c = tcp_close_fd(self.fd)
+        }
+    }
+}

@@ -1,0 +1,68 @@
+// examples/stage3_core_stdlib.pill — Cross-platform demo of Stage 3 core standard library
+// Works identically on Windows x86-64 and Linux x86-64 (zero libc, zero external packages).
+//   pillc run examples/stage3_core_stdlib.pill
+//   pillc build --target=linux examples/stage3_core_stdlib.pill -o /tmp/stage3_core
+
+import std.base64 { * }
+import std.hash { * }
+import std.hex { * }
+import std.map { Map }
+import std.mem { TestAllocator }
+import std.set { Set }
+import std.sort { * }
+import std.string { * }
+import std.vec { Vec }
+
+fn main() -> i32 {
+    // 1. Generic Vec[i64] with indexing and RAII Drop
+    var v = Vec[i64].new()
+    v.push(30)
+    v.push(10)
+    v.push(20)
+    v[0] = 40
+    if v.len() != 3 or v[0] != 40 { return 1 }
+
+    // 2. Sorting & binary search
+    var s = v.as_slice()
+    sort_slice(inout s)
+    if not is_sorted(s) { return 2 }
+    match binary_search(s, 20) {
+        Some(idx) => { if idx != 1 { return 3 } },
+        None => { return 3 },
+    }
+
+    // 3. Map[String, i64] (randomized per-map hash seed) & Set[i64]
+    var m = Map[String, i64].new()
+    m.insert(String.from_bytes("alpha"), 1)
+    m.insert(String.from_bytes("beta"), 2)
+    match m.get(String.from_bytes("beta")) {
+        Some(val) => { if val != 2 { return 4 } },
+        None => { return 4 },
+    }
+    var st = Set[i64].new()
+    if not st.insert(7) or st.insert(7) or not st.contains(7) { return 5 }
+
+    // 4. String search, UTF-8 validation, and iterators
+    if not utf8_valid("hello") or str_find("abracadabra", "cada") != 4 { return 6 }
+    var parts: usize = 0
+    for p in str_split("a,b,c", ",") {
+        if p.len == 1 { parts += 1 }
+    }
+    if parts != 3 { return 7 }
+
+    // 5. Hex, Base64, CRC32, and XXH64
+    let hx = hex_encode("Pill")
+    if hx.as_bytes() != "50696c6c" { return 8 }
+    let b64 = base64_encode("foobar")
+    if b64.as_bytes() != "Zm9vYmFy" { return 9 }
+    if crc32("123456789") != 0xCBF43926 { return 10 }
+    if xxhash64("abc", 0) != 0x44bc2cf5ad770999 { return 11 }
+
+    // 6. TestAllocator leak check
+    var ta = TestAllocator.new()
+    let p = ta.alloc(64, 8)
+    if (p as usize) == 0 { return 12 }
+    if not ta.free(p, 64, 8) or ta.has_leaks() { return 13 }
+
+    return 0
+}

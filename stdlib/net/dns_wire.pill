@@ -1,0 +1,145 @@
+// stdlib/net/dns_wire.pill — Shared pure-Pill RFC 1035 DNS UDP wire query encoder/decoder
+// Cross-platform (Windows & Linux); zero heap allocation.
+
+import std.core.os { * }
+import std.net.udp { * }
+
+pub struct DnsResult {
+    pub ok: bool,
+    pub is_v6: bool,
+    pub ipv4_be: u32,
+    pub ipv6: [u8; 16],
+}
+
+pub pea fn dns_fail() -> DnsResult {
+    return DnsResult { ok: false, is_v6: false, ipv4_be: 0, ipv6: [0; 16] }
+}
+
+pea fn dns_skip_name(msg: [u8], start: usize) -> usize {
+    var pos = start
+    var hops: usize = 0
+    while pos < msg.len and hops < 128 {
+        let b = msg[pos]
+        if b == 0 {
+            return pos + 1
+        }
+        if (b & 0xC0) == 0xC0 {
+            if pos + 1 >= msg.len { return msg.len + 1 }
+            return pos + 2
+        }
+        if (b & 0xC0) != 0 { return msg.len + 1 }
+        pos = pos + 1 + usize(b)
+        hops += 1
+    }
+    return msg.len + 1
+}
+
+pub pea fn dns_encode_query(host: [u8], txid: u16, want_aaaa: bool, out: inout [u8; 512]) -> usize {
+    if host.len == 0 or host.len > 253 { return 0 }
+    var buf: [u8; 512] = [0; 512]
+    buf[0] = u8((u32(txid) >> 8) & 0xFF)
+    buf[1] = u8(u32(txid) & 0xFF)
+    buf[2] = 0x01 // RD = 1
+    buf[3] = 0x00
+    buf[4] = 0x00
+    buf[5] = 0x01 // QDCOUNT = 1
+    var pos: usize = 12
+    var label_start: usize = 0
+    var i: usize = 0
+    while i <= host.len {
+        if i == host.len or host[i] == b'.' {
+            let llen = i - label_start
+            if llen == 0 {
+                if i == host.len { break }
+                return 0
+            }
+            if llen > 63 or pos + 1 + llen + 5 >= 512 { return 0 }
+            buf[pos] = u8(llen)
+            pos += 1
+            var k: usize = 0
+            while k < llen {
+                buf[pos] = host[label_start + k]
+                pos += 1
+                k += 1
+            }
+            label_start = i + 1
+        }
+        i += 1
+    }
+    buf[pos] = 0
+    pos += 1
+    buf[pos] = 0
+    if want_aaaa { buf[pos + 1] = 28 } else { buf[pos + 1] = 1 }
+    buf[pos + 2] = 0
+    buf[pos + 3] = 1 // IN class
+    pos += 4
+    out = buf
+    return pos
+}
+
+pub pea fn dns_decode_response(msg: [u8], expected_txid: u16, want_aaaa: bool) -> DnsResult {
+    if msg.len < 12 { return dns_fail() }
+    let txid = u16((u32(msg[0]) << 8) | u32(msg[1]))
+    if txid != expected_txid { return dns_fail() }
+    // QR must be 1, RCODE must be 0
+    if (msg[2] & 0x80) == 0 or (msg[3] & 0x0F) != 0 { return dns_fail() }
+    let qdcount = (u32(msg[4]) << 8) | u32(msg[5])
+    let ancount = (u32(msg[6]) << 8) | u32(msg[7])
+    var pos: usize = 12
+    var q: u32 = 0
+    while q < qdcount {
+        pos = dns_skip_name(msg, pos)
+        if pos + 4 > msg.len { return dns_fail() }
+        pos += 4
+        q += 1
+    }
+    var a: u32 = 0
+    while a < ancount {
+        pos = dns_skip_name(msg, pos)
+        if pos + 10 > msg.len { return dns_fail() }
+        let rtype = (u32(msg[pos]) << 8) | u32(msg[pos + 1])
+        let rclass = (u32(msg[pos + 2]) << 8) | u32(msg[pos + 3])
+        let rdlen = usize((u32(msg[pos + 8]) << 8) | u32(msg[pos + 9]))
+        pos += 10
+        if pos + rdlen > msg.len { return dns_fail() }
+        if rclass == 1 and not want_aaaa and rtype == 1 and rdlen == 4 {
+            let ip_be = u32(msg[pos]) | (u32(msg[pos + 1]) << 8) | (u32(msg[pos + 2]) << 16) | (u32(msg[pos + 3]) << 24)
+            return DnsResult { ok: true, is_v6: false, ipv4_be: ip_be, ipv6: [0; 16] }
+        }
+        if rclass == 1 and want_aaaa and rtype == 28 and rdlen == 16 {
+            var v6: [u8; 16] = [0; 16]
+            var k: usize = 0
+            while k < 16 {
+                v6[k] = msg[pos + k]
+                k += 1
+            }
+            return DnsResult { ok: true, is_v6: true, ipv4_be: 0, ipv6: v6 }
+        }
+        pos += rdlen
+        a += 1
+    }
+    return dns_fail()
+}
+
+pub fn dns_query_udp_ipv4(server_ip_be: u32, server_port: u16, host: [u8], want_aaaa: bool, timeout_ms: u64) -> DnsResult {
+    var req: [u8; 512] = [0; 512]
+    let txid = u16(os_random_u64() & 0xFFFF)
+    let rlen = dns_encode_query(host, txid, want_aaaa, inout req)
+    if rlen == 0 { return dns_fail() }
+    var local_port: u16 = 0
+    let fd = udp_bind_ipv4(0, 0, inout local_port)
+    if fd < 0 { return dns_fail() }
+    let _to = udp_set_read_timeout_ms(fd, timeout_ms)
+    let sent = udp_send_to_ipv4(fd, server_ip_be, server_port, req[0..rlen])
+    if sent != i64(rlen) {
+        let _c = udp_close(fd)
+        return dns_fail()
+    }
+    var resp: [u8; 512] = [0; 512]
+    var from_ip: u32 = 0
+    var from_port: u16 = 0
+    let n = unsafe { udp_recv_from_ipv4(fd, (&resp[0]) as *mut u8, 512, inout from_ip, inout from_port) }
+    let _c = udp_close(fd)
+    if n < 12 { return dns_fail() }
+    return dns_decode_response(resp[0..usize(n)], txid, want_aaaa)
+}

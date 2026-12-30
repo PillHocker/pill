@@ -1,0 +1,108 @@
+// stdlib/net/udp.pill — Winsock2 IPv4/IPv6 UDP sockets with read timeouts (Windows x86-64)
+// Automatically swapped for stdlib/net/udp_linux.pill when building with --target=linux.
+
+import std.net.tcp { * }
+
+extern "C" from "ws2_32.dll" fn socket(af: i32, sock_type: i32, protocol: i32) -> i64
+extern "C" from "ws2_32.dll" fn setsockopt(s: i64, level: i32, optname: i32, optval: *u8, optlen: i32) -> i32
+extern "C" from "ws2_32.dll" fn bind(s: i64, name: *u8, namelen: i32) -> i32
+extern "C" from "ws2_32.dll" fn getsockname(s: i64, name: *mut u8, namelen: *mut i32) -> i32
+extern "C" from "ws2_32.dll" fn sendto(s: i64, buf: *u8, len: i32, flags: i32, to: *u8, tolen: i32) -> i32
+extern "C" from "ws2_32.dll" fn recvfrom(s: i64, buf: *mut u8, len: i32, flags: i32, from: *mut u8, fromlen: *mut i32) -> i32
+extern "C" from "ws2_32.dll" fn closesocket(s: i64) -> i32
+
+pub fn udp_bind_ipv4(ip_be: u32, port: u16, out_port: inout u16) -> i64 {
+    let _init = tcp_init()
+    unsafe {
+        let fd = socket(2, 2, 17)
+        if fd < 0 { return fd }
+        var sa = SockAddrIn { family: 2, port_be: net_htons(port), addr_be: ip_be, zero: 0 }
+        if bind(fd, (&sa) as *u8, 16) != 0 {
+            closesocket(fd)
+            return -1
+        }
+        var bound = SockAddrIn { family: 0, port_be: 0, addr_be: 0, zero: 0 }
+        var blen: i32 = 16
+        if getsockname(fd, (&bound) as *mut u8, &blen) != 0 {
+            closesocket(fd)
+            return -1
+        }
+        out_port = net_htons(bound.port_be)
+        return fd
+    }
+}
+
+pub fn udp_bind_ipv6(addr: [u8; 16], port: u16, out_port: inout u16) -> i64 {
+    let _init = tcp_init()
+    unsafe {
+        let fd = socket(23, 2, 17)
+        if fd < 0 { return fd }
+        var one: i32 = 1
+        let _v6 = setsockopt(fd, 41, 27, (&one) as *u8, 4)
+        var sa = SockAddrIn6 { family: 23, port_be: net_htons(port), flowinfo: 0, addr: addr, scope_id: 0 }
+        if bind(fd, (&sa) as *u8, 28) != 0 {
+            closesocket(fd)
+            return -1
+        }
+        var bound = SockAddrIn6 { family: 0, port_be: 0, flowinfo: 0, addr: [0; 16], scope_id: 0 }
+        var blen: i32 = 28
+        if getsockname(fd, (&bound) as *mut u8, &blen) != 0 {
+            closesocket(fd)
+            return -1
+        }
+        out_port = net_htons(bound.port_be)
+        return fd
+    }
+}
+
+pub fn udp_set_read_timeout_ms(fd: i64, ms: u64) -> bool {
+    var v: u32 = 0xFFFFFFFE
+    if ms < u64(0xFFFFFFFE) { v = u32(ms) }
+    return unsafe { setsockopt(fd, 65535, 4102, (&v) as *u8, 4) } == 0
+}
+
+pub fn udp_send_to_ipv4(fd: i64, ip_be: u32, port: u16, data: [u8]) -> i64 {
+    unsafe {
+        var sa = SockAddrIn { family: 2, port_be: net_htons(port), addr_be: ip_be, zero: 0 }
+        let r = sendto(fd, data.ptr, i32(data.len), 0, (&sa) as *u8, 16)
+        if r < 0 { return -1 }
+        return i64(r)
+    }
+}
+
+pub fn udp_recv_from_ipv4(fd: i64, buf: *mut u8, cap: usize, out_ip: inout u32, out_port: inout u16) -> i64 {
+    unsafe {
+        var from = SockAddrIn { family: 0, port_be: 0, addr_be: 0, zero: 0 }
+        var flen: i32 = 16
+        let n = recvfrom(fd, buf, i32(cap), 0, (&from) as *mut u8, &flen)
+        if n < 0 { return -1 }
+        out_ip = from.addr_be
+        out_port = net_htons(from.port_be)
+        return i64(n)
+    }
+}
+
+pub fn udp_send_to_ipv6(fd: i64, addr: [u8; 16], port: u16, data: [u8]) -> i64 {
+    unsafe {
+        var sa = SockAddrIn6 { family: 23, port_be: net_htons(port), flowinfo: 0, addr: addr, scope_id: 0 }
+        let r = sendto(fd, data.ptr, i32(data.len), 0, (&sa) as *u8, 28)
+        if r < 0 { return -1 }
+        return i64(r)
+    }
+}
+
+pub fn udp_recv_from_ipv6(fd: i64, buf: *mut u8, cap: usize, out_addr: inout [u8; 16], out_port: inout u16) -> i64 {
+    unsafe {
+        var from = SockAddrIn6 { family: 0, port_be: 0, flowinfo: 0, addr: [0; 16], scope_id: 0 }
+        var flen: i32 = 28
+        let n = recvfrom(fd, buf, i32(cap), 0, (&from) as *mut u8, &flen)
+        if n < 0 { return -1 }
+        out_addr = from.addr
+        out_port = net_htons(from.port_be)
+        return i64(n)
+    }
+}
+
+pub fn udp_close(fd: i64) -> i32 {
+    return unsafe { closesocket(fd) }
+}

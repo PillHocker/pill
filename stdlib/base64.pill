@@ -1,0 +1,136 @@
+// stdlib/base64.pill — Strict RFC 4648 Base64 & URL-safe Base64 encoding/decoding
+
+import std.string { String }
+import std.vec { Vec }
+
+pub struct Base64Error {
+    pub msg: [u8],
+    pub offset: usize,
+}
+
+pea fn b64_enc_char(v: u8, url_safe: bool) -> u8 {
+    if v < 26 { return b'A' + v }
+    if v < 52 { return b'a' + (v - 26) }
+    if v < 62 { return b'0' + (v - 52) }
+    if v == 62 {
+        if url_safe { return b'-' }
+        return b'+'
+    }
+    if url_safe { return b'_' }
+    return b'/'
+}
+
+pea fn b64_dec_char(b: u8, url_safe: bool) -> i32 {
+    if b >= b'A' and b <= b'Z' { return i32(b - b'A') }
+    if b >= b'a' and b <= b'z' { return i32(b - b'a') + 26 }
+    if b >= b'0' and b <= b'9' { return i32(b - b'0') + 52 }
+    if url_safe {
+        if b == b'-' { return 62 }
+        if b == b'_' { return 63 }
+    } else {
+        if b == b'+' { return 62 }
+        if b == b'/' { return 63 }
+    }
+    return -1
+}
+
+fn b64_encode_impl(data: [u8], url_safe: bool) -> String {
+    let out_len = ((data.len + 2) / 3) * 4
+    var out = String.with_cap(out_len)
+    var i: usize = 0
+    while i + 3 <= data.len {
+        let triple = (u32(data[i]) << 16) | (u32(data[i + 1]) << 8) | u32(data[i + 2])
+        out.push_byte(b64_enc_char(u8((triple >> 18) & 63), url_safe))
+        out.push_byte(b64_enc_char(u8((triple >> 12) & 63), url_safe))
+        out.push_byte(b64_enc_char(u8((triple >> 6) & 63), url_safe))
+        out.push_byte(b64_enc_char(u8(triple & 63), url_safe))
+        i += 3
+    }
+    let rem = data.len - i
+    if rem == 1 {
+        let triple = u32(data[i]) << 16
+        out.push_byte(b64_enc_char(u8((triple >> 18) & 63), url_safe))
+        out.push_byte(b64_enc_char(u8((triple >> 12) & 63), url_safe))
+        out.push_byte(b'=')
+        out.push_byte(b'=')
+    } else if rem == 2 {
+        let triple = (u32(data[i]) << 16) | (u32(data[i + 1]) << 8)
+        out.push_byte(b64_enc_char(u8((triple >> 18) & 63), url_safe))
+        out.push_byte(b64_enc_char(u8((triple >> 12) & 63), url_safe))
+        out.push_byte(b64_enc_char(u8((triple >> 6) & 63), url_safe))
+        out.push_byte(b'=')
+    }
+    return out
+}
+
+fn b64_decode_impl(s: [u8], url_safe: bool) -> Result[Vec[u8], Base64Error] {
+    if s.len == 0 {
+        return Ok(Vec[u8].new())
+    }
+    if (s.len & 3) != 0 {
+        return Err(Base64Error { msg: "base64 length is not a multiple of 4", offset: s.len })
+    }
+    var out = Vec[u8].with_cap((s.len / 4) * 3)
+    var i: usize = 0
+    while i < s.len {
+        let is_last = (i + 4) == s.len
+        let c0 = s[i]
+        let c1 = s[i + 1]
+        let c2 = s[i + 2]
+        let c3 = s[i + 3]
+
+        let v0 = b64_dec_char(c0, url_safe)
+        if v0 < 0 {
+            return Err(Base64Error { msg: "invalid base64 character", offset: i })
+        }
+        let v1 = b64_dec_char(c1, url_safe)
+        if v1 < 0 {
+            return Err(Base64Error { msg: "invalid base64 character", offset: i + 1 })
+        }
+        if c2 == b'=' {
+            if not is_last {
+                return Err(Base64Error { msg: "misplaced base64 padding", offset: i + 2 })
+            }
+            if c3 != b'=' {
+                return Err(Base64Error { msg: "invalid base64 padding", offset: i + 3 })
+            }
+            // Non-canonical trailing bits must be zero (RFC 4648 Section 3.5).
+            if (v1 & 0x0F) != 0 {
+                return Err(Base64Error { msg: "non-zero base64 padding bits", offset: i + 1 })
+            }
+            out.push(u8((v0 << 2) | (v1 >> 4)))
+        } else {
+            let v2 = b64_dec_char(c2, url_safe)
+            if v2 < 0 {
+                return Err(Base64Error { msg: "invalid base64 character", offset: i + 2 })
+            }
+            if c3 == b'=' {
+                if not is_last {
+                    return Err(Base64Error { msg: "misplaced base64 padding", offset: i + 3 })
+                }
+                if (v2 & 0x03) != 0 {
+                    return Err(Base64Error { msg: "non-zero base64 padding bits", offset: i + 2 })
+                }
+                let triple = (u32(v0) << 18) | (u32(v1) << 12) | (u32(v2) << 6)
+                out.push(u8((triple >> 16) & 0xFF))
+                out.push(u8((triple >> 8) & 0xFF))
+            } else {
+                let v3 = b64_dec_char(c3, url_safe)
+                if v3 < 0 {
+                    return Err(Base64Error { msg: "invalid base64 character", offset: i + 3 })
+                }
+                let triple = (u32(v0) << 18) | (u32(v1) << 12) | (u32(v2) << 6) | u32(v3)
+                out.push(u8((triple >> 16) & 0xFF))
+                out.push(u8((triple >> 8) & 0xFF))
+                out.push(u8(triple & 0xFF))
+            }
+        }
+        i += 4
+    }
+    return Ok(out)
+}
+
+pub fn base64_encode(data: [u8]) -> String { return b64_encode_impl(data, false) }
+pub fn base64_url_encode(data: [u8]) -> String { return b64_encode_impl(data, true) }
+pub fn base64_decode(s: [u8]) -> Result[Vec[u8], Base64Error] { return b64_decode_impl(s, false) }
+pub fn base64_url_decode(s: [u8]) -> Result[Vec[u8], Base64Error] { return b64_decode_impl(s, true) }

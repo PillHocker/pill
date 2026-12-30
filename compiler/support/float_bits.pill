@@ -1,0 +1,290 @@
+// compiler/support/float_bits.pill — Exact IEEE-754 Binary64/Binary32 software arithmetic
+
+// ---------- Exact IEEE-754 Binary64 Software Arithmetic for Constant Folding ----------
+
+pub fn mir_f64_is_nan(bits: u64) -> bool {
+    return ((bits >> 52) & 0x7FF) == 0x7FF and (bits & 0x000FFFFFFFFFFFFF) != 0
+}
+
+pub fn mir_f64_is_inf(bits: u64) -> bool {
+    return (bits & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000
+}
+
+pub fn mir_f64_is_zero(bits: u64) -> bool {
+    return (bits & 0x7FFFFFFFFFFFFFFF) == 0
+}
+
+fn mir_f64_unpack(bits: u64, out_e: inout i32) -> u64 {
+    let exp = i32((bits >> 52) & 0x7FF)
+    var frac = bits & 0x000FFFFFFFFFFFFF
+    if exp == 0 {
+        var e: i32 = -1022
+        while (frac & (u64(1) << 52)) == 0 {
+            frac = frac << 1
+            e -= 1
+        }
+        out_e = e
+        return frac
+    }
+    out_e = exp - 1023
+    return (u64(1) << 52) | frac
+}
+
+// Pack normalized 56-bit significand `sig_grs` (bit 55 set, bits 2..0 = G/R/S) with exact RNE rounding.
+fn mir_f64_pack_rne(sign: u64, e: i32, sig_grs: u64) -> u64 {
+    let sbit = sign << 63
+    var biased = e + 1023
+    if biased >= 2047 {
+        return sbit | 0x7FF0000000000000
+    }
+    if biased <= 0 {
+        let sh = 1 - biased
+        if sh >= 57 {
+            return sbit
+        }
+        var s = sig_grs
+        let mask = (u64(1) << u64(sh)) - 1
+        let lost = s & mask
+        s = s >> u64(sh)
+        if lost != 0 { s = s | 1 }
+        let grs = s & 7
+        var q = s >> 3
+        if grs > 4 or (grs == 4 and (q & 1) != 0) {
+            q += 1
+        }
+        if q >= (u64(1) << 52) {
+            return sbit | (u64(1) << 52)
+        }
+        return sbit | q
+    }
+    let grs = sig_grs & 7
+    var q = sig_grs >> 3
+    if grs > 4 or (grs == 4 and (q & 1) != 0) {
+        q += 1
+    }
+    if q >= (u64(1) << 53) {
+        q = q >> 1
+        biased += 1
+        if biased >= 2047 {
+            return sbit | 0x7FF0000000000000
+        }
+    }
+    return sbit | (u64(biased) << 52) | (q & 0x000FFFFFFFFFFFFF)
+}
+
+pub fn mir_f64_add_bits(a: u64, b: u64) -> u64 {
+    let qnan: u64 = 0x7FF8000000000000
+    if mir_f64_is_nan(a) or mir_f64_is_nan(b) { return qnan }
+    let a_inf = mir_f64_is_inf(a)
+    let b_inf = mir_f64_is_inf(b)
+    if a_inf or b_inf {
+        if a_inf and b_inf {
+            if (a >> 63) != (b >> 63) { return qnan }
+            return a
+        }
+        if a_inf { return a }
+        return b
+    }
+    let a_z = mir_f64_is_zero(a)
+    let b_z = mir_f64_is_zero(b)
+    if a_z and b_z {
+        if (a >> 63) != 0 and (b >> 63) != 0 { return 0x8000000000000000 }
+        return 0
+    }
+    if a_z { return b }
+    if b_z { return a }
+
+    var sa = a >> 63
+    var sb = b >> 63
+    var ea: i32 = 0
+    var eb: i32 = 0
+    var ma = mir_f64_unpack(a, inout ea)
+    var mb = mir_f64_unpack(b, inout eb)
+    if ea < eb or (ea == eb and ma < mb) {
+        let ts = sa; sa = sb; sb = ts
+        let te = ea; ea = eb; eb = te
+        let tm = ma; ma = mb; mb = tm
+    }
+    ma = ma << 3
+    mb = mb << 3
+    let diff = ea - eb
+    if diff >= 57 {
+        mb = 1
+    } else if diff > 0 {
+        let lost = mb & ((u64(1) << u64(diff)) - 1)
+        mb = mb >> u64(diff)
+        if lost != 0 { mb = mb | 1 }
+    }
+    if sa == sb {
+        var res = ma + mb
+        if (res & (u64(1) << 56)) != 0 {
+            let st = res & 1
+            res = (res >> 1) | st
+            ea += 1
+        }
+        return mir_f64_pack_rne(sa, ea, res)
+    }
+    if ma == mb { return 0 }
+    var res = ma - mb
+    while (res & (u64(1) << 55)) == 0 {
+        res = res << 1
+        ea -= 1
+    }
+    return mir_f64_pack_rne(sa, ea, res)
+}
+
+pub fn mir_f64_mul_bits(a: u64, b: u64) -> u64 {
+    let qnan: u64 = 0x7FF8000000000000
+    let rs = (a ^ b) >> 63
+    if mir_f64_is_nan(a) or mir_f64_is_nan(b) { return qnan }
+    let a_inf = mir_f64_is_inf(a)
+    let b_inf = mir_f64_is_inf(b)
+    let a_z = mir_f64_is_zero(a)
+    let b_z = mir_f64_is_zero(b)
+    if (a_inf and b_z) or (b_inf and a_z) { return qnan }
+    if a_inf or b_inf { return (rs << 63) | 0x7FF0000000000000 }
+    if a_z or b_z { return rs << 63 }
+
+    var ea: i32 = 0
+    var eb: i32 = 0
+    let ma = mir_f64_unpack(a, inout ea)
+    let mb = mir_f64_unpack(b, inout eb)
+    let a0 = ma & 0xFFFFFFFF
+    let a1 = ma >> 32
+    let b0 = mb & 0xFFFFFFFF
+    let b1 = mb >> 32
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let mid = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF)
+    let lo = (p00 & 0xFFFFFFFF) | ((mid & 0xFFFFFFFF) << 32)
+    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+    var re = ea + eb
+    var sig: u64 = 0
+    if (hi & (u64(1) << 41)) != 0 {
+        re += 1
+        sig = (hi << 14) | (lo >> 50)
+        if (lo & ((u64(1) << 50) - 1)) != 0 { sig = sig | 1 }
+    } else {
+        sig = (hi << 15) | (lo >> 49)
+        if (lo & ((u64(1) << 49) - 1)) != 0 { sig = sig | 1 }
+    }
+    return mir_f64_pack_rne(rs, re, sig)
+}
+
+pub fn mir_f64_div_bits(a: u64, b: u64) -> u64 {
+    let qnan: u64 = 0x7FF8000000000000
+    let rs = (a ^ b) >> 63
+    if mir_f64_is_nan(a) or mir_f64_is_nan(b) { return qnan }
+    let a_inf = mir_f64_is_inf(a)
+    let b_inf = mir_f64_is_inf(b)
+    let a_z = mir_f64_is_zero(a)
+    let b_z = mir_f64_is_zero(b)
+    if (a_inf and b_inf) or (a_z and b_z) { return qnan }
+    if a_inf or b_z { return (rs << 63) | 0x7FF0000000000000 }
+    if a_z or b_inf { return rs << 63 }
+
+    var ea: i32 = 0
+    var eb: i32 = 0
+    var rem = mir_f64_unpack(a, inout ea)
+    let mb = mir_f64_unpack(b, inout eb)
+    var re = ea - eb
+    if rem < mb {
+        rem = rem << 1
+        re -= 1
+    }
+    var q: u64 = 0
+    var step: i32 = 0
+    while step < 55 {
+        q = q << 1
+        if rem >= mb {
+            rem = rem - mb
+            q = q | 1
+        }
+        rem = rem << 1
+        step += 1
+    }
+    q = q << 1
+    if rem != 0 { q = q | 1 }
+    return mir_f64_pack_rne(rs, re, q)
+}
+
+pub fn mir_f32_to_f64_bits(bits: u64) -> u64 {
+    let s = (bits >> 31) & 1
+    let exp = i32((bits >> 23) & 0xFF)
+    var frac = bits & 0x7FFFFF
+    if exp == 0 {
+        if frac == 0 { return s << 63 }
+        var e: i32 = -126
+        while (frac & (u64(1) << 23)) == 0 {
+            frac = frac << 1
+            e -= 1
+        }
+        frac = frac & 0x7FFFFF
+        return (s << 63) | (u64(e + 1023) << 52) | (frac << 29)
+    }
+    if exp == 0xFF {
+        if frac != 0 { return 0x7FF8000000000000 }
+        return (s << 63) | 0x7FF0000000000000
+    }
+    return (s << 63) | (u64(exp - 127 + 1023) << 52) | (frac << 29)
+}
+
+pub fn mir_f64_to_f32_bits(bits: u64) -> u64 {
+    let s = (bits >> 63) & 1
+    if mir_f64_is_nan(bits) { return 0x7FC00000 }
+    if mir_f64_is_inf(bits) { return (s << 31) | 0x7F800000 }
+    if mir_f64_is_zero(bits) { return s << 31 }
+    var e: i32 = 0
+    let sig = mir_f64_unpack(bits, inout e) // bit 52 set
+    // Shift from 53-bit significand to 24-bit significand + 3 GRS bits (total 27 bits -> right shift 26)
+    var biased = e + 127
+    if biased >= 255 { return (s << 31) | 0x7F800000 }
+    var sh: i32 = 26
+    if biased <= 0 {
+        sh = 26 + (1 - biased)
+        biased = 0
+    }
+    if sh >= 56 { return s << 31 }
+    var q = sig >> u64(sh)
+    let rem_mask = (u64(1) << u64(sh)) - 1
+    if (sig & rem_mask) != 0 { q = q | 1 }
+    let grs = q & 7
+    q = q >> 3
+    if grs > 4 or (grs == 4 and (q & 1) != 0) {
+        q += 1
+        if biased == 0 and (q & (u64(1) << 23)) != 0 {
+            biased = 1
+        } else if (q & (u64(1) << 24)) != 0 {
+            q = q >> 1
+            biased += 1
+            if biased >= 255 { return (s << 31) | 0x7F800000 }
+        }
+    }
+    return (s << 31) | (u64(biased) << 23) | (q & 0x7FFFFF)
+}
+
+pub fn mir_i64_to_f64_bits(v: i64) -> u64 {
+    if v == 0 { return 0 }
+    var sign: u64 = 0
+    var mag: u64 = u64(v)
+    if v < 0 {
+        sign = 1
+        mag = u64(0 - v)
+    }
+    var msb: i32 = 63
+    while msb > 0 and (mag & (u64(1) << u64(msb))) == 0 {
+        msb -= 1
+    }
+    var sig_grs: u64 = 0
+    if msb <= 55 {
+        sig_grs = mag << u64(55 - msb)
+    } else {
+        let sh = u64(msb - 55)
+        sig_grs = mag >> sh
+        if (mag & ((u64(1) << sh) - 1)) != 0 { sig_grs = sig_grs | 1 }
+    }
+    return mir_f64_pack_rne(sign, msb, sig_grs)
+}
+

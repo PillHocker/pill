@@ -19,6 +19,7 @@ type Codegen struct {
 	breakLbls   []int
 	contLbls    []int
 	targetLinux bool
+	chkstkLbl   int
 }
 
 var argRegs = [4]int{RCX, RDX, R8, R9}
@@ -77,6 +78,8 @@ func CompileToELF(prog *Program, checker *Checker, outPath string) error {
 	g.code.emit(0x0F, 0x05)  // syscall
 	g.code.emit(0xF4)        // hlt
 
+	g.chkstkLbl = g.emitChkstk()
+
 	for _, fn := range externs {
 		g.code.BindLabel(g.fnLabels[fn.Name])
 		emitLinuxSyscallStub(g.code, fn.Name)
@@ -127,6 +130,8 @@ func CompileToPE(prog *Program, checker *Checker, outPath string) error {
 	g.code.CallIAT(exitSlot)
 	g.code.emit(0xCC) // unreachable trap
 
+	g.chkstkLbl = g.emitChkstk()
+
 	for _, fn := range prog.Funcs {
 		if fn.Extern {
 			continue
@@ -137,6 +142,27 @@ func CompileToPE(prog *Program, checker *Checker, outPath string) error {
 	}
 
 	return WritePE32Plus(outPath, g.code, g.rdata)
+}
+
+func (g *Codegen) emitChkstk() int {
+	chkLbl := g.code.NewLabel()
+	probeLoop := g.code.NewLabel()
+	probeDone := g.code.NewLabel()
+	g.code.BindLabel(chkLbl)
+	g.code.Pop(R11)
+	g.code.MovRR(R10, RSP)
+	g.code.SubRR(R10, RAX)
+	g.code.BindLabel(probeLoop)
+	g.code.SubRspImm(4096)
+	g.code.CmpRR(RSP, R10)
+	g.code.Jcc(CC_BE, probeDone)
+	g.code.Load(RAX, RSP, 0, 8, false)
+	g.code.Jmp(probeLoop)
+	g.code.BindLabel(probeDone)
+	g.code.MovRR(RSP, R10)
+	g.code.Load(RAX, RSP, 0, 8, false)
+	g.code.emit(rex(0, 0, 0, 1), 0xFF, modrm(3, 4, R11)) // jmp r11
+	return chkLbl
 }
 
 func (g *Codegen) addRData(data []byte) int {
@@ -212,10 +238,11 @@ func (g *Codegen) emitFn(fn *FnDecl) error {
 	g.code.BindLabel(g.fnLabels[fn.Name])
 	g.code.Push(RBP)
 	g.code.MovRR(RBP, RSP)
-	// Emit sub rsp, imm32 with placeholder patch offset
+	// Emit 10-byte placeholder: sub rsp, imm32 + 3 NOPs (or mov eax, imm32; call chkstk if frame >= 4096)
+	prologOff := len(g.code.Bytes)
 	g.code.emit(rex(1, 0, 0, 0), 0x81, modrm(3, 5, RSP))
-	framePatch := len(g.code.Bytes)
 	g.code.emit32(0)
+	g.code.emit(0x90, 0x90, 0x90)
 
 	// Allocate stack slots for all locals declared in this function
 	for _, lv := range sig.Locals {
@@ -287,7 +314,15 @@ func (g *Codegen) emitFn(fn *FnDecl) error {
 		outArea = 32
 	}
 	frameSize := localArea + outArea
-	binary.LittleEndian.PutUint32(g.code.Bytes[framePatch:], uint32(frameSize))
+	if frameSize >= 4096 {
+		g.code.Bytes[prologOff] = 0xB8 // mov eax, imm32
+		binary.LittleEndian.PutUint32(g.code.Bytes[prologOff+1:], uint32(frameSize))
+		g.code.Bytes[prologOff+5] = 0xE8 // call rel32 (chkstk)
+		rel := g.code.Labels[g.chkstkLbl] - (prologOff + 10)
+		binary.LittleEndian.PutUint32(g.code.Bytes[prologOff+6:], uint32(int32(rel)))
+	} else {
+		binary.LittleEndian.PutUint32(g.code.Bytes[prologOff+3:], uint32(frameSize))
+	}
 	return nil
 }
 

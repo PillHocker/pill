@@ -1,0 +1,170 @@
+// stdlib/path.pill — Cross-platform path manipulation (POSIX & Windows separators)
+// Zero global state; pure slice functions are marked `pea fn`.
+
+import std.string { String }
+import std.vec { Vec }
+
+pub pea fn path_is_sep(b: u8) -> bool {
+    return b == b'/' or b == b'\\'
+}
+
+pea fn path_is_alpha(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z')
+}
+
+pub pea fn path_is_abs(p: [u8]) -> bool {
+    if p.len == 0 { return false }
+    if path_is_sep(p[0]) { return true }
+    if p.len >= 3 and path_is_alpha(p[0]) and p[1] == b':' and path_is_sep(p[2]) {
+        return true
+    }
+    return false
+}
+
+pub fn path_join(a: [u8], b: [u8]) -> String {
+    if b.len == 0 {
+        return String.from_bytes(a)
+    }
+    if a.len == 0 or path_is_abs(b) {
+        return String.from_bytes(b)
+    }
+    var out = String.with_cap(a.len + 1 + b.len)
+    var a_end = a.len
+    while a_end > 0 and path_is_sep(a[a_end - 1]) {
+        a_end -= 1
+    }
+    if a_end > 0 {
+        out.push_str(a[0..a_end])
+        out.push_byte(b'/')
+    } else {
+        out.push_byte(b'/')
+    }
+    var b_start: usize = 0
+    while b_start < b.len and path_is_sep(b[b_start]) {
+        b_start += 1
+    }
+    if b_start < b.len {
+        out.push_str(b[b_start..b.len])
+    }
+    return out
+}
+
+pub pea fn path_dirname(p: [u8]) -> [u8] {
+    if p.len == 0 { return p }
+    var end = p.len
+    while end > 1 and path_is_sep(p[end - 1]) {
+        end -= 1
+    }
+    var i = end
+    while i > 0 {
+        i -= 1
+        if path_is_sep(p[i]) {
+            if i == 0 { return p[0..1] }
+            if i == 2 and path_is_alpha(p[0]) and p[1] == b':' {
+                return p[0..3]
+            }
+            return p[0..i]
+        }
+    }
+    return p[0..0]
+}
+
+pub pea fn path_basename(p: [u8]) -> [u8] {
+    if p.len == 0 { return p }
+    var end = p.len
+    while end > 0 and path_is_sep(p[end - 1]) {
+        end -= 1
+    }
+    if end == 0 { return p[0..1] }
+    var i = end
+    while i > 0 {
+        i -= 1
+        if path_is_sep(p[i]) {
+            return p[(i + 1)..end]
+        }
+    }
+    return p[0..end]
+}
+
+pub pea fn path_ext(p: [u8]) -> [u8] {
+    let base = path_basename(p)
+    if base.len <= 1 { return base[0..0] }
+    var i = base.len
+    while i > 0 {
+        i -= 1
+        if base[i] == b'.' {
+            if i == 0 { return base[0..0] }
+            return base[i..base.len]
+        }
+    }
+    return base[0..0]
+}
+
+struct PathSeg {
+    lo: usize,
+    hi: usize,
+}
+
+pub fn path_normalize(p: [u8]) -> String {
+    if p.len == 0 { return String.from_bytes(".") }
+    var prefix_len: usize = 0
+    var is_abs = false
+    if p.len >= 3 and path_is_alpha(p[0]) and p[1] == b':' and path_is_sep(p[2]) {
+        prefix_len = 2
+        is_abs = true
+    } else if path_is_sep(p[0]) {
+        is_abs = true
+    }
+
+    var segs = Vec[PathSeg].new()
+    var i = prefix_len
+    while i < p.len {
+        while i < p.len and path_is_sep(p[i]) {
+            i += 1
+        }
+        if i >= p.len { break }
+        let start = i
+        while i < p.len and not path_is_sep(p[i]) {
+            i += 1
+        }
+        let seg = p[start..i]
+        if seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if segs.len() > 0 {
+                let last_idx = segs.len() - 1
+                let last = segs[last_idx]
+                if p[last.lo..last.hi] != ".." {
+                    let _popped = segs.pop()
+                    continue
+                }
+            }
+            if not is_abs {
+                segs.push(PathSeg { lo: start, hi: i })
+            }
+        } else {
+            segs.push(PathSeg { lo: start, hi: i })
+        }
+    }
+
+    var out = String.with_cap(p.len + 2)
+    if prefix_len == 2 {
+        out.push_str(p[0..2])
+        out.push_byte(b'/')
+    } else if is_abs {
+        out.push_byte(b'/')
+    }
+    let count = segs.len()
+    var k: usize = 0
+    while k < count {
+        if k > 0 { out.push_byte(b'/') }
+        let sg = segs[k]
+        out.push_str(p[sg.lo..sg.hi])
+        k += 1
+    }
+    if out.is_empty() {
+        out.push_byte(b'.')
+    }
+    return out
+}

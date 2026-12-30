@@ -297,7 +297,7 @@ fn main() -> i32 {
 
 	// Verify @drop reverse order on fixed array using cross-platform std.core.alloc
 	dropSrc := `
-import std.core.alloc
+import std.core.alloc { * }
 
 struct DropLog {
     id: i64,

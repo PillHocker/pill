@@ -1,5 +1,11 @@
 // compiler/backend/mir_rv64.pill — SSA MIR -> RISC-V 64-bit (RV64IM) Linux ELF64 backend (`--target=riscv64-linux`)
 
+
+import backend.rv64 { * }
+import mir.ir { * }
+import sema.types { * }
+import support.core { * }
+
 fn rv_load_val(b: inout RvBuf, rd: i32, vid: i32, val_off: *mut i32) {
     unsafe {
         let off = val_off[usize(vid)]

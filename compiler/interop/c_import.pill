@@ -4,6 +4,9 @@
 //   import c "mylib.h"
 //   import c "mylib.h" from "msvcrt.dll"
 
+
+import support.core { * }
+
 fn cimp_is_space(c: u8) -> bool {
     return c == b' ' or c == b'\t' or c == b'\r' or c == b'\n'
 }
@@ -17,15 +20,15 @@ fn cimp_is_ident(c: u8) -> bool {
 }
 
 struct CTok {
-    start: i32,
-    len: i32,
-    kind: i32, // 1=ident, 2=num, 3=punct
+    pub start: i32,
+    pub len: i32,
+    pub kind: i32, // 1=ident, 2=num, 3=punct
 }
 
 struct CTokBuf {
-    ptr: *mut CTok,
-    len: usize,
-    cap: usize,
+    pub ptr: *mut CTok,
+    pub len: usize,
+    pub cap: usize,
 }
 
 fn ctok_new() -> CTokBuf {
@@ -296,6 +299,7 @@ fn cimp_emit_struct_body(
                 let fname = ctok_str(src, tb.ptr[pos])
                 pos += 1
                 if not first { bytebuf_append(inout out, ", ") }
+                bytebuf_append(inout out, "pub ")
                 bytebuf_append(inout out, fname)
                 bytebuf_append(inout out, ": ")
                 bytebuf_append(inout out, bytebuf_slice(fty))
@@ -482,7 +486,7 @@ pub fn c_header_to_pill(c_src: [u8], dll_name: [u8]) -> ByteBuf {
                 if cimp_is_punct(c_src, tb, pos, b')') { pos += 1 }
                 if cimp_is_punct(c_src, tb, pos, b';') { pos += 1 }
 
-                bytebuf_append(inout out, "extern \"C\" ")
+                bytebuf_append(inout out, "pub extern \"C\" ")
                 if dll_name.len > 0 {
                     bytebuf_append(inout out, "from \"")
                     bytebuf_append(inout out, dll_name)

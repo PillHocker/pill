@@ -1,0 +1,115 @@
+// examples/stage2_closures.pill — Functions as values, zero-alloc borrowing closures,
+// owning move/own fn closures with RAII drop, and effectful function types.
+// Cross-platform (no OS-specific imports):
+//   pillc run examples/stage2_closures.pill
+//   pillc build --target=linux examples/stage2_closures.pill -o /tmp/stage2_closures
+
+effect Ops {
+    fn op(x: i64) -> i64
+}
+
+fn triple(x: i64) -> i64 {
+    return x * 3
+}
+
+fn add_ten(x: i64) -> i64 {
+    return x + 10
+}
+
+fn ops_add_one(x: i64) -> i64 {
+    return x + 1
+}
+
+fn apply_no_alloc(x: i64, f: fn(i64) -> i64 / no_alloc) -> i64 / no_alloc {
+    return f(x)
+}
+
+pea fn zero_alloc_demo(base: i64) -> i64 {
+    let f: fn(i64) -> i64 / no_alloc = |x| x + base
+    var acc: i64 = 0
+    {
+        let add_to: fn(i64) / no_alloc = |v| {
+            acc = acc + v
+        }
+        add_to(f(4))
+        add_to(f(6))
+    }
+    return acc
+}
+
+fn make_adder(k: i64) -> own fn(i64) -> i64 {
+    return move |x: i64| x + k
+}
+
+fn make_counter(start: i64) -> own fn() -> i64 {
+    var count = start
+    return move || {
+        count = count + 1
+        return count
+    }
+}
+
+fn call_borrowed(f: fn(i64) -> i64, x: i64) -> i64 {
+    return f(x)
+}
+
+struct DropTrack {
+    pub ptr: *mut i64,
+}
+
+impl Drop for DropTrack {
+    fn drop(sink self) {
+        unsafe {
+            *self.ptr = *self.ptr + 1
+        }
+    }
+}
+
+fn check_owned_drop(counter: *mut i64) -> i64 {
+    {
+        let d = DropTrack { ptr: counter }
+        let use_d: own fn(i64) -> i64 = move |x: i64| {
+            let _keep = d.ptr
+            return x + 1
+        }
+        if use_d(41) != 42 { return 99 }
+    }
+    return 0
+}
+
+fn run_with_ops(x: i64, f: fn(i64) -> i64 / Ops) -> i64 / Ops {
+    return f(x)
+}
+
+fn main() -> i32 {
+    // 1. Bare function values
+    let bf: fn(i64) -> i64 = triple
+    if bf(7) != 21 { return 1 }
+    if apply_no_alloc(5, add_ten) != 15 { return 2 }
+
+    // 2. Zero-alloc borrowing closures in pea fn (read + mutable capture)
+    if zero_alloc_demo(10) != 30 { return 3 }
+
+    // 3. Owning move closures returned from factories & stateful counter
+    let add5 = make_adder(5)
+    if add5(37) != 42 { return 4 }
+    let counter = make_counter(10)
+    if counter() != 11 or counter() != 12 { return 5 }
+
+    // 4. Borrowing an own fn as fn without consuming it
+    if call_borrowed(add5, 10) != 15 { return 6 }
+    if add5(20) != 25 { return 7 }
+
+    // 5. RAII drop of captured DropTrack when owning closure leaves scope
+    var drops: i64 = 0
+    if check_owned_drop(&drops) != 0 or drops != 1 { return 8 }
+
+    // 6. Effectful function value under lexical ply handler
+    let eff_fn: fn(i64) -> i64 / Ops = |x| Ops.op(x) * 2
+    let eff_res = ply Ops(ops_add_one) {
+        run_with_ops(20, eff_fn)
+    }
+    if eff_res != 42 { return 9 }
+
+    return 0
+}

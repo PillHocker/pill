@@ -207,8 +207,8 @@ fn main() -> i32 {
 	}
 
 	// Verify std.math.vec + std.ds.ringbuf compile and run cleanly
-	stdlibSrc := `import std.math.vec
-import std.ds.ringbuf
+	stdlibSrc := `import std.math.vec { * }
+import std.ds.ringbuf { * }
 
 extern "C" fn GetProcessHeap() -> i64
 extern "C" fn HeapAlloc(h: i64, flags: u32, bytes: u64) -> *mut u8

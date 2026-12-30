@@ -70,6 +70,8 @@ module.exports = grammar({
       $.extern_function_declaration,
       $.struct_declaration,
       $.enum_declaration,
+      $.trait_declaration,
+      $.impl_declaration,
       ';',
     ),
 
@@ -88,7 +90,22 @@ module.exports = grammar({
     import_declaration: $ => seq(
       'import',
       field('path', $.module_path),
+      optional(choice(
+        seq('as', field('alias', $.identifier)),
+        $.import_list,
+      )),
       optional(';'),
+    ),
+
+    import_list: $ => seq(
+      '{',
+      choice('*', commaSep($.import_item)),
+      '}',
+    ),
+
+    import_item: $ => seq(
+      field('name', $.identifier),
+      optional(seq('as', field('alias', $.identifier))),
     ),
 
     module_path: $ => seq($.identifier, repeat(seq('.', $.identifier))),
@@ -117,34 +134,91 @@ module.exports = grammar({
 
     parameters: $ => seq('(', commaSep($.parameter), ')'),
 
-    parameter: $ => seq(
-      field('name', $.identifier),
-      ':',
-      optional(field('mode', $.parameter_mode)),
+    impl_declaration: $ => seq(
+      'impl',
+      optional(field('type_parameters', $.type_parameters)),
+      optional(seq(field('trait', $._type), 'for')),
       field('type', $._type),
+      '{',
+      repeat(choice($.function_declaration, ';')),
+      '}',
+    ),
+
+    trait_declaration: $ => seq(
+      optional($.visibility_modifier),
+      'trait',
+      field('name', alias($.identifier, $.type_identifier)),
+      optional(seq(':', field('supertraits', $.trait_bounds))),
+      '{',
+      repeat(choice($.trait_method_declaration, $.function_declaration, ';')),
+      '}',
+    ),
+
+    trait_method_declaration: $ => seq(
+      optional($.visibility_modifier),
+      'fn',
+      field('name', $.identifier),
+      field('parameters', $.parameters),
+      optional(seq('->', field('return_type', $._type))),
+      optional(';'),
+    ),
+
+    type_parameters: $ => seq('[', commaSep1($.type_parameter), ']'),
+
+    type_parameter: $ => seq(
+      field('name', $.identifier),
+      optional(seq(':', field('bounds', $.trait_bounds))),
+    ),
+
+    trait_bounds: $ => seq($._type, repeat(seq('+', $._type))),
+
+    derive_attribute: $ => seq(
+      '@derive',
+      '(',
+      commaSep1($.identifier),
+      ')',
+    ),
+
+    parameter: $ => choice(
+      seq(
+        optional(field('mode', $.parameter_mode)),
+        field('name', 'self'),
+        optional(seq(':', optional(field('explicit_mode', $.parameter_mode)), field('type', $._type))),
+      ),
+      seq(
+        field('name', $.identifier),
+        ':',
+        optional(field('mode', $.parameter_mode)),
+        field('type', $._type),
+      ),
     ),
 
     parameter_mode: _ => choice('let', 'inout', 'sink'),
 
     struct_declaration: $ => seq(
+      repeat($.derive_attribute),
       optional($.visibility_modifier),
       'struct',
       field('name', alias($.identifier, $.type_identifier)),
+      optional(field('type_parameters', $.type_parameters)),
       field('body', $.field_declaration_list),
     ),
 
     field_declaration_list: $ => seq('{', memberList($.field_declaration), '}'),
 
     field_declaration: $ => seq(
+      optional(choice($.visibility_modifier, 'priv')),
       field('name', alias($.identifier, $.field_identifier)),
       ':',
       field('type', $._type),
     ),
 
     enum_declaration: $ => seq(
+      repeat($.derive_attribute),
       optional($.visibility_modifier),
       'enum',
       field('name', alias($.identifier, $.type_identifier)),
+      optional(field('type_parameters', $.type_parameters)),
       field('body', $.enum_variant_list),
     ),
 
@@ -164,10 +238,42 @@ module.exports = grammar({
 
     _type: $ => choice(
       $.primitive_type,
+      $.function_type,
+      $.generic_type,
       alias($.identifier, $.type_identifier),
       $.array_type,
       $.slice_type,
       $.pointer_type,
+      seq('(', $._type, ')'),
+    ),
+
+    function_type: $ => seq(
+      optional('own'),
+      'fn',
+      '(',
+      commaSep($.function_type_parameter),
+      ')',
+      optional(seq('->', field('return_type', $._type))),
+      optional($.effect_clause),
+    ),
+
+    function_type_parameter: $ => seq(
+      optional(seq(field('name', $.identifier), ':')),
+      optional(field('mode', $.parameter_mode)),
+      field('type', $._type),
+    ),
+
+    effect_clause: $ => seq(
+      '/',
+      $.identifier,
+      repeat(seq('+', $.identifier)),
+    ),
+
+    generic_type: $ => seq(
+      field('name', alias($.identifier, $.type_identifier)),
+      '[',
+      commaSep1($._type),
+      ']',
     ),
 
     primitive_type: _ => choice(...PRIMITIVE_TYPES),
@@ -253,6 +359,7 @@ module.exports = grammar({
       $.primitive_type, // casts like `u8(x)`
       $.integer_literal,
       $.byte_literal,
+      $.fstring_literal,
       $.string_literal,
       $.boolean_literal,
       $.builtin_identifier,
@@ -260,6 +367,7 @@ module.exports = grammar({
       $.block,
       $.if_expression,
       $.match_expression,
+      $.closure_expression,
       $.struct_literal,
       $.array_literal,
       $.call_expression,
@@ -270,6 +378,22 @@ module.exports = grammar({
       $.cast_expression,
       $.binary_expression,
       $.range_expression,
+    ),
+
+    closure_expression: $ => prec.right(seq(
+      optional('move'),
+      '|',
+      commaSep($.closure_parameter),
+      '|',
+      optional(seq('->', field('return_type', $._type))),
+      optional($.effect_clause),
+      field('body', choice($.block, $._expression)),
+    )),
+
+    closure_parameter: $ => seq(
+      optional(field('mode', $.parameter_mode)),
+      field('name', $.identifier),
+      optional(seq(':', optional(field('explicit_mode', $.parameter_mode)), field('type', $._type))),
     ),
 
     parenthesized_expression: $ => seq('(', $._expression, ')'),
@@ -447,6 +571,26 @@ module.exports = grammar({
       choice(/[^'\\]/, /\\x[0-9a-fA-F]{2}/, /\\[^x]/),
       '\'',
     )),
+
+    fstring_literal: $ => seq(
+      'f"',
+      repeat(choice(
+        $.fstring_escape_brace,
+        $.fstring_interpolation,
+        $.escape_sequence,
+        token.immediate(prec(1, /[^"\\{}]+/)),
+      )),
+      token.immediate('"'),
+    ),
+
+    fstring_escape_brace: _ => choice('{{', '}}'),
+
+    fstring_interpolation: $ => seq(
+      token.immediate('{'),
+      field('expression', $._expression),
+      optional(seq(':', field('spec', token.immediate(/[xX]|\.[0-9]/)))),
+      '}',
+    ),
 
     string_literal: $ => seq(
       '"',

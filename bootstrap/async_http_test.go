@@ -12,12 +12,12 @@ func TestStdlibAsyncHttpAndNet(t *testing.T) {
 	root := filepath.Dir(mustGetwd(t))
 	dir := t.TempDir()
 
-	src := `import std.core.io
-import std.core.fmt
-import std.core.str
-import std.http.http
-import std.async.runtime
-import std.net.tcp
+	src := `import std.core.io { * }
+import std.core.fmt { * }
+import std.core.str { * }
+import std.http.http { * }
+import std.async.runtime { * }
+import std.net.tcp { * }
 
 extern "C" fn GetProcessHeap() -> i64
 extern "C" fn HeapAlloc(h: i64, flags: u32, bytes: u64) -> *mut u8

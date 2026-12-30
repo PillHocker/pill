@@ -1,0 +1,124 @@
+// stdlib/env_linux.pill — Cross-platform process args, environment variables, cwd, and exit (Linux)
+// Automatically selected for `import std.env` when building with --target=linux.
+
+import std.core.alloc { * }
+import std.string { String }
+import std.vec { Vec }
+
+extern "C" fn open(path: *u8, flags: i32, mode: i32) -> i32
+extern "C" fn read(fd: i32, buf: *mut u8, len: usize) -> i64
+extern "C" fn close(fd: i32) -> i32
+extern "C" fn getcwd(buf: *mut u8, size: usize) -> i64
+extern "C" fn exit_group(code: i32)
+
+fn env_cstr(s: [u8]) -> *mut u8 {
+    unsafe {
+        let p = pill_alloc_zeroed(s.len + 1, 1)
+        if (p as usize) == 0 { return p }
+        var i: usize = 0
+        while i < s.len { p[i] = s[i]; i += 1 }
+        p[s.len] = 0
+        return p
+    }
+}
+
+// /proc/self/* files report size 0 under lseek; always read in a loop until EOF (0).
+fn env_read_proc(path: [u8]) -> Vec[u8] {
+    var out = Vec[u8].new()
+    let cp = env_cstr(path)
+    if (cp as usize) != 0 {
+        unsafe {
+            let fd = open(cp as *u8, 0, 0)
+            pill_alloc_free(cp, path.len + 1, 1)
+            if fd >= 0 {
+                let tmp = pill_alloc_zeroed(4096, 1)
+                if (tmp as usize) != 0 {
+                    while true {
+                        let n = read(fd, tmp, 4096)
+                        if n == -4 { continue }
+                        if n <= 0 { break }
+                        var i: usize = 0
+                        while i < usize(n) {
+                            out.push(tmp[i])
+                            i += 1
+                        }
+                    }
+                    pill_alloc_free(tmp, 4096, 1)
+                }
+                close(fd)
+            }
+        }
+    }
+    return out
+}
+
+pub fn env_args() -> Vec[String] {
+    var out = Vec[String].new()
+    let raw = env_read_proc("/proc/self/cmdline")
+    let sl = raw.as_slice()
+    var start: usize = 0
+    var i: usize = 0
+    while i < sl.len {
+        if sl[i] == 0 {
+            out.push(String.from_bytes(sl[start..i]))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < sl.len {
+        out.push(String.from_bytes(sl[start..sl.len]))
+    }
+    return out
+}
+
+pub fn env_var(key: [u8]) -> Option[String] {
+    if key.len > 0 {
+        let raw = env_read_proc("/proc/self/environ")
+        let sl = raw.as_slice()
+        var start: usize = 0
+        var i: usize = 0
+        while i <= sl.len {
+            if i == sl.len or sl[i] == 0 {
+                let entry = sl[start..i]
+                if entry.len > key.len and entry[key.len] == b'=' and entry[0..key.len] == key {
+                    return Some(String.from_bytes(entry[(key.len + 1)..entry.len]))
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+    }
+    return None
+}
+
+pub fn env_current_dir() -> Result[String, i32] {
+    var cap: usize = 512
+    unsafe {
+        while cap <= 65536 {
+            let buf = pill_alloc_zeroed(cap, 1)
+            if (buf as usize) == 0 { return Err(-12) }
+            let rc = getcwd(buf, cap)
+            if rc > 0 {
+                var nlen: usize = 0
+                while nlen < cap and buf[nlen] != 0 {
+                    nlen += 1
+                }
+                let sl = make_slice(buf as *u8, nlen)
+                let out = String.from_bytes(sl)
+                pill_alloc_free(buf, cap, 1)
+                return Ok(out)
+            }
+            pill_alloc_free(buf, cap, 1)
+            if rc == -34 { // -ERANGE
+                cap = cap * 2
+                continue
+            }
+            return Err(i32(0 - rc))
+        }
+    }
+    return Err(-34)
+}
+
+pub fn env_exit(code: i32) {
+    unsafe { exit_group(code) }
+}

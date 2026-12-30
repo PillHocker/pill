@@ -1,0 +1,128 @@
+// examples/stage2_traits_inference.pill — Traits, @derive, and generic call type inference
+// Build & run:
+//   pillc run examples/stage2_traits_inference.pill
+//   pillc build --target=linux examples/stage2_traits_inference.pill -o /tmp/stage2_traits_inference
+
+import std.core.fmt { * }
+import std.core.io { println, println_i64 }
+
+trait Summarizable {
+    fn summary(self) -> i64
+    fn doubled(self) -> i64 {
+        return self.summary() * 2
+    }
+}
+
+trait Named: Eq {
+    fn tag(self) -> i64
+}
+
+trait AltTag {
+    fn tag(self) -> i64
+}
+
+@derive(Eq, Ord, Hash, Show, Clone)
+struct Point {
+    pub x: i64,
+    pub y: i64,
+}
+
+impl Summarizable for Point {
+    fn summary(self) -> i64 {
+        return self.x + self.y
+    }
+}
+
+impl Named for Point {
+    fn tag(self) -> i64 {
+        return self.x * 10 + self.y
+    }
+}
+
+impl AltTag for Point {
+    fn tag(self) -> i64 {
+        return self.y * 10 + self.x
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, Clone)
+enum Shape {
+    Unit,
+    Circle(i64),
+}
+
+struct Box[T] {
+    pub value: T,
+}
+
+impl[T] Box[T] {
+    pub fn new(v: T) -> Self {
+        return Self { value: v }
+    }
+}
+
+impl[T: Eq] Summarizable for Box[T] {
+    fn summary(self) -> i64 {
+        if self.value.eq(self.value) {
+            return 1
+        }
+        return 0
+    }
+}
+
+fn pick_max[T: Ord](a: T, b: T) -> T {
+    if a.cmp(b) >= 0 {
+        return a
+    }
+    return b
+}
+
+fn same_and_show[T: Eq + Show](a: T, b: T, out: inout FmtBuf) -> bool {
+    a.show(inout out)
+    return a.eq(b)
+}
+
+fn unbox[T](b: Box[T]) -> T {
+    return b.value
+}
+
+fn main() -> i32 {
+    let p1 = Point { x: 2, y: 5 }
+    let p2 = p1.clone()
+    let p3 = Point { x: 3, y: 1 }
+
+    // Derived Eq, Ord, Hash, Clone
+    if not p1.eq(p2) or p1.eq(p3) { return 1 }
+    if p1.cmp(p3) >= 0 or p3.cmp(p1) <= 0 { return 2 }
+    if p1.hash() != p2.hash() { return 3 }
+
+    // Trait defaults & UFCS disambiguation
+    if p1.summary() != 7 or p1.doubled() != 14 { return 4 }
+    if Named.tag(p1) != 25 or AltTag.tag(p1) != 52 { return 5 }
+
+    // Derived enum traits
+    let s1 = Shape.Circle(9)
+    let s2 = s1.clone()
+    if not s1.eq(s2) { return 6 }
+
+    // Generic impl bounded on trait + generic call type inference
+    let b = Box[Point].new(p1)
+    if b.summary() != 1 { return 7 }
+    let m = pick_max(3, 19)
+    if m != 19 { return 8 }
+    let ub = unbox(Box[i64].new(42))
+    if ub != 42 { return 9 }
+
+    // Show into stack buffer
+    var raw: [u8; 64] = [0; 64]
+    unsafe {
+        var fb = fmt_from_raw(&raw[0], 64)
+        if not same_and_show(p1, p2, inout fb) { return 10 }
+        let text = fmt_slice(fb)
+        if text.len == 0 { return 11 }
+        println("=== Stage 2: Traits & Inference ===")
+        println(text)
+    }
+    println_i64(m)
+    return 0
+}

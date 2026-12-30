@@ -1,12 +1,16 @@
 // compiler/frontend/token.pill — Flat POD Token representation and keyword classification
 
 // TokenKind constants (kept as i32 for ultra-compact flat token arrays)
+
+import support.core { * }
+
 pub fn TK_EOF() -> i32       { return 0 }
 pub fn TK_IDENT() -> i32     { return 1 }
 pub fn TK_INT() -> i32       { return 2 }
 pub fn TK_BYTE() -> i32      { return 3 }
 pub fn TK_STRING() -> i32    { return 4 }
 pub fn TK_FLOAT() -> i32     { return 5 }
+pub fn TK_FSTRING() -> i32   { return 6 }
 
 // Keywords (10..49)
 pub fn TK_FN() -> i32        { return 10 }
@@ -94,19 +98,19 @@ pub fn TK_PLOW() -> i32      { return 96 }
 pub fn TK_PEA() -> i32       { return 97 }
 
 pub struct Token {
-    kind: i32,
-    line: i32,
-    col: i32,
-    file_id: i32,
-    start: i32,
-    len: i32,
-    int_val: u64,
+    pub kind: i32,
+    pub line: i32,
+    pub col: i32,
+    pub file_id: i32,
+    pub start: i32,
+    pub len: i32,
+    pub int_val: u64,
 }
 
 pub struct TokenVec {
-    ptr: *mut Token,
-    len: usize,
-    cap: usize,
+    pub ptr: *mut Token,
+    pub len: usize,
+    pub cap: usize,
 }
 
 pub fn tokvec_new(init_cap: usize) -> TokenVec {

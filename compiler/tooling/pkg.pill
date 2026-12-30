@@ -4,6 +4,9 @@
 // ---------- Pure-Pill SHA-256 (FIPS 180-4) ----------
 // Used by both `pillc pkg` lockfile hashing and Mach-O LC_CODE_SIGNATURE page hashes.
 
+
+import support.core { * }
+
 fn sha256_rotr(x: u32, n: u32) -> u32 {
     return (x >> n) | (x << (32 - n))
 }

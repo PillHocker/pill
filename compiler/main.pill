@@ -6,195 +6,41 @@
 //   pillc mir-stats <file.pill>   — same as mir, summary counts only
 //   pillc phase2-demo             — run comptime VM, effects, / no_alloc, and MIR demo
 
-import support.core
-import frontend.token
-import frontend.lexer
-import frontend.ast
-import frontend.parser
-import sema.types
-import sema.mvs
-import mir.ir
-import mir.loops
-import mir.vectorize
-import mir.autodiff
-import vm.bytecode
-import effects.lower
-import backend.x64
-import backend.pe
-import backend.elf
-import backend.dwarf
-import backend.arm64
-import backend.macho
-import backend.mir_arm64
-import backend.wasm32
-import backend.spirv
-import backend.ptx
-import backend.rv64
-import backend.mir_rv64
-import verify.refine
-import backend.regalloc
-import backend.codegen
-import backend.mir_x64
-import tooling.lsp
-import tooling.pkg
-import interop.c_import
-
-fn has_visited(visited: let ArgList, path: [u8]) -> bool {
-    unsafe {
-        var i: usize = 0
-        while i < visited.len {
-            if bytes_eq(visited.ptr[i], path) {
-                return true
-            }
-            i += 1
-        }
-        return false
-    }
-}
-
-fn load_and_parse_target(
-    path: [u8],
-    ar: inout AstArena,
-    decls: inout IntPool,
-    visited: inout ArgList,
-    total_toks: inout i64,
-    diag: inout DiagBuf,
-    target_linux: bool,
-    check_memory: bool,
-) {
-    unsafe {
-        if has_visited(visited, path) {
-            return
-        }
-        arglist_push(inout visited, path)
-
-        let fd = read_file_all(path)
-        if not fd.ok {
-            diag_error(inout diag, path, 1, 1, "failed to read source file")
-            return
-        }
-
-        let file_id = srctab_add(inout ar.sources, path, fd.data)
-        var toks = tokvec_new(256)
-        lex_source(path, file_id, fd.data, inout toks, inout diag)
-        total_toks += i64(toks.len)
-
-        var imports = intpool_new(8)
-        var p = parser_new(toks, file_id, path)
-        parse_file(inout p, inout ar, inout decls, inout imports, inout diag)
-
-        let dir = path_dirname(path)
-        var i: usize = 0
-        while i < imports.len {
-            let imp_id = imports.ptr[i]
-            let imp_n = ar.ptr[usize(imp_id)]
-            if imp_n.c == 1 {
-                // C header import: `import c "header.h" [from "lib.dll"]`
-                let hrel = ast_name(ar, imp_id)
-                var hpath_buf = bytebuf_new(dir.len + hrel.len + 4)
-                bytebuf_append(inout hpath_buf, dir)
-                bytebuf_push(inout hpath_buf, b'/')
-                bytebuf_append(inout hpath_buf, hrel)
-                let hpath = bytebuf_slice(hpath_buf)
-                if not has_visited(visited, hpath) {
-                    arglist_push(inout visited, hpath)
-                    let hfd = read_file_all(hpath)
-                    if not hfd.ok {
-                        diag_error(inout diag, hpath, 1, 1, "failed to read C header file")
-                    } else {
-                        var dll_name: [u8] = make_slice(0 as *mut u8, 0)
-                        if imp_n.b > 0 {
-                            let fsrc = ar.sources.ptr[usize(imp_n.file_id)].src
-                            dll_name = fsrc[usize(imp_n.a)..usize(imp_n.a + imp_n.b)]
-                        }
-                        let gen = c_header_to_pill(hfd.data, dll_name)
-                        let gen_src = bytebuf_slice(gen)
-                        let cfid = srctab_add(inout ar.sources, hpath, gen_src)
-                        var ctoks = tokvec_new(128)
-                        lex_source(hpath, cfid, gen_src, inout ctoks, inout diag)
-                        total_toks += i64(ctoks.len)
-                        var cimps = intpool_new(4)
-                        var cp = parser_new(ctoks, cfid, hpath)
-                        parse_file(inout cp, inout ar, inout decls, inout cimps, inout diag)
-                        mem_free(cimps.ptr as *mut u8)
-                        mem_free(ctoks.ptr as *mut u8)
-                        mem_free(hfd.data.ptr)
-                    }
-                }
-                i += 1
-                continue
-            }
-            let mod_name = ast_name(ar, imp_id)
-            var imp_path = join_import_path(dir, mod_name)
-            if mod_name.len > 4 and bytes_eq(mod_name[0..4], "std.") {
-                let test_fd = read_file_all(imp_path)
-                if not test_fd.ok {
-                    imp_path = join_import_path("stdlib", mod_name[4..mod_name.len])
-                } else {
-                    mem_free(test_fd.data.ptr)
-                }
-            }
-            if imp_path.len > 5 and bytes_eq(imp_path[(imp_path.len - 5)..imp_path.len], ".pill") {
-                var picked = false
-                if check_memory and target_linux {
-                    var cbuf = bytebuf_new(imp_path.len + 16)
-                    bytebuf_append(inout cbuf, imp_path[0..(imp_path.len - 5)])
-                    bytebuf_append(inout cbuf, "_check_linux.pill")
-                    let cpath = bytebuf_slice(cbuf)
-                    let ctest = read_file_all(cpath)
-                    if ctest.ok {
-                        mem_free(ctest.data.ptr)
-                        imp_path = cpath
-                        picked = true
-                    } else {
-                        mem_free(cbuf.ptr)
-                    }
-                } else if check_memory {
-                    var cbuf = bytebuf_new(imp_path.len + 12)
-                    bytebuf_append(inout cbuf, imp_path[0..(imp_path.len - 5)])
-                    bytebuf_append(inout cbuf, "_check.pill")
-                    let cpath = bytebuf_slice(cbuf)
-                    let ctest = read_file_all(cpath)
-                    if ctest.ok {
-                        mem_free(ctest.data.ptr)
-                        imp_path = cpath
-                        picked = true
-                    } else {
-                        mem_free(cbuf.ptr)
-                    }
-                }
-                if not picked and target_linux {
-                    var lbuf = bytebuf_new(imp_path.len + 8)
-                    bytebuf_append(inout lbuf, imp_path[0..(imp_path.len - 5)])
-                    bytebuf_append(inout lbuf, "_linux.pill")
-                    let lpath = bytebuf_slice(lbuf)
-                    let ltest = read_file_all(lpath)
-                    if ltest.ok {
-                        mem_free(ltest.data.ptr)
-                        imp_path = lpath
-                    } else {
-                        mem_free(lbuf.ptr)
-                    }
-                }
-            }
-            load_and_parse_target(imp_path, inout ar, inout decls, inout visited, inout total_toks, inout diag, target_linux, check_memory)
-            i += 1
-        }
-        mem_free(imports.ptr as *mut u8)
-        mem_free(toks.ptr as *mut u8)
-    }
-}
-
-fn load_and_parse(
-    path: [u8],
-    ar: inout AstArena,
-    decls: inout IntPool,
-    visited: inout ArgList,
-    total_toks: inout i64,
-    diag: inout DiagBuf,
-) {
-    load_and_parse_target(path, inout ar, inout decls, inout visited, inout total_toks, inout diag, false, false)
-}
+import support.core { * }
+import support.float_bits { * }
+import frontend.token { * }
+import frontend.lexer { * }
+import frontend.ast { * }
+import frontend.parser { * }
+import frontend.loader { * }
+import sema.types { * }
+import sema.mvs { * }
+import mir.ir { * }
+import mir.opt { * }
+import mir.loops { * }
+import mir.vectorize { * }
+import mir.autodiff { * }
+import vm.bytecode { * }
+import effects.lower { * }
+import backend.x64 { * }
+import backend.pe { * }
+import backend.elf { * }
+import backend.dwarf { * }
+import backend.arm64 { * }
+import backend.macho { * }
+import backend.mir_arm64 { * }
+import backend.wasm32 { * }
+import backend.spirv { * }
+import backend.ptx { * }
+import backend.rv64 { * }
+import backend.mir_rv64 { * }
+import verify.refine { * }
+import backend.regalloc { * }
+import backend.codegen { * }
+import backend.mir_x64 { * }
+import tooling.lsp { * }
+import tooling.pkg { * }
+import interop.c_import { * }
 
 fn run_phase2_demo() -> i32 {
     unsafe {
@@ -553,9 +399,11 @@ fn main() -> i32 {
         var visited = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
         var total_toks: i64 = 0
 
-        load_and_parse_target(entry, inout ar, inout decls, inout visited, inout total_toks, inout diag, target_linux, check_memory)
+        load_and_parse_entry(entry, args.ptr[0], inout ar, inout decls, inout total_toks, inout diag, target_linux, check_memory)
+        let _unused_visited = visited.len
 
         var env = ty_env_new()
+        env.target_linux = target_linux
         var mvs_state = mvs_new()
         if diag.err_count == 0 {
             typecheck_program(inout env, inout ar, decls, inout diag)

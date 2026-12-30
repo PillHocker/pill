@@ -2,18 +2,18 @@
 // Works identically on Windows and Linux with zero OS thread overhead when not installed.
 
 pub struct AsyncTask {
-    id: i32,
-    state: i32, // 0=pending, 1=done, 2=cancelled
-    arg: i64,
-    result: i64,
+    pub id: i32,
+    pub state: i32, // 0=pending, 1=done, 2=cancelled
+    pub arg: i64,
+    pub result: i64,
 }
 
 pub struct AsyncScope {
-    tasks: *mut AsyncTask,
-    len: usize,
-    cap: usize,
-    cancelled: bool,
-    completed: usize,
+    pub tasks: *mut AsyncTask,
+    pub len: usize,
+    pub cap: usize,
+    pub cancelled: bool,
+    pub completed: usize,
 }
 
 pub fn async_scope_from_raw(buf: *mut AsyncTask, cap: usize) -> AsyncScope {

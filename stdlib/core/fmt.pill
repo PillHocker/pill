@@ -9,9 +9,9 @@
 //   fmt_f64(inout f, 3.14159, 3)
 
 pub struct FmtBuf {
-    ptr: *mut u8,
-    len: usize,
-    cap: usize,
+    pub ptr: *mut u8,
+    pub len: usize,
+    pub cap: usize,
 }
 
 pub fn fmt_from_raw(ptr: *mut u8, cap: usize) -> FmtBuf {

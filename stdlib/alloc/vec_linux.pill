@@ -2,7 +2,7 @@
 // Automatically selected for `import std.alloc.vec` when building with --target=linux.
 // Zero GC, zero libc; private backing fields, checked indexing, and overflow-safe mmap/munmap growth.
 
-import std.core.alloc
+import std.core.alloc { * }
 
 extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
 extern "C" fn exit_group(code: i32)

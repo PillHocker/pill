@@ -1,7 +1,7 @@
 // stdlib/alloc/hashmap_linux.pill — Open-addressing hash map (i64 -> i64) for Linux x86-64/ARM64
 // Automatically selected for `import std.alloc.hashmap` when building with --target=linux.
 
-import std.core.alloc
+import std.core.alloc { * }
 
 extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
 extern "C" fn exit_group(code: i32)
@@ -16,9 +16,9 @@ fn map_panic(msg: [u8]) {
 
 // state: 0 = empty, 1 = occupied, 2 = tombstone
 pub struct MapEntryI64 {
-    key: i64,
-    val: i64,
-    state: i64,
+    pub key: i64,
+    pub val: i64,
+    pub state: i64,
 }
 
 pub struct HashMapI64 {

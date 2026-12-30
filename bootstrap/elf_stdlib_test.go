@@ -124,10 +124,14 @@ func TestStdlibToolingAndErgonomics(t *testing.T) {
 	t.Logf("pillc version: %s", strings.TrimSpace(string(vOut)))
 
 	// 2. Test compound ops (%=, &=, |=, ^=) + std.core.str + std.core.math + std.core.sort + std.alloc.hashmap via `pillc run`
-	src := `import std.core.str
-import std.core.math
-import std.core.sort
-import std.alloc.hashmap
+	src := `import std.core.str { * }
+import std.core.math { * }
+import std.core.sort { * }
+import std.alloc.hashmap { * }
+
+extern "C" fn GetProcessHeap() -> i64
+extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
+extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
 
 fn main() -> i32 {
     unsafe {

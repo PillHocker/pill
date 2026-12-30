@@ -1,6 +1,10 @@
 // compiler/backend/macho.pill — Pure-Pill macOS ARM64 Mach-O 64-bit executable emitter
 // Includes ad-hoc LC_CODE_SIGNATURE with SHA-256 4 KB page hashes (zero Apple codesign dependency).
 
+
+import support.core { * }
+import tooling.pkg { * }
+
 fn macho_put_be32(b: inout ByteBuf, v: u32) {
     bytebuf_push(inout b, u8((v >> 24) & 0xFF))
     bytebuf_push(inout b, u8((v >> 16) & 0xFF))

@@ -1,8 +1,8 @@
 // examples/arena_graph_stdlib.pill — Demonstrates std.core.arena (O(1) bump arena + generational handles)
 // and std.core.simd (256-bit AVX2 + FMA3). Zero GC, zero lifetimes, zero external dependencies.
 
-import std.core.arena
-import std.core.simd
+import std.core.arena { * }
+import std.core.simd { * }
 
 fn main() -> i32 {
     unsafe {

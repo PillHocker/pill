@@ -1,7 +1,7 @@
 // stdlib/core/fs_linux.pill — Zero-libc file I/O for Linux ELF64
 // Automatically selected for `import std.core.fs` when building with --target=linux.
 
-import std.core.alloc
+import std.core.alloc { * }
 
 extern "C" fn open(path: *u8, flags: i32, mode: i32) -> i32
 extern "C" fn read(fd: i32, buf: *mut u8, len: usize) -> i64
@@ -10,8 +10,8 @@ extern "C" fn close(fd: i32) -> i32
 extern "C" fn lseek(fd: i32, off: i64, whence: i32) -> i64
 
 pub struct FsBytes {
-    ok: bool,
-    data: [u8],
+    pub ok: bool,
+    pub data: [u8],
     priv cap: usize,
     priv own_ptr: *mut u8,
 }

@@ -1,0 +1,81 @@
+// examples/stage3_system_json_cli.pill — Cross-platform demo of Stage 3 JSON, CLI flags,
+// path, time, random, logging, and buffered I/O (Windows & Linux, zero external dependencies).
+//   pillc run examples/stage3_system_json_cli.pill
+//   pillc build --target=linux examples/stage3_system_json_cli.pill -o /tmp/stage3_sys_json
+
+import std.flag { * }
+import std.io { * }
+import std.json { * }
+import std.log { * }
+import std.path { * }
+import std.random { * }
+import std.time { * }
+
+fn main() -> i32 {
+    // 1. Path helpers
+    let joined = path_join("a/b/", "c/../d.pill")
+    let norm = path_normalize(joined.as_bytes())
+    if norm.as_bytes() != "a/b/d.pill" { return 1 }
+    if path_ext(norm.as_bytes()) != ".pill" { return 2 }
+
+    // 2. Time & UTC conversion
+    let epoch = UtcDateTime.from_unix_secs(0, 0)
+    let iso = epoch.format_iso8601()
+    if iso.as_bytes() != "1970-01-01T00:00:00Z" { return 3 }
+
+    // 3. Deterministic PRNG
+    var rng = Rng.from_seed(42)
+    let r = rng.next_range(10, 20)
+    if r < 10 or r >= 20 { return 4 }
+
+    // 4. Flag parsing
+    var fs = FlagSet.new()
+    fs.add_i64("port", b'p', "TCP listen port", 8080)
+    fs.add_bool("verbose", b'v', "Enable verbose logs", false)
+    var argv: [[u8]; 4] = ["--port=9000", "-v", "--", "input.json"]
+    match fs.parse(argv[0..4]) {
+        Ok(help) => { if help { return 5 } },
+        Err(_e) => { return 5 },
+    }
+    if fs.get_i64("port") != 9000 or not fs.get_bool("verbose") { return 6 }
+    if fs.positional_count() != 1 or fs.positional(0) != "input.json" { return 7 }
+
+    // 5. Structured log formatting
+    let lg = Logger { min_level: LOG_INFO(), include_time: false }
+    var ks: [[u8]; 1] = ["port"]
+    var vs: [[u8]; 1] = ["9000"]
+    let rec = lg.format_record(LOG_INFO(), "server ready", ks[0..1], vs[0..1])
+    if rec.as_bytes() != "level=INFO msg=\"server ready\" port=9000" { return 8 }
+
+    // 6. Strict RFC 8259 JSON parse, query, and pretty stringify
+    let raw = "{\"lang\":\"Pill\",\"ok\":true,\"nums\":[1,2,3]}"
+    match json_parse(raw) {
+        Ok(doc) => {
+            let root = doc.root()
+            match doc.object_get(root, "lang") {
+                Some(id) => {
+                    match doc.as_str(id) {
+                        Some(s) => { if s != "Pill" { return 9 } },
+                        None => { return 9 },
+                    }
+                },
+                None => { return 9 },
+            }
+            let out = json_stringify(doc)
+            if out.as_bytes() != raw { return 10 }
+        },
+        Err(_e) => { return 11 },
+    }
+
+    // 7. SliceReader line iteration
+    var sr = SliceReader.from_slice("first\r\nsecond\n")
+    match sr.read_line() {
+        Some(ln) => { if ln != "first" { return 12 } },
+        None => { return 12 },
+    }
+    match sr.read_line() {
+        Some(ln) => { if ln != "second" { return 13 } },
+        None => { return 13 },
+    }
+    return 0
+}

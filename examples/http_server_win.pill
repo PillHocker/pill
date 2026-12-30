@@ -2,10 +2,14 @@
 // Build: pillc build examples/http_server_win.pill -o http_srv.exe
 // Test:  .\http_srv.exe  &  curl -i http://127.0.0.1:18090/
 
-import std.net.tcp
-import std.http.http
-import std.core.fmt
-import std.core.str
+import std.net.tcp { * }
+import std.http.http { * }
+import std.core.fmt { * }
+import std.core.str { * }
+
+extern "C" fn GetProcessHeap() -> i64
+extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
+extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
 
 fn main() -> i32 {
     unsafe {

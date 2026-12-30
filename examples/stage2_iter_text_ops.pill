@@ -1,0 +1,113 @@
+// examples/stage2_iter_text_ops.pill — Trait-based `for`, compile-time checked
+// zero-allocation `f"..."` string interpolation, and user operators (`==`, `<`, `[]`).
+// Cross-platform (no OS-specific imports):
+//   pillc run examples/stage2_iter_text_ops.pill
+//   pillc build --target=linux examples/stage2_iter_text_ops.pill -o /tmp/stage2_iter_text_ops
+
+import std.core.fmt { * }
+
+struct RangeIter {
+    pub cur: i64,
+    pub end: i64,
+}
+
+impl Iter for RangeIter {
+    fn next(inout self) -> Option[i64] {
+        if self.cur < self.end {
+            let v = self.cur
+            self.cur = self.cur + 1
+            return Some(v)
+        }
+        return None
+    }
+}
+
+struct Counter {
+    pub lo: i64,
+    pub hi: i64,
+}
+
+impl IntoIter for Counter {
+    fn iter(self) -> RangeIter {
+        return RangeIter { cur: self.lo, end: self.hi }
+    }
+}
+
+struct Vec4 {
+    pub data: [i64; 4],
+}
+
+impl Index for Vec4 {
+    fn index(self, i: usize) -> i64 {
+        return self.data[i]
+    }
+}
+
+impl IndexMut for Vec4 {
+    fn index_set(inout self, i: usize, v: i64) {
+        self.data[i] = v
+    }
+}
+
+@derive(Eq, Ord, Show)
+struct Point {
+    pub x: i64,
+    pub y: i64,
+}
+
+fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    return a == b
+}
+
+pea fn format_pea(name: [u8], age: i64, code: u32, ratio: f64, out: inout FmtBuf) {
+    fmt_write(inout out, f"{name} is {age} (0x{code:x}, {ratio:.2})")
+}
+
+fn main() -> i32 {
+    // 1. Trait-based `for` via Iter and IntoIter
+    var it = RangeIter { cur: 1, end: 5 }
+    var sum1: i64 = 0
+    for x in it {
+        sum1 += x
+    }
+    if sum1 != 10 { return 1 }
+
+    let c = Counter { lo: 10, hi: 14 }
+    var sum2: i64 = 0
+    for x in c {
+        sum2 += x
+    }
+    if sum2 != 46 { return 2 }
+
+    // 2. User operators: ==, !=, <, <=, >, >= via Eq/Ord + [u8] comparisons
+    let p1 = Point { x: 1, y: 2 }
+    let p2 = Point { x: 1, y: 2 }
+    let p3 = Point { x: 2, y: 0 }
+    if not (p1 == p2) or (p1 != p2) { return 3 }
+    if not (p1 != p3) or (p1 == p3) { return 4 }
+    if not (p1 < p3) or not (p1 <= p2) or not (p3 > p1) or not (p3 >= p3) { return 5 }
+    if not ("abc" == "abc") or ("abc" == "abd") or not ("abc" < "abd") { return 6 }
+
+    // 3. User indexing: [], []=, []+= via Index/IndexMut
+    var v = Vec4 { data: [10, 20, 30, 40] }
+    if v[2] != 30 { return 7 }
+    v[1] = 25
+    v[3] += 5
+    if v[1] != 25 or v[3] != 45 { return 8 }
+
+    // 4. Zero-alloc f"..." interpolation with fmt_write inside pea fn
+    var raw: [u8; 128] = [0; 128]
+    unsafe {
+        var fb = fmt_from_raw(&raw[0], 128)
+        format_pea("Ada", 37, 255, 3.14159, inout fb)
+        let s = fmt_slice(fb)
+        if not eq_bytes(s, "Ada is 37 (0xff, 3.14)") { return 9 }
+    }
+
+    // 5. Standalone f"..." with Show, hex :X, and escaped braces
+    let hex_v: u64 = 48879
+    let msg = f"{{pt={p1}, hex={hex_v:X}}}"
+    if not eq_bytes(msg, "{pt=Point { x: 1, y: 2 }, hex=BEEF}") { return 10 }
+
+    return 0
+}

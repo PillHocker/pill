@@ -5,25 +5,29 @@
 <h1 align="center">Pill</h1>
 
 <p align="center">
-  <strong>A zero-dependency, self-hosted systems language with Mutable Value Semantics, algebraic effects, staged <code>comptime</code>, and direct native x86-64/AVX2 codegen.</strong>
+  <a href="https://github.com/PillHocker/pill/actions/workflows/ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/PillHocker/pill/ci.yml?style=flat&label=CI&logo=github&labelColor=1b1f23" alt="CI" />
+  </a>
+  <a href="#status">
+    <img src="https://img.shields.io/badge/status-self--hosted%20(stage%203)-1F6E6A?style=flat&labelColor=1b1f23" alt="Status: Self-Hosted (Stage 3)" />
+  </a>
+  <a href="#editor-support">
+    <img src="https://img.shields.io/badge/extension-.pill-1F6E6A?style=flat&labelColor=1b1f23" alt="File Extension: .pill" />
+  </a>
+  <a href="#compiler-architecture">
+    <img src="https://img.shields.io/badge/backend-native%20x86--64%20(no%20LLVM)-1F6E6A?style=flat&labelColor=1b1f23" alt="Backend: Native x86-64" />
+  </a>
+  <a href="#license">
+    <img src="https://img.shields.io/badge/license-Apache--2.0-1F6E6A?style=flat&labelColor=1b1f23" alt="License: Apache-2.0" />
+  </a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/PillHocker/pill/actions/workflows/ci.yml"><img src="https://github.com/PillHocker/pill/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="#status"><img src="https://img.shields.io/badge/status-self--hosted%20(stage%203)-6492B8?style=flat-square" alt="Status: Self-Hosted (Stage 3)" /></a>
-  <a href="#editor-support"><img src="https://img.shields.io/badge/extension-.pill-6492B8?style=flat-square" alt="File Extension: .pill" /></a>
-  <a href="#compiler-architecture"><img src="https://img.shields.io/badge/backend-native%20x86--64%20(no%20LLVM)-6492B8?style=flat-square" alt="Backend: Native x86-64" /></a>
-  <a href="#license"><img src="https://img.shields.io/badge/license-Apache--2.0-6492B8?style=flat-square" alt="License: Apache-2.0" /></a>
+  <a href="#quick-start"><kbd> Quick start </kbd></a>&nbsp;
+  <a href="#a-quick-taste-of-pill"><kbd> Language tour </kbd></a>&nbsp;
+  <a href="#benchmarks"><kbd> Benchmarks </kbd></a>&nbsp;
+  <a href="#compiler-architecture"><kbd> Architecture </kbd></a>
 </p>
-
-<p align="center">
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#a-quick-taste-of-pill">Language tour</a> ·
-  <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#compiler-architecture">Architecture</a>
-</p>
-
----
 
 ## Why Pill?
 

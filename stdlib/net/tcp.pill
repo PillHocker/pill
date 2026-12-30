@@ -1,4 +1,4 @@
-// stdlib/net/tcp.pill — Zero-dependency Winsock2 TCP server & client for Windows PE32+
+// stdlib/net/tcp.pill — Zero-dependency Winsock2 TCP (IPv4 + IPv6, timeouts, non-blocking, overlapped IOCP) for Windows PE32+
 // Automatically swapped for stdlib/net/tcp_linux.pill when building with --target=linux.
 
 extern "C" fn GetProcessHeap() -> i64
@@ -8,20 +8,46 @@ extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
 extern "C" from "ws2_32.dll" fn WSAStartup(wVersionRequested: u16, lpWSAData: *mut u8) -> i32
 extern "C" from "ws2_32.dll" fn WSACleanup() -> i32
 extern "C" from "ws2_32.dll" fn socket(af: i32, sock_type: i32, protocol: i32) -> i64
+extern "C" from "ws2_32.dll" fn WSASocketA(af: i32, sock_type: i32, protocol: i32, lpProtocolInfo: *mut u8, g: u32, dwFlags: u32) -> i64
 extern "C" from "ws2_32.dll" fn setsockopt(s: i64, level: i32, optname: i32, optval: *u8, optlen: i32) -> i32
+extern "C" from "ws2_32.dll" fn getsockopt(s: i64, level: i32, optname: i32, optval: *mut u8, optlen: *mut i32) -> i32
+extern "C" from "ws2_32.dll" fn ioctlsocket(s: i64, cmd: u32, argp: *mut u32) -> i32
 extern "C" from "ws2_32.dll" fn bind(s: i64, name: *u8, namelen: i32) -> i32
+extern "C" from "ws2_32.dll" fn getsockname(s: i64, name: *mut u8, namelen: *mut i32) -> i32
 extern "C" from "ws2_32.dll" fn listen(s: i64, backlog: i32) -> i32
 extern "C" from "ws2_32.dll" fn accept(s: i64, addr: *mut u8, addrlen: *mut i32) -> i64
 extern "C" from "ws2_32.dll" fn connect(s: i64, name: *u8, namelen: i32) -> i32
+extern "C" from "ws2_32.dll" fn shutdown(s: i64, how: i32) -> i32
+extern "C" from "ws2_32.dll" fn select(nfds: i32, readfds: *mut u8, writefds: *mut u8, exceptfds: *mut u8, timeout: *u8) -> i32
 extern "C" from "ws2_32.dll" fn recv(s: i64, buf: *mut u8, len: i32, flags: i32) -> i32
 extern "C" from "ws2_32.dll" fn send(s: i64, buf: *u8, len: i32, flags: i32) -> i32
 extern "C" from "ws2_32.dll" fn closesocket(s: i64) -> i32
+extern "C" from "ws2_32.dll" fn WSAGetLastError() -> i32
 
 pub struct SockAddrIn {
-    family: u16,
-    port_be: u16,
-    addr_be: u32,
-    zero: u64,
+    pub family: u16,
+    pub port_be: u16,
+    pub addr_be: u32,
+    pub zero: u64,
+}
+
+pub struct SockAddrIn6 {
+    pub family: u16,
+    pub port_be: u16,
+    pub flowinfo: u32,
+    pub addr: [u8; 16],
+    pub scope_id: u32,
+}
+
+struct WinFdSet {
+    count: u32,
+    pad: u32,
+    fds: [i64; 64],
+}
+
+struct WinTimeVal {
+    sec: i32,
+    usec: i32,
 }
 
 pub pea fn net_htons(v: u16) -> u16 {
@@ -31,6 +57,126 @@ pub pea fn net_htons(v: u16) -> u16 {
 
 pub pea fn net_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32 {
     return u32(a) | (u32(b) << 8) | (u32(c) << 16) | (u32(d) << 24)
+}
+
+pub pea fn net_ipv6_loopback() -> [u8; 16] {
+    var a: [u8; 16] = [0; 16]
+    a[15] = 1
+    return a
+}
+
+pub pea fn net_ipv6_any() -> [u8; 16] {
+    return [0; 16]
+}
+
+pub pea fn net_parse_ipv4(s: [u8], out_be: inout u32) -> bool {
+    if s.len == 0 or s.len > 15 { return false }
+    var parts: [u32; 4] = [0; 4]
+    var pi: usize = 0
+    var cur: u32 = 0
+    var digits: usize = 0
+    var i: usize = 0
+    while i < s.len {
+        let ch = s[i]
+        if ch >= b'0' and ch <= b'9' {
+            if digits == 1 and cur == 0 { return false }
+            cur = cur * 10 + u32(ch - b'0')
+            if cur > 255 { return false }
+            digits += 1
+        } else if ch == b'.' {
+            if digits == 0 or pi >= 3 { return false }
+            parts[pi] = cur
+            pi += 1
+            cur = 0
+            digits = 0
+        } else {
+            return false
+        }
+        i += 1
+    }
+    if digits == 0 or pi != 3 { return false }
+    parts[3] = cur
+    out_be = parts[0] | (parts[1] << 8) | (parts[2] << 16) | (parts[3] << 24)
+    return true
+}
+
+pea fn net_hex_val(ch: u8) -> i32 {
+    if ch >= b'0' and ch <= b'9' { return i32(ch - b'0') }
+    if ch >= b'a' and ch <= b'f' { return 10 + i32(ch - b'a') }
+    if ch >= b'A' and ch <= b'F' { return 10 + i32(ch - b'A') }
+    return -1
+}
+
+pub pea fn net_parse_ipv6(s: [u8], out: inout [u8; 16]) -> bool {
+    if s.len < 2 or s.len > 45 { return false }
+    var head: [u16; 8] = [0; 8]
+    var tail: [u16; 8] = [0; 8]
+    var hlen: usize = 0
+    var tlen: usize = 0
+    var seen_dc = false
+    var i: usize = 0
+    if s[0] == b':' {
+        if s[1] != b':' { return false }
+        seen_dc = true
+        i = 2
+    }
+    while i < s.len {
+        var val: u32 = 0
+        var digits: usize = 0
+        while i < s.len and s[i] != b':' {
+            let hv = net_hex_val(s[i])
+            if hv < 0 or digits >= 4 { return false }
+            val = (val << 4) | u32(hv)
+            digits += 1
+            i += 1
+        }
+        if digits == 0 { return false }
+        if not seen_dc {
+            if hlen >= 8 { return false }
+            head[hlen] = u16(val)
+            hlen += 1
+        } else {
+            if tlen >= 8 { return false }
+            tail[tlen] = u16(val)
+            tlen += 1
+        }
+        if i == s.len { break }
+        if s[i] != b':' { return false }
+        i += 1
+        if i == s.len { return false }
+        if s[i] == b':' {
+            if seen_dc { return false }
+            seen_dc = true
+            i += 1
+            if i == s.len { break }
+        }
+    }
+    if not seen_dc {
+        if hlen != 8 { return false }
+    } else {
+        if hlen + tlen >= 8 { return false }
+    }
+    var words: [u16; 8] = [0; 8]
+    var k: usize = 0
+    while k < hlen {
+        words[k] = head[k]
+        k += 1
+    }
+    let zeros = 8 - hlen - tlen
+    k = 0
+    while k < tlen {
+        words[hlen + zeros + k] = tail[k]
+        k += 1
+    }
+    var o: [u8; 16] = [0; 16]
+    k = 0
+    while k < 8 {
+        o[k * 2] = u8((u32(words[k]) >> 8) & 0xFF)
+        o[k * 2 + 1] = u8(u32(words[k]) & 0xFF)
+        k += 1
+    }
+    out = o
+    return true
 }
 
 pub fn tcp_init() -> i32 {
@@ -45,73 +191,177 @@ pub fn tcp_init() -> i32 {
 }
 
 pub fn tcp_cleanup() -> i32 {
-    // SAFETY: Winsock2 teardown call.
     return unsafe { WSACleanup() }
 }
 
 pub fn tcp_socket_open() -> i64 {
-    // AF_INET = 2, SOCK_STREAM = 1, IPPROTO_TCP = 6
-    // SAFETY: creates an IPv4 TCP socket via Winsock2.
     return unsafe { socket(2, 1, 6) }
 }
 
 pub fn tcp_socket_close(s: i64) -> i32 {
-    // SAFETY: closes socket handle `s` via Winsock2.
     return unsafe { closesocket(s) }
+}
+
+pub fn tcp_set_nonblocking(fd: i64, nonblock: bool) -> bool {
+    var mode: u32 = 0
+    if nonblock { mode = 1 }
+    // FIONBIO = 0x8004667E
+    return unsafe { ioctlsocket(fd, u32(0x8004667E), &mode) } == 0
+}
+
+pub fn tcp_set_read_timeout_ms(fd: i64, ms: u64) -> bool {
+    var v: u32 = 0xFFFFFFFE
+    if ms < u64(0xFFFFFFFE) { v = u32(ms) }
+    // SOL_SOCKET = 65535, SO_RCVTIMEO = 4102
+    return unsafe { setsockopt(fd, 65535, 4102, (&v) as *u8, 4) } == 0
+}
+
+pub fn tcp_set_write_timeout_ms(fd: i64, ms: u64) -> bool {
+    var v: u32 = 0xFFFFFFFE
+    if ms < u64(0xFFFFFFFE) { v = u32(ms) }
+    // SOL_SOCKET = 65535, SO_SNDTIMEO = 4101
+    return unsafe { setsockopt(fd, 65535, 4101, (&v) as *u8, 4) } == 0
+}
+
+pub fn tcp_shutdown_write(fd: i64) -> i32 {
+    // SD_SEND = 1
+    return unsafe { shutdown(fd, 1) }
 }
 
 pub fn tcp_listen_ipv4(ip_be: u32, port: u16, backlog: i32) -> i64 {
     let _init = tcp_init()
-    // SAFETY: passes live stack `one` (4 bytes) and `sa` (16-byte `SockAddrIn`) to Winsock2 syscalls.
     unsafe {
         let fd = socket(2, 1, 6)
-        if fd < 0 {
-            return fd
-        }
-        // Windows Winsock2: SOL_SOCKET = 0xFFFF (65535), SO_REUSEADDR = 4
+        if fd < 0 { return fd }
         var one: i32 = 1
         let _so = setsockopt(fd, 65535, 4, (&one) as *u8, 4)
-        var sa = SockAddrIn {
-            family: 2,
-            port_be: net_htons(port),
-            addr_be: ip_be,
-            zero: 0,
-        }
-        let br = bind(fd, (&sa) as *u8, 16)
-        if br != 0 {
+        var sa = SockAddrIn { family: 2, port_be: net_htons(port), addr_be: ip_be, zero: 0 }
+        if bind(fd, (&sa) as *u8, 16) != 0 {
             closesocket(fd)
             return -1
         }
-        let lr = listen(fd, backlog)
-        if lr != 0 {
+        if listen(fd, backlog) != 0 {
             closesocket(fd)
             return -1
         }
+        return fd
+    }
+}
+
+pub fn tcp_listen_ipv4_ephemeral(ip_be: u32, backlog: i32, out_port: inout u16) -> i64 {
+    let _init = tcp_init()
+    unsafe {
+        // WSA_FLAG_OVERLAPPED = 1 so returned sockets can also bind to IOCP.
+        let fd = WSASocketA(2, 1, 6, 0 as *mut u8, 0, 1)
+        if fd < 0 { return fd }
+        var one: i32 = 1
+        let _so = setsockopt(fd, 65535, 4, (&one) as *u8, 4)
+        var sa = SockAddrIn { family: 2, port_be: 0, addr_be: ip_be, zero: 0 }
+        if bind(fd, (&sa) as *u8, 16) != 0 {
+            closesocket(fd)
+            return -1
+        }
+        if listen(fd, backlog) != 0 {
+            closesocket(fd)
+            return -1
+        }
+        var bound = SockAddrIn { family: 0, port_be: 0, addr_be: 0, zero: 0 }
+        var blen: i32 = 16
+        if getsockname(fd, (&bound) as *mut u8, &blen) != 0 {
+            closesocket(fd)
+            return -1
+        }
+        out_port = net_htons(bound.port_be)
+        return fd
+    }
+}
+
+pub fn tcp_listen_ipv6(addr: [u8; 16], port: u16, backlog: i32, out_port: inout u16) -> i64 {
+    let _init = tcp_init()
+    unsafe {
+        // AF_INET6 = 23 on Windows, WSA_FLAG_OVERLAPPED = 1
+        let fd = WSASocketA(23, 1, 6, 0 as *mut u8, 0, 1)
+        if fd < 0 { return fd }
+        var one: i32 = 1
+        let _so = setsockopt(fd, 65535, 4, (&one) as *u8, 4)
+        // IPPROTO_IPV6 = 41, IPV6_V6ONLY = 27
+        let _v6 = setsockopt(fd, 41, 27, (&one) as *u8, 4)
+        var sa = SockAddrIn6 { family: 23, port_be: net_htons(port), flowinfo: 0, addr: addr, scope_id: 0 }
+        if bind(fd, (&sa) as *u8, 28) != 0 {
+            closesocket(fd)
+            return -1
+        }
+        if listen(fd, backlog) != 0 {
+            closesocket(fd)
+            return -1
+        }
+        var bound = SockAddrIn6 { family: 0, port_be: 0, flowinfo: 0, addr: [0; 16], scope_id: 0 }
+        var blen: i32 = 28
+        if getsockname(fd, (&bound) as *mut u8, &blen) != 0 {
+            closesocket(fd)
+            return -1
+        }
+        out_port = net_htons(bound.port_be)
         return fd
     }
 }
 
 pub fn tcp_accept(listen_fd: i64) -> i64 {
-    // SAFETY: NULL `addr`/`addrlen` is documented as valid by Winsock2 `accept`.
     return unsafe { accept(listen_fd, 0 as *mut u8, 0 as *mut i32) }
+}
+
+pub fn tcp_accept_fd(listen_fd: i64) -> i64 {
+    return tcp_accept(listen_fd)
+}
+
+// Returns >= 0 client fd, -2 on timeout / would-block, -1 on error.
+pub fn tcp_accept_timeout_ms(listen_fd: i64, timeout_ms: u64) -> i64 {
+    unsafe {
+        var rset = WinFdSet { count: 1, pad: 0, fds: [0; 64] }
+        rset.fds[0] = listen_fd
+        var tv = WinTimeVal {
+            sec: i32(timeout_ms / 1000),
+            usec: i32((timeout_ms % 1000) * 1000),
+        }
+        let r = select(0, (&rset) as *mut u8, 0 as *mut u8, 0 as *mut u8, (&tv) as *u8)
+        if r == 0 { return -2 }
+        if r < 0 { return -1 }
+        let cfd = accept(listen_fd, 0 as *mut u8, 0 as *mut i32)
+        if cfd < 0 and WSAGetLastError() == 10035 {
+            return -2
+        }
+        return cfd
+    }
+}
+
+fn tcp_wait_connect(fd: i64, timeout_ms: u64) -> bool {
+    unsafe {
+        var wset = WinFdSet { count: 1, pad: 0, fds: [0; 64] }
+        var eset = WinFdSet { count: 1, pad: 0, fds: [0; 64] }
+        wset.fds[0] = fd
+        eset.fds[0] = fd
+        var tv = WinTimeVal {
+            sec: i32(timeout_ms / 1000),
+            usec: i32((timeout_ms % 1000) * 1000),
+        }
+        let r = select(0, 0 as *mut u8, (&wset) as *mut u8, (&eset) as *mut u8, (&tv) as *u8)
+        if r <= 0 or eset.count > 0 { return false }
+        var so_err: i32 = 0
+        var slen: i32 = 4
+        if getsockopt(fd, 65535, 4103, (&so_err) as *mut u8, &slen) != 0 {
+            return false
+        }
+        return so_err == 0
+    }
 }
 
 pub fn tcp_connect_ipv4(ip_be: u32, port: u16) -> i64 {
     let _init = tcp_init()
-    // SAFETY: passes live 16-byte stack `SockAddrIn` to Winsock2 `connect`.
     unsafe {
         let fd = socket(2, 1, 6)
-        if fd < 0 {
-            return fd
-        }
-        var sa = SockAddrIn {
-            family: 2,
-            port_be: net_htons(port),
-            addr_be: ip_be,
-            zero: 0,
-        }
-        let cr = connect(fd, (&sa) as *u8, 16)
-        if cr != 0 {
+        if fd < 0 { return fd }
+        var sa = SockAddrIn { family: 2, port_be: net_htons(port), addr_be: ip_be, zero: 0 }
+        if connect(fd, (&sa) as *u8, 16) != 0 {
             closesocket(fd)
             return -1
         }
@@ -119,17 +369,78 @@ pub fn tcp_connect_ipv4(ip_be: u32, port: u16) -> i64 {
     }
 }
 
+pub fn tcp_connect_ipv4_timeout(ip_be: u32, port: u16, timeout_ms: u64) -> i64 {
+    let _init = tcp_init()
+    unsafe {
+        let fd = WSASocketA(2, 1, 6, 0 as *mut u8, 0, 1)
+        if fd < 0 { return fd }
+        let _nb = tcp_set_nonblocking(fd, true)
+        var sa = SockAddrIn { family: 2, port_be: net_htons(port), addr_be: ip_be, zero: 0 }
+        let cr = connect(fd, (&sa) as *u8, 16)
+        if cr != 0 {
+            let err = WSAGetLastError()
+            // WSAEWOULDBLOCK = 10035
+            if err != 10035 or not tcp_wait_connect(fd, timeout_ms) {
+                closesocket(fd)
+                return -1
+            }
+        }
+        let _b = tcp_set_nonblocking(fd, false)
+        return fd
+    }
+}
+
+pub fn tcp_connect_ipv6(addr: [u8; 16], port: u16) -> i64 {
+    let _init = tcp_init()
+    unsafe {
+        let fd = socket(23, 1, 6)
+        if fd < 0 { return fd }
+        var sa = SockAddrIn6 { family: 23, port_be: net_htons(port), flowinfo: 0, addr: addr, scope_id: 0 }
+        if connect(fd, (&sa) as *u8, 28) != 0 {
+            closesocket(fd)
+            return -1
+        }
+        return fd
+    }
+}
+
+pub fn tcp_connect_ipv6_timeout(addr: [u8; 16], port: u16, timeout_ms: u64) -> i64 {
+    let _init = tcp_init()
+    unsafe {
+        let fd = WSASocketA(23, 1, 6, 0 as *mut u8, 0, 1)
+        if fd < 0 { return fd }
+        let _nb = tcp_set_nonblocking(fd, true)
+        var sa = SockAddrIn6 { family: 23, port_be: net_htons(port), flowinfo: 0, addr: addr, scope_id: 0 }
+        let cr = connect(fd, (&sa) as *u8, 28)
+        if cr != 0 {
+            let err = WSAGetLastError()
+            if err != 10035 or not tcp_wait_connect(fd, timeout_ms) {
+                closesocket(fd)
+                return -1
+            }
+        }
+        let _b = tcp_set_nonblocking(fd, false)
+        return fd
+    }
+}
+
 pub fn tcp_read(fd: i64, buf: *mut u8, n: usize) -> i64 {
-    // SAFETY: caller guarantees `buf` is writable for `n` bytes.
-    return unsafe { i64(recv(fd, buf, i32(n), 0)) }
+    let r = unsafe { recv(fd, buf, i32(n), 0) }
+    if r < 0 { return -1 }
+    return i64(r)
+}
+
+pub fn tcp_read_fd(fd: i64, buf: *mut u8, n: usize) -> i64 {
+    return tcp_read(fd, buf, n)
 }
 
 pub fn tcp_write_all(fd: i64, buf: *u8, n: usize) -> i64 {
     var sent: usize = 0
-    // SAFETY: caller guarantees `buf` is readable for `n` bytes; `sent < n` bounds pointer offset.
     unsafe {
         while sent < n {
-            let w = send(fd, ((buf as usize) + sent) as *u8, i32(n - sent), 0)
+            var chunk = n - sent
+            if chunk > 0x40000000 { chunk = 0x40000000 }
+            let w = send(fd, ((buf as usize) + sent) as *u8, i32(chunk), 0)
             if w <= 0 {
                 return -1
             }
@@ -139,7 +450,14 @@ pub fn tcp_write_all(fd: i64, buf: *u8, n: usize) -> i64 {
     return i64(sent)
 }
 
+pub fn tcp_write_all_fd(fd: i64, buf: *u8, n: usize) -> i64 {
+    return tcp_write_all(fd, buf, n)
+}
+
 pub fn tcp_close(fd: i64) -> i32 {
-    // SAFETY: closes Winsock2 socket handle `fd`.
     return unsafe { closesocket(fd) }
+}
+
+pub fn tcp_close_fd(fd: i64) -> i32 {
+    return tcp_close(fd)
 }

@@ -1,0 +1,136 @@
+// stdlib/hash.pill — Non-cryptographic hashes (CRC32 IEEE, XXH64) and SHA-256 wrapper
+// Cross-platform, zero-allocation (`pea fn`).
+//
+// SECURITY NOTE: `std.crypto.sha256` (and `std.crypto.chacha20`) have NOT been independently
+// audited for side-channel timing resistance. Do not rely on them to protect high-value
+// secrets until reviewed by a cryptography specialist.
+
+import std.crypto.sha256 { sha256_digest_noalloc }
+
+// IEEE 802.3 CRC32 (reflected polynomial 0xEDB88320).
+// Check value for "123456789" is 0xCBF43926.
+pub pea fn crc32(data: [u8]) -> u32 {
+    var crc: u32 = 0xFFFFFFFF
+    var i: usize = 0
+    while i < data.len {
+        crc = crc ^ u32(data[i])
+        var bit: i32 = 0
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+            bit += 1
+        }
+        i += 1
+    }
+    return crc ^ 0xFFFFFFFF
+}
+
+pea fn xxh_rotl64(x: u64, r: u64) -> u64 {
+    return (x << r) | (x >> (64 - r))
+}
+
+pea fn xxh_read_u32_le(data: [u8], off: usize) -> u32 {
+    return u32(data[off])
+        | (u32(data[off + 1]) << 8)
+        | (u32(data[off + 2]) << 16)
+        | (u32(data[off + 3]) << 24)
+}
+
+pea fn xxh_read_u64_le(data: [u8], off: usize) -> u64 {
+    let lo = u64(xxh_read_u32_le(data, off))
+    let hi = u64(xxh_read_u32_le(data, off + 4))
+    return lo | (hi << 32)
+}
+
+pea fn xxh_round64(acc: u64, input: u64) -> u64 {
+    let p1: u64 = 0x9E3779B185EBCA87
+    let p2: u64 = 0xC2B2AE3D27D4EB4F
+    var a = acc + input * p2
+    a = xxh_rotl64(a, 31)
+    return a * p1
+}
+
+pea fn xxh_merge_round64(acc: u64, val: u64) -> u64 {
+    let p1: u64 = 0x9E3779B185EBCA87
+    let p4: u64 = 0x85EBCA77C2B2AE63
+    let v = xxh_round64(0, val)
+    var a = acc ^ v
+    return a * p1 + p4
+}
+
+// Official XXH64 specification (Yann Collet).
+pub pea fn xxhash64(data: [u8], seed: u64) -> u64 {
+    let p1: u64 = 0x9E3779B185EBCA87
+    let p2: u64 = 0xC2B2AE3D27D4EB4F
+    let p3: u64 = 0x165667B19E3779F9
+    let p4: u64 = 0x85EBCA77C2B2AE63
+    let p5: u64 = 0x27D4EB2F165667C5
+
+    let n = data.len
+    var i: usize = 0
+    var h: u64 = 0
+
+    if n >= 32 {
+        var v1 = seed + p1 + p2
+        var v2 = seed + p2
+        var v3 = seed
+        var v4 = seed - p1
+        let limit = n - 32
+        while i <= limit {
+            v1 = xxh_round64(v1, xxh_read_u64_le(data, i))
+            v2 = xxh_round64(v2, xxh_read_u64_le(data, i + 8))
+            v3 = xxh_round64(v3, xxh_read_u64_le(data, i + 16))
+            v4 = xxh_round64(v4, xxh_read_u64_le(data, i + 24))
+            i += 32
+        }
+        h = xxh_rotl64(v1, 1) + xxh_rotl64(v2, 7) + xxh_rotl64(v3, 12) + xxh_rotl64(v4, 18)
+        h = xxh_merge_round64(h, v1)
+        h = xxh_merge_round64(h, v2)
+        h = xxh_merge_round64(h, v3)
+        h = xxh_merge_round64(h, v4)
+    } else {
+        h = seed + p5
+    }
+
+    h = h + u64(n)
+
+    while i + 8 <= n {
+        let k1 = xxh_round64(0, xxh_read_u64_le(data, i))
+        h = h ^ k1
+        h = xxh_rotl64(h, 27) * p1 + p4
+        i += 8
+    }
+
+    if i + 4 <= n {
+        h = h ^ (u64(xxh_read_u32_le(data, i)) * p1)
+        h = xxh_rotl64(h, 23) * p2 + p3
+        i += 4
+    }
+
+    while i < n {
+        h = h ^ (u64(data[i]) * p5)
+        h = xxh_rotl64(h, 11) * p1
+        i += 1
+    }
+
+    h = h ^ (h >> 33)
+    h = h * p2
+    h = h ^ (h >> 29)
+    h = h * p3
+    h = h ^ (h >> 32)
+    return h
+}
+
+// Convenience wrapper around `std.crypto.sha256.sha256_digest_noalloc` (unreviewed for timing side-channels).
+pub pea fn sha256(data: [u8]) -> [u8; 32] {
+    var work: [u8; 320] = [0; 320]
+    var out: [u8; 32] = [0; 32]
+    // SAFETY: `work` is 320 bytes and `out` is 32 bytes on the stack, valid for the duration of the call.
+    unsafe {
+        sha256_digest_noalloc(data, &work[0], &out[0])
+    }
+    return out
+}

@@ -1,0 +1,215 @@
+// stdlib/mem.pill — Cross-platform page allocator and leak/double-free tracking TestAllocator
+// Zero global state; works identically on Windows and Linux via std.core.alloc.
+
+import std.core.alloc { * }
+import std.core.os { * }
+
+fn mem_align_up_page(size: usize) -> usize {
+    var req = size
+    if req == 0 { req = 1 }
+    if req > 0x7FFFFFFFFFFFF000 {
+        return 0
+    }
+    let rem = req & 4095
+    if rem == 0 { return req }
+    return req + (4096 - rem)
+}
+
+// Allocate zeroed memory rounded up to a 4096-byte page boundary.
+// Returns null on overflow or OOM.
+pub fn page_alloc(size: usize) -> *mut u8 {
+    let rounded = mem_align_up_page(size)
+    if rounded == 0 {
+        return unsafe { 0 as *mut u8 }
+    }
+    return pill_alloc_zeroed(rounded, 4096)
+}
+
+// Free memory previously allocated by `page_alloc`.
+pub fn page_free(ptr: *mut u8, size: usize) {
+    if (ptr as usize) == 0 { return }
+    let rounded = mem_align_up_page(size)
+    if rounded == 0 { return }
+    pill_alloc_free(ptr, rounded, 4096)
+}
+
+// state: 0 = empty, 1 = live, 2 = freed
+struct AllocRec {
+    ptr: usize,
+    size: usize,
+    align: usize,
+    state: u8,
+}
+
+// Tracks every allocation and free for unit tests: leaks, peak bytes,
+// double frees, and frees of unknown pointers (without invoking UB).
+pub struct TestAllocator {
+    priv recs: *mut AllocRec,
+    priv cap: usize,
+    priv count: usize,
+    priv allocs: usize,
+    priv frees: usize,
+    priv live: usize,
+    priv live_bytes: usize,
+    priv peak_bytes: usize,
+    priv double_frees: usize,
+    priv invalid_frees: usize,
+}
+
+impl TestAllocator {
+    pub fn new() -> TestAllocator {
+        let init_cap: usize = 32
+        let rsz = @size_of(AllocRec)
+        let raw = unsafe { pill_alloc_zeroed(init_cap * rsz, 8) as *mut AllocRec }
+        if (raw as usize) == 0 {
+            os_panic("panic: TestAllocator out of memory\n")
+        }
+        return TestAllocator {
+            recs: raw,
+            cap: init_cap,
+            count: 0,
+            allocs: 0,
+            frees: 0,
+            live: 0,
+            live_bytes: 0,
+            peak_bytes: 0,
+            double_frees: 0,
+            invalid_frees: 0,
+        }
+    }
+
+    fn grow_recs(inout self) {
+        let old_cap = self.cap
+        let old_recs = self.recs
+        let old_count = self.count
+        if old_cap > 0x0100000000000000 {
+            os_panic("panic: TestAllocator capacity overflow\n")
+        }
+        let ncap = old_cap * 2
+        let rsz = @size_of(AllocRec)
+        // SAFETY: `ncap * rsz` cannot overflow; copies `old_count <= old_cap` live records.
+        unsafe {
+            let nrecs = pill_alloc_zeroed(ncap * rsz, 8) as *mut AllocRec
+            if (nrecs as usize) == 0 {
+                os_panic("panic: TestAllocator out of memory\n")
+            }
+            var i: usize = 0
+            while i < old_count {
+                nrecs[i] = old_recs[i]
+                i += 1
+            }
+            pill_alloc_free(old_recs as *mut u8, old_cap * rsz, 8)
+            self.recs = nrecs
+        }
+        self.cap = ncap
+    }
+
+    pub fn alloc(inout self, size: usize, align: usize) -> *mut u8 {
+        var req = size
+        if req == 0 { req = 1 }
+        var al = align
+        if al == 0 { al = 1 }
+        let p = pill_alloc_zeroed(req, al)
+        if (p as usize) == 0 {
+            return p
+        }
+        let addr = p as usize
+        let cnt = self.count
+        // Reuse record if OS recycled a previously freed address.
+        unsafe {
+            var i: usize = 0
+            while i < cnt {
+                if self.recs[i].ptr == addr {
+                    self.recs[i] = AllocRec { ptr: addr, size: req, align: al, state: 1 }
+                    self.allocs = self.allocs + 1
+                    self.live = self.live + 1
+                    self.live_bytes = self.live_bytes + req
+                    if self.live_bytes > self.peak_bytes {
+                        self.peak_bytes = self.live_bytes
+                    }
+                    return p
+                }
+                i += 1
+            }
+        }
+        if cnt >= self.cap {
+            self.grow_recs()
+        }
+        // SAFETY: `self.count < self.cap` after `grow_recs`.
+        unsafe {
+            self.recs[cnt] = AllocRec { ptr: addr, size: req, align: al, state: 1 }
+        }
+        self.count = cnt + 1
+        self.allocs = self.allocs + 1
+        self.live = self.live + 1
+        self.live_bytes = self.live_bytes + req
+        if self.live_bytes > self.peak_bytes {
+            self.peak_bytes = self.live_bytes
+        }
+        return p
+    }
+
+    // Returns true if `ptr` was live and freed cleanly; false on double free or unknown pointer.
+    pub fn free(inout self, ptr: *mut u8, size: usize, align: usize) -> bool {
+        let _sz = size
+        let _al = align
+        let addr = ptr as usize
+        if addr == 0 {
+            self.invalid_frees = self.invalid_frees + 1
+            return false
+        }
+        let cnt = self.count
+        // SAFETY: scans initialized records `0..cnt`.
+        unsafe {
+            var i: usize = 0
+            while i < cnt {
+                if self.recs[i].ptr == addr {
+                    if self.recs[i].state == 1 {
+                        let rec_sz = self.recs[i].size
+                        let rec_al = self.recs[i].align
+                        self.recs[i].state = 2
+                        self.frees = self.frees + 1
+                        self.live = self.live - 1
+                        self.live_bytes = self.live_bytes - rec_sz
+                        pill_alloc_free(ptr, rec_sz, rec_al)
+                        return true
+                    }
+                    self.double_frees = self.double_frees + 1
+                    return false
+                }
+                i += 1
+            }
+        }
+        self.invalid_frees = self.invalid_frees + 1
+        return false
+    }
+
+    pub fn alloc_count(self) -> usize { return self.allocs }
+    pub fn free_count(self) -> usize { return self.frees }
+    pub fn live_count(self) -> usize { return self.live }
+    pub fn live_bytes(self) -> usize { return self.live_bytes }
+    pub fn peak_bytes(self) -> usize { return self.peak_bytes }
+    pub fn double_free_count(self) -> usize { return self.double_frees }
+    pub fn invalid_free_count(self) -> usize { return self.invalid_frees }
+    pub fn has_leaks(self) -> bool { return self.live != 0 }
+}
+
+impl Drop for TestAllocator {
+    fn drop(sink self) {
+        let rsz = @size_of(AllocRec)
+        // SAFETY: frees any leaked live allocations recorded by this TestAllocator, then the table itself.
+        unsafe {
+            if (self.recs as usize) != 0 {
+                var i: usize = 0
+                while i < self.count {
+                    if self.recs[i].state == 1 {
+                        let p = self.recs[i].ptr as *mut u8
+                        pill_alloc_free(p, self.recs[i].size, self.recs[i].align)
+                    }
+                    i += 1
+                }
+                pill_alloc_free(self.recs as *mut u8, self.cap * rsz, 8)
+            }
+        }
+    }
+}

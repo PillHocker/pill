@@ -16,7 +16,14 @@ func isLinuxSyscallExtern(name string) bool {
 	case "exit", "ExitProcess", "exit_group",
 		"read", "write", "open", "close", "lseek",
 		"mmap", "mprotect", "munmap", "brk", "getpid",
-		"fork", "execve", "wait4", "chmod", "unlink", "syscall":
+		"fork", "execve", "wait4", "chmod", "unlink",
+		"stat", "poll", "sched_yield", "nanosleep",
+		"sendto", "recvfrom", "getsockname", "thread_exit",
+		"fcntl", "getcwd", "rename", "mkdir", "rmdir",
+		"futex", "getdents64", "clock_gettime",
+		"epoll_wait", "epoll_ctl", "epoll_create1", "getrandom",
+		"gettid", "pill_linux_clone",
+		"syscall":
 		return true
 	}
 	return false
@@ -104,6 +111,136 @@ func emitLinuxSyscallStub(cb *CodeBuf, name string) bool {
 	case "unlink":
 		cb.MovRI64(RAX, 87)
 		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "stat":
+		cb.MovRI64(RAX, 4)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "poll":
+		cb.MovRI64(RAX, 7)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "sched_yield":
+		cb.MovRI64(RAX, 24)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "nanosleep":
+		cb.MovRI64(RAX, 35)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "sendto":
+		cb.MovRR(R10, RCX)
+		cb.MovRI64(RAX, 44)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "recvfrom":
+		cb.MovRR(R10, RCX)
+		cb.MovRI64(RAX, 45)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "getsockname":
+		cb.MovRI64(RAX, 51)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "thread_exit":
+		cb.MovRI64(RAX, 60)
+		cb.emit(0x0F, 0x05)
+		cb.emit(0xF4)
+		return true
+	case "fcntl":
+		cb.MovRI64(RAX, 72)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "getcwd":
+		cb.MovRI64(RAX, 79)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "rename":
+		cb.MovRI64(RAX, 82)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "mkdir":
+		cb.MovRI64(RAX, 83)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "rmdir":
+		cb.MovRI64(RAX, 84)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "futex":
+		cb.MovRR(R10, RCX)
+		cb.MovRI64(RAX, 202)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "getdents64":
+		cb.MovRI64(RAX, 217)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "clock_gettime":
+		cb.MovRI64(RAX, 228)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "epoll_wait":
+		cb.MovRR(R10, RCX)
+		cb.MovRI64(RAX, 232)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "epoll_ctl":
+		cb.MovRR(R10, RCX)
+		cb.MovRI64(RAX, 233)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "epoll_create1":
+		cb.MovRI64(RAX, 291)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "getrandom":
+		cb.MovRI64(RAX, 318)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "gettid":
+		cb.MovRI64(RAX, 186)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "pill_linux_clone":
+		cb.emit(0x48, 0x83, 0xEE, 0x10) // sub rsi, 16
+		cb.emit(0x4C, 0x89, 0x06)       // mov [rsi], r8
+		cb.emit(0x4C, 0x89, 0x4E, 0x08) // mov [rsi + 8], r9
+		cb.MovRR(R10, RCX)              // kernel arg3 (ctid) is R10
+		cb.emit(0x45, 0x31, 0xC0)       // xor r8d, r8d (tls = 0)
+		cb.MovRI64(RAX, 56)             // SYS_clone
+		cb.emit(0x0F, 0x05)             // syscall
+		cb.emit(0x48, 0x85, 0xC0)       // test rax, rax
+		cb.emit(0x75, 0x11)             // jnz +17 (.parent)
+		cb.emit(0x31, 0xED)             // xor ebp, ebp
+		cb.emit(0x58)                   // pop rax
+		cb.emit(0x5F)                   // pop rdi
+		cb.emit(0xFF, 0xD0)             // call rax
+		cb.emit(0x48, 0x89, 0xC7)       // mov rdi, rax
+		cb.emit(0xB8, 0x3C, 0x00, 0x00, 0x00)
+		cb.emit(0x0F, 0x05) // syscall (SYS_exit single thread)
+		cb.emit(0xF4)       // hlt
 		cb.Ret()
 		return true
 	case "syscall":

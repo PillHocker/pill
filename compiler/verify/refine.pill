@@ -3,6 +3,12 @@
 // on SSA MIR for functions annotated with `@verify` (decl.pad & 16384 != 0).
 // Proves division/modulo-by-zero freedom and shift-width bounds at compile time.
 
+
+import frontend.ast { * }
+import mir.ir { * }
+import sema.types { * }
+import support.core { * }
+
 pub fn mir_verify_refinements(
     m: let MirModule,
     env: let TypeEnv,

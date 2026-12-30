@@ -98,8 +98,8 @@ func TestStage6DeterministicSimAndMmio(t *testing.T) {
 	pillc := buildCompilerBinary(t)
 	dir := t.TempDir()
 
-	src := `import std.sim.engine
-import std.embedded.mmio
+	src := `import std.sim.engine { * }
+import std.embedded.mmio { * }
 
 extern "C" fn GetProcessHeap() -> i64
 extern "C" fn HeapAlloc(h: i64, flags: u32, bytes: u64) -> *mut u8

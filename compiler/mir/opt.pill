@@ -1,0 +1,989 @@
+// compiler/mir/opt.pill — SSA MIR optimization pass pipeline driver
+
+
+import mir.ir { * }
+import mir.loops { * }
+import mir.vectorize { * }
+import sema.types { * }
+import support.core { * }
+
+pub fn mir_optimize(m: inout MirModule) {
+    unsafe {
+        if mir_pass_enabled(m, PASS_TAIL_REC()) { mir_tail_rec(inout m) }
+        if mir_pass_enabled(m, PASS_CONST_FOLD()) { mir_const_fold(inout m) }
+        if mir_pass_enabled(m, PASS_MEM_OPT()) { mir_mem_opt(inout m) }
+        if mir_pass_enabled(m, PASS_COPY_PROP()) { mir_copy_prop(inout m) }
+        var ti: usize = 0
+        while ti < m.funcs_len {
+            if (m.funcs[ti].pad & MIR_FN_TOUCHED()) != 0 { m.funcs[ti].pad -= MIR_FN_TOUCHED() }
+            ti += 1
+        }
+        let sroa_pre_before = m.folded_count
+        if mir_pass_enabled(m, PASS_SROA()) { mir_sroa(inout m) }
+        if m.folded_count != sroa_pre_before {
+            if mir_pass_enabled(m, PASS_MEM_OPT()) { mir_mem_opt_impl(inout m, true) }
+            if mir_pass_enabled(m, PASS_COPY_PROP()) { mir_copy_prop_impl(inout m, true) }
+        }
+        if mir_pass_enabled(m, PASS_DSE()) { mir_dead_store_elim(inout m) }
+        if mir_pass_enabled(m, PASS_DCE()) { mir_dce(inout m) }
+        ti = 0
+        while ti < m.funcs_len {
+            if (m.funcs[ti].pad & MIR_FN_TOUCHED()) != 0 { m.funcs[ti].pad -= MIR_FN_TOUCHED() }
+            ti += 1
+        }
+        let ipcp_before = m.folded_count
+        if mir_pass_enabled(m, PASS_CONST_FOLD()) { mir_ipcp(inout m) }
+        let inl_before = m.folded_count
+        if mir_pass_enabled(m, PASS_INLINE()) {
+            mir_inline(inout m)
+            mir_inline_self_rec(inout m)
+        }
+        if m.folded_count != inl_before {
+            if mir_pass_enabled(m, PASS_CFG()) { mir_opt_cfg_impl(inout m, true) }
+            if mir_pass_enabled(m, PASS_MEM_OPT()) { mir_mem_opt_impl(inout m, true) }
+            if mir_pass_enabled(m, PASS_COPY_PROP()) { mir_copy_prop_impl(inout m, true) }
+            let sroa_post_before = m.folded_count
+            if mir_pass_enabled(m, PASS_SROA()) { mir_sroa_impl(inout m, true) }
+            if m.folded_count != sroa_post_before {
+                if mir_pass_enabled(m, PASS_MEM_OPT()) { mir_mem_opt_impl(inout m, true) }
+                if mir_pass_enabled(m, PASS_COPY_PROP()) { mir_copy_prop_impl(inout m, true) }
+            }
+        }
+        if m.folded_count != ipcp_before {
+            if mir_pass_enabled(m, PASS_CONST_FOLD()) { mir_const_fold_impl(inout m, true) }
+        }
+        ti = 0
+        while ti < m.funcs_len {
+            if (m.funcs[ti].pad & MIR_FN_TOUCHED()) != 0 { m.funcs[ti].pad -= MIR_FN_TOUCHED() }
+            ti += 1
+        }
+        mir_gvn_licm(inout m, mir_pass_enabled(m, PASS_GVN()), mir_pass_enabled(m, PASS_LICM()))
+        if mir_pass_enabled(m, PASS_ROTATE()) { mir_opt_rotates(inout m) }
+        let bm_before = m.folded_count
+        if mir_pass_enabled(m, PASS_CONST_FOLD()) { mir_opt_bitmasks(inout m) }
+        if m.folded_count != bm_before {
+            if mir_pass_enabled(m, PASS_COPY_PROP()) { mir_copy_prop(inout m) }
+        }
+        mir_bce(inout m)
+        if mir_pass_enabled(m, PASS_VEC()) { mir_vectorize(inout m) }
+        if mir_pass_enabled(m, PASS_CFG()) { mir_opt_branches(inout m) }
+        if mir_pass_enabled(m, PASS_DSE()) { mir_dead_store_elim(inout m) }
+        if mir_pass_enabled(m, PASS_CFG()) { mir_opt_cfg(inout m) }
+        if mir_pass_enabled(m, PASS_DCE()) { mir_dce(inout m) }
+        if mir_pass_enabled(m, PASS_HOIST_PARAMS()) { mir_hoist_params(inout m) }
+    }
+}
+
+
+
+fn mir_bce_is_unsigned_ty(tid: i32) -> bool {
+    return tid == TID_U8() or tid == TID_U16() or tid == TID_U32() or tid == TID_U64() or tid == TID_USIZE()
+}
+
+fn mir_bce_is_64_int_ty(tid: i32) -> bool {
+    return tid == TID_I64() or tid == TID_U64() or tid == TID_ISIZE() or tid == TID_USIZE()
+}
+
+fn mir_bce_ty_compat(t1: i32, t2: i32) -> bool {
+    return t1 == t2 or (mir_bce_is_64_int_ty(t1) and mir_bce_is_64_int_ty(t2))
+}
+
+fn mir_bce_unwrap_copy(m: let MirModule, def_i: *mut i32, nv: i32, v_in: i32) -> i32 {
+    unsafe {
+        var v = v_in
+        var steps: i32 = 0
+        while steps < 8 and v >= 0 and v < nv {
+            let d = def_i[usize(v)]
+            if d < 0 { break }
+            let ins = m.insts[usize(d)]
+            if ins.op != MOP_COPY() { break }
+            v = ins.a
+            steps += 1
+        }
+        return v
+    }
+}
+
+fn mir_bce_split_offset(m: let MirModule, def_i: *mut i32, nv: i32, v_in: i32, out_base: inout i32, out_off: inout i32) {
+    unsafe {
+        let v = mir_bce_unwrap_copy(m, def_i, nv, v_in)
+        out_base = v
+        out_off = 0
+        if v < 0 or v >= nv { return }
+        let d = def_i[usize(v)]
+        if d < 0 { return }
+        let ins = m.insts[usize(d)]
+        if ins.op == MOP_ADD() and mir_bce_is_64_int_ty(ins.ty_id) {
+            let va = mir_bce_unwrap_copy(m, def_i, nv, ins.a)
+            let vb = mir_bce_unwrap_copy(m, def_i, nv, ins.b)
+            if va >= 0 and va < nv and vb >= 0 and vb < nv {
+                let da = def_i[usize(va)]
+                let db = def_i[usize(vb)]
+                if db >= 0 and m.insts[usize(db)].op == MOP_CONST() and m.insts[usize(db)].int_val <= 64 {
+                    out_base = va
+                    out_off = i32(m.insts[usize(db)].int_val)
+                } else if da >= 0 and m.insts[usize(da)].op == MOP_CONST() and m.insts[usize(da)].int_val <= 64 {
+                    out_base = vb
+                    out_off = i32(m.insts[usize(da)].int_val)
+                }
+            }
+        }
+    }
+}
+
+fn mir_bce_canon_single(
+    m: let MirModule,
+    def_i: *mut i32,
+    single_val: *mut i32,
+    single_blk: *mut i32,
+    single_ty: *mut i32,
+    li: let MirLoopInfo,
+    nv: i32,
+    v_in: i32,
+    cur_blk: i32,
+) -> i32 {
+    unsafe {
+        var v = v_in
+        var steps: i32 = 0
+        while steps < 6 {
+            v = mir_bce_unwrap_copy(m, def_i, nv, v)
+            if v < 0 or v >= nv { break }
+            let d = def_i[usize(v)]
+            if d < 0 { break }
+            let ins = m.insts[usize(d)]
+            if ins.op == MOP_LOAD() and ins.a >= 0 and ins.a < nv {
+                let pa = mir_bce_unwrap_copy(m, def_i, nv, ins.a)
+                if pa >= 0 and pa < nv and single_val[usize(pa)] >= 0 {
+                    if mir_bce_ty_compat(ins.ty_id, single_ty[usize(pa)]) and mir_dominates(li, single_blk[usize(pa)], cur_blk) {
+                        v = single_val[usize(pa)]
+                        steps += 1
+                        continue
+                    }
+                }
+            }
+            break
+        }
+        return v
+    }
+}
+
+fn mir_bce_same_val(
+    m: let MirModule,
+    def_i: *mut i32,
+    single_val: *mut i32,
+    single_blk: *mut i32,
+    single_ty: *mut i32,
+    li: let MirLoopInfo,
+    nv: i32,
+    v1_in: i32,
+    v2_in: i32,
+    cur_blk: i32,
+    depth: i32,
+) -> bool {
+    unsafe {
+        let v1 = mir_bce_unwrap_copy(m, def_i, nv, v1_in)
+        let v2 = mir_bce_unwrap_copy(m, def_i, nv, v2_in)
+        if v1 == v2 { return true }
+        if depth <= 0 or v1 < 0 or v2 < 0 or v1 >= nv or v2 >= nv { return false }
+        let d1 = def_i[usize(v1)]
+        let d2 = def_i[usize(v2)]
+        if d1 >= 0 and d2 >= 0 {
+            let i1 = m.insts[usize(d1)]
+            let i2 = m.insts[usize(d2)]
+            if i1.op == MOP_CONST() and i2.op == MOP_CONST() { return i1.int_val == i2.int_val }
+        }
+        // Single-store SSA forwarding: compare only exact SSA IDs or constants, never recurse
+        // structurally after forwarding (avoids conflating `saved = i; i = 999; s[i]`).
+        let c1 = mir_bce_canon_single(m, def_i, single_val, single_blk, single_ty, li, nv, v1, cur_blk)
+        let c2 = mir_bce_canon_single(m, def_i, single_val, single_blk, single_ty, li, nv, v2, cur_blk)
+        if c1 == c2 { return true }
+        if c1 >= 0 and c1 < nv and c2 >= 0 and c2 < nv {
+            let cd1 = def_i[usize(c1)]
+            let cd2 = def_i[usize(c2)]
+            if cd1 >= 0 and cd2 >= 0 {
+                if m.insts[usize(cd1)].op == MOP_CONST() and m.insts[usize(cd2)].op == MOP_CONST() {
+                    return m.insts[usize(cd1)].int_val == m.insts[usize(cd2)].int_val
+                }
+            }
+        }
+        if d1 < 0 or d2 < 0 { return false }
+        let i1 = m.insts[usize(d1)]
+        let i2 = m.insts[usize(d2)]
+        if i1.op == MOP_LOAD() and i2.op == MOP_LOAD() and i1.ty_id == i2.ty_id {
+            return mir_bce_same_val(m, def_i, single_val, single_blk, single_ty, li, nv, i1.a, i2.a, cur_blk, depth - 1)
+        }
+        if i1.op == MOP_GEP() and i2.op == MOP_GEP() and i1.b < 0 and i2.b < 0 and i1.int_val == i2.int_val {
+            return mir_bce_same_val(m, def_i, single_val, single_blk, single_ty, li, nv, i1.a, i2.a, cur_blk, depth - 1)
+        }
+        return false
+    }
+}
+
+fn mir_bce_root_slot(m: let MirModule, def_i: *mut i32, nv: i32, v: i32) -> i32 {
+    unsafe {
+        if v < 0 or v >= nv { return -1 }
+        let d = def_i[usize(v)]
+        if d < 0 { return -1 }
+        let ins = m.insts[usize(d)]
+        if ins.op == MOP_ALLOCA() { return v }
+        if ins.op == MOP_LOAD() { return mir_bce_root_slot(m, def_i, nv, ins.a) }
+        if ins.op == MOP_GEP() { return mir_bce_root_slot(m, def_i, nv, ins.a) }
+        if ins.op == MOP_COPY() { return mir_bce_root_slot(m, def_i, nv, ins.a) }
+        return -1
+    }
+}
+
+// Returns -2 if globally immutable (const, block param, or entry-initialized single-store unescaped alloca),
+// >= 0 for a mutable unescaped scalar alloca slot, or -1 (conservative: memory-dependent).
+fn mir_bce_val_slot(
+    m: let MirModule,
+    def_i: *mut i32,
+    is_alloca: *mut u8,
+    slot_escaped: *mut u8,
+    single_imm: *mut u8,
+    nv: i32,
+    v_in: i32,
+) -> i32 {
+    unsafe {
+        let v = mir_bce_unwrap_copy(m, def_i, nv, v_in)
+        if v < 0 or v >= nv { return -1 }
+        let d = def_i[usize(v)]
+        if d < 0 { return -1 }
+        let ins = m.insts[usize(d)]
+        if ins.op == MOP_CONST() or ins.op == MOP_BLOCK_PARAM() { return -2 }
+        if ins.op == MOP_LOAD() and ins.a >= 0 and ins.a < nv {
+            let pa = mir_bce_unwrap_copy(m, def_i, nv, ins.a)
+            if pa >= 0 and pa < nv and is_alloca[usize(pa)] != 0 and slot_escaped[usize(pa)] == 0 {
+                if single_imm[usize(pa)] != 0 { return -2 }
+                return pa
+            }
+        }
+        return -1
+    }
+}
+
+fn mir_bce_is_nowrap_base(
+    m: let MirModule,
+    def_i: *mut i32,
+    slot_nowrap_u64: *mut u8,
+    slot_nonneg_i64: *mut u8,
+    nv: i32,
+    base_in: i32,
+    is_unsigned: bool,
+) -> bool {
+    unsafe {
+        let v = mir_bce_unwrap_copy(m, def_i, nv, base_in)
+        if v < 0 or v >= nv { return false }
+        let d = def_i[usize(v)]
+        if d < 0 { return false }
+        let ins = m.insts[usize(d)]
+        if ins.op == MOP_CONST() {
+            if is_unsigned {
+                return ins.int_val <= 0x7FFFFFFF
+            }
+            return i64(ins.int_val) >= 0 and i64(ins.int_val) <= 0x7FFFFFFF
+        }
+        if ins.op == MOP_LOAD() and ins.a >= 0 and ins.a < nv {
+            let pa = mir_bce_unwrap_copy(m, def_i, nv, ins.a)
+            if pa >= 0 and pa < nv {
+                if is_unsigned {
+                    return slot_nowrap_u64[usize(pa)] != 0 and (ins.ty_id == TID_USIZE() or ins.ty_id == TID_U64())
+                }
+                return slot_nonneg_i64[usize(pa)] != 0 and (ins.ty_id == TID_I64() or ins.ty_id == TID_ISIZE())
+            }
+        }
+        return false
+    }
+}
+
+fn mir_bce_path_modifies(
+    li: let MirLoopInfo,
+    blk_st_start: *mut i32,
+    blk_st_cnt: *mut i32,
+    blk_stores: let IntPool,
+    vis_gen: *mut i32,
+    cur_gen: i32,
+    bfs_q: inout IntPool,
+    target_blk: i32,
+    stop_blk: i32,
+    slot_a: i32,
+    slot_b: i32,
+) -> bool {
+    unsafe {
+        bfs_q.len = 0
+        let tps = li.preds_start[usize(target_blk)]
+        let tpc = li.preds_count[usize(target_blk)]
+        var pk: i32 = 0
+        while pk < tpc {
+            let p = li.preds.ptr[usize(tps + pk)]
+            if p >= 0 and p < li.nb and p != stop_blk and li.rpo_pos[usize(p)] >= 0 and vis_gen[usize(p)] != cur_gen {
+                vis_gen[usize(p)] = cur_gen
+                intpool_push(inout bfs_q, p)
+            }
+            pk += 1
+        }
+        var qi: usize = 0
+        while qi < bfs_q.len {
+            let w = bfs_q.ptr[qi]
+            qi += 1
+            let st_s = blk_st_start[usize(w)]
+            let st_c = blk_st_cnt[usize(w)]
+            var si: i32 = 0
+            while si < st_c {
+                let s = blk_stores.ptr[usize(st_s + si)]
+                if (slot_a >= 0 and s == slot_a) or (slot_b >= 0 and s == slot_b) {
+                    return true
+                }
+                si += 1
+            }
+            let wps = li.preds_start[usize(w)]
+            let wpc = li.preds_count[usize(w)]
+            pk = 0
+            while pk < wpc {
+                let q = li.preds.ptr[usize(wps + pk)]
+                if q >= 0 and q < li.nb and q != stop_blk and li.rpo_pos[usize(q)] >= 0 and vis_gen[usize(q)] != cur_gen {
+                    vis_gen[usize(q)] = cur_gen
+                    intpool_push(inout bfs_q, q)
+                }
+                pk += 1
+            }
+        }
+        return false
+    }
+}
+
+pub fn mir_bce(m: inout MirModule) {
+    unsafe {
+        var fi: usize = 0
+        while fi < m.funcs_len {
+            let fe = m.funcs[fi]
+            let nv = fe.next_val
+            let nb = fe.blocks_count
+            if nv <= 0 or nb <= 0 {
+                fi += 1
+                continue
+            }
+            // Quick scan: skip functions without any live MOP_BOUNDS_CHECK
+            var has_bc = false
+            var bi: i32 = 0
+            while bi < nb and not has_bc {
+                var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+                while cur >= 0 {
+                    let ins = m.insts[usize(cur)]
+                    cur = ins.pad
+                    if ins.dead == 0 and ins.op == MOP_BOUNDS_CHECK() { has_bc = true; break }
+                }
+                bi += 1
+            }
+            if not has_bc {
+                fi += 1
+                continue
+            }
+
+            var li = mir_analyze_loops(m, i32(fi))
+            let nv_u = usize(nv)
+            let nb_u = usize(nb)
+            let def_i = mem_alloc(nv_u * 4) as *mut i32
+            let def_blk = mem_alloc(nv_u * 4) as *mut i32
+            let def_pos = mem_alloc(nv_u * 4) as *mut i32
+            let def_ty = mem_alloc(nv_u * 4) as *mut i32
+            let is_alloca = mem_alloc(nv_u)
+            let slot_escaped = mem_alloc(nv_u)
+            let slot_nonneg_i64 = mem_alloc(nv_u)
+            let slot_nowrap_u64 = mem_alloc(nv_u)
+            let has_const_init = mem_alloc(nv_u)
+            let has_any_store = mem_alloc(nv_u)
+            let store_cnt = mem_alloc(nv_u * 4) as *mut i32
+            let store_blk = mem_alloc(nv_u * 4) as *mut i32
+            let store_pos = mem_alloc(nv_u * 4) as *mut i32
+            let store_val = mem_alloc(nv_u * 4) as *mut i32
+            let store_ty = mem_alloc(nv_u * 4) as *mut i32
+            let single_val = mem_alloc(nv_u * 4) as *mut i32
+            let single_blk = mem_alloc(nv_u * 4) as *mut i32
+            let single_ty = mem_alloc(nv_u * 4) as *mut i32
+            let single_imm = mem_alloc(nv_u)
+            let blk_st_start = mem_alloc(nb_u * 4) as *mut i32
+            let blk_st_cnt = mem_alloc(nb_u * 4) as *mut i32
+            var blk_stores = intpool_new(nb_u * 2 + 8)
+            let entry_has_pred = li.preds_count[0] > 0
+
+            var vi: i32 = 0
+            while vi < nv {
+                let u = usize(vi)
+                def_i[u] = -1
+                def_blk[u] = -1
+                def_pos[u] = -1
+                def_ty[u] = -1
+                is_alloca[u] = 0
+                slot_escaped[u] = 0
+                slot_nonneg_i64[u] = 0
+                slot_nowrap_u64[u] = 0
+                has_const_init[u] = 0
+                has_any_store[u] = 0
+                store_cnt[u] = 0
+                store_blk[u] = -1
+                store_pos[u] = -1
+                store_val[u] = -1
+                store_ty[u] = -1
+                single_val[u] = -1
+                single_blk[u] = -1
+                single_ty[u] = -1
+                single_imm[u] = 0
+                vi += 1
+            }
+            bi = 0
+            while bi < nb {
+                blk_st_start[usize(bi)] = 0
+                blk_st_cnt[usize(bi)] = 0
+                bi += 1
+            }
+
+            // Scan 1: defs, allocas, full escape set, and single-store candidates across reachable blocks
+            bi = 0
+            while bi < nb {
+                if li.rpo_pos[usize(bi)] < 0 {
+                    bi += 1
+                    continue
+                }
+                var bpos: i32 = 0
+                var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+                while cur >= 0 {
+                    let ins = m.insts[usize(cur)]
+                    if ins.dead == 0 {
+                        if ins.dst >= 0 and ins.dst < nv {
+                            let ud = usize(ins.dst)
+                            def_i[ud] = cur
+                            def_blk[ud] = bi
+                            def_pos[ud] = bpos
+                            def_ty[ud] = ins.ty_id
+                        }
+                        let op = ins.op
+                        if op == MOP_ALLOCA() and ins.dst >= 0 and ins.dst < nv {
+                            is_alloca[usize(ins.dst)] = 1
+                        } else if op == MOP_STORE() {
+                            if ins.b >= 0 and ins.b < nv { slot_escaped[usize(ins.b)] = 1 }
+                            if ins.a >= 0 and ins.a < nv {
+                                let ua = usize(ins.a)
+                                store_cnt[ua] += 1
+                                if store_cnt[ua] == 1 {
+                                    store_blk[ua] = bi
+                                    store_pos[ua] = bpos
+                                    store_val[ua] = ins.b
+                                    store_ty[ua] = ins.ty_id
+                                }
+                            }
+                        } else if op != MOP_LOAD() and op != MOP_CONST() and op != MOP_BLOCK_PARAM() and op != MOP_BR() and op != MOP_VZERO() {
+                            if mir_is_vec_op(op) {
+                                if op == MOP_VLOAD() or op == MOP_VSPLAT() or op == MOP_VCAST() or op == MOP_VREDUCE() or op == MOP_VSTEP() {
+                                    if ins.a >= 0 and ins.a < nv { slot_escaped[usize(ins.a)] = 1 }
+                                } else if op == MOP_VSTORE() or op == MOP_VBIN() {
+                                    if ins.a >= 0 and ins.a < nv { slot_escaped[usize(ins.a)] = 1 }
+                                    if ins.b >= 0 and ins.b < nv { slot_escaped[usize(ins.b)] = 1 }
+                                } else if op == MOP_VFMA() or op == MOP_VSELECT() {
+                                    if ins.a >= 0 and ins.a < nv { slot_escaped[usize(ins.a)] = 1 }
+                                    if ins.b >= 0 and ins.b < nv { slot_escaped[usize(ins.b)] = 1 }
+                                    if ins.c >= 0 and ins.c < nv { slot_escaped[usize(ins.c)] = 1 }
+                                }
+                            } else if mir_is_atomic_op(op) {
+                                if op != MOP_FENCE() and ins.a >= 0 and ins.a < nv { slot_escaped[usize(ins.a)] = 1 }
+                                if (op == MOP_ATOMIC_STORE() or op == MOP_ATOMIC_XADD() or op == MOP_ATOMIC_XCHG() or op == MOP_ATOMIC_CMPXCHG()) and ins.b >= 0 and ins.b < nv { slot_escaped[usize(ins.b)] = 1 }
+                                if op == MOP_ATOMIC_CMPXCHG() and ins.c >= 0 and ins.c < nv { slot_escaped[usize(ins.c)] = 1 }
+                            } else if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_AVX2() {
+                                if op == MOP_CALL_INDIRECT() and ins.c >= 0 and ins.c < nv {
+                                    slot_escaped[usize(ins.c)] = 1
+                                }
+                                var ai: i32 = 0
+                                while ai < ins.b {
+                                    let av = m.args.ptr[usize(ins.a + ai)]
+                                    if av >= 0 and av < nv { slot_escaped[usize(av)] = 1 }
+                                    ai += 1
+                                }
+                            } else {
+                                if ins.a >= 0 and ins.a < nv { slot_escaped[usize(ins.a)] = 1 }
+                                if op == MOP_RET() and ins.c == 1 and ins.b >= 0 and ins.b < nv {
+                                    slot_escaped[usize(ins.b)] = 1
+                                }
+                                if ins.b >= 0 and ins.b < nv and (op == MOP_GEP() or op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op)) {
+                                    slot_escaped[usize(ins.b)] = 1
+                                }
+                            }
+                        }
+                        bpos += 1
+                    }
+                    cur = ins.pad
+                }
+                bi += 1
+            }
+
+            // Initialize non-negative signed / non-wrapping unsigned counter candidates
+            vi = 0
+            while vi < nv {
+                let u = usize(vi)
+                if is_alloca[u] != 0 and slot_escaped[u] == 0 {
+                    slot_nonneg_i64[u] = 1
+                    slot_nowrap_u64[u] = 1
+                }
+                vi += 1
+            }
+
+            // Scan 2: finalize counter safety flags and per-block unescaped alloca store lists
+            bi = 0
+            while bi < nb {
+                if li.rpo_pos[usize(bi)] < 0 {
+                    bi += 1
+                    continue
+                }
+                let st_start = i32(blk_stores.len)
+                blk_st_start[usize(bi)] = st_start
+                var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+                while cur >= 0 {
+                    let ins = m.insts[usize(cur)]
+                    cur = ins.pad
+                    if ins.dead == 0 and ins.op == MOP_STORE() and ins.a >= 0 and ins.a < nv {
+                        let pa = mir_bce_unwrap_copy(m, def_i, nv, ins.a)
+                        if pa >= 0 and pa < nv and is_alloca[usize(pa)] != 0 and slot_escaped[usize(pa)] == 0 {
+                            let ua = usize(pa)
+                            // Record deduplicated stored slot for this block
+                            var dup = false
+                            var si = st_start
+                            while si < i32(blk_stores.len) {
+                                if blk_stores.ptr[usize(si)] == pa { dup = true; break }
+                                si += 1
+                            }
+                            if not dup {
+                                intpool_push(inout blk_stores, pa)
+                            }
+                            has_any_store[ua] = 1
+                            let sv = mir_bce_unwrap_copy(m, def_i, nv, ins.b)
+                            var ok_s = false
+                            var ok_u = false
+                            if sv >= 0 and sv < nv and def_i[usize(sv)] >= 0 {
+                                let sd = m.insts[usize(def_i[usize(sv)])]
+                                // Signed i64/isize non-negative +1..64 counter
+                                if ins.ty_id == TID_I64() or ins.ty_id == TID_ISIZE() {
+                                    if sd.op == MOP_CONST() and i64(sd.int_val) >= 0 and i64(sd.int_val) <= 0x7FFFFFFF {
+                                        has_const_init[ua] = 1
+                                        ok_s = true
+                                    } else if sd.op == MOP_ADD() and (sd.ty_id == TID_I64() or sd.ty_id == TID_ISIZE()) {
+                                        let sa = mir_bce_unwrap_copy(m, def_i, nv, sd.a)
+                                        let sb = mir_bce_unwrap_copy(m, def_i, nv, sd.b)
+                                        if sa >= 0 and sa < nv and sb >= 0 and sb < nv and def_i[usize(sa)] >= 0 and def_i[usize(sb)] >= 0 {
+                                            let da = m.insts[usize(def_i[usize(sa)])]
+                                            let db = m.insts[usize(def_i[usize(sb)])]
+                                            if da.op == MOP_LOAD() and da.a == pa and (da.ty_id == TID_I64() or da.ty_id == TID_ISIZE()) and db.op == MOP_CONST() and db.int_val >= 1 and db.int_val <= 64 { ok_s = true }
+                                            if db.op == MOP_LOAD() and db.a == pa and (db.ty_id == TID_I64() or db.ty_id == TID_ISIZE()) and da.op == MOP_CONST() and da.int_val >= 1 and da.int_val <= 64 { ok_s = true }
+                                        }
+                                    }
+                                }
+                                // Unsigned usize/u64 non-wrapping +1..64 counter
+                                if ins.ty_id == TID_USIZE() or ins.ty_id == TID_U64() {
+                                    if sd.op == MOP_CONST() and sd.int_val <= 0x7FFFFFFF {
+                                        has_const_init[ua] = 1
+                                        ok_u = true
+                                    } else if sd.op == MOP_ADD() and (sd.ty_id == TID_USIZE() or sd.ty_id == TID_U64()) {
+                                        let sa = mir_bce_unwrap_copy(m, def_i, nv, sd.a)
+                                        let sb = mir_bce_unwrap_copy(m, def_i, nv, sd.b)
+                                        if sa >= 0 and sa < nv and sb >= 0 and sb < nv and def_i[usize(sa)] >= 0 and def_i[usize(sb)] >= 0 {
+                                            let da = m.insts[usize(def_i[usize(sa)])]
+                                            let db = m.insts[usize(def_i[usize(sb)])]
+                                            if da.op == MOP_LOAD() and da.a == pa and (da.ty_id == TID_USIZE() or da.ty_id == TID_U64()) and db.op == MOP_CONST() and db.int_val >= 1 and db.int_val <= 64 { ok_u = true }
+                                            if db.op == MOP_LOAD() and db.a == pa and (db.ty_id == TID_USIZE() or db.ty_id == TID_U64()) and da.op == MOP_CONST() and da.int_val >= 1 and da.int_val <= 64 { ok_u = true }
+                                        }
+                                    }
+                                }
+                            }
+                            if not ok_s { slot_nonneg_i64[ua] = 0 }
+                            if not ok_u { slot_nowrap_u64[ua] = 0 }
+                        }
+                    }
+                }
+                blk_st_cnt[usize(bi)] = i32(blk_stores.len) - st_start
+                bi += 1
+            }
+
+            vi = 0
+            while vi < nv {
+                let u = usize(vi)
+                if has_any_store[u] == 0 or has_const_init[u] == 0 {
+                    slot_nonneg_i64[u] = 0
+                    slot_nowrap_u64[u] = 0
+                }
+                if is_alloca[u] != 0 and slot_escaped[u] == 0 and store_cnt[u] == 1 {
+                    let sb = store_blk[u]
+                    let sv = mir_bce_unwrap_copy(m, def_i, nv, store_val[u])
+                    let st = store_ty[u]
+                    if sb >= 0 and li.rpo_pos[usize(sb)] >= 0 and sv >= 0 and sv < nv and def_i[usize(sv)] >= 0 and mir_bce_ty_compat(st, def_ty[usize(sv)]) {
+                        let sdb = def_blk[usize(sv)]
+                        var def_dom = false
+                        if sdb == sb {
+                            def_dom = def_pos[usize(sv)] < store_pos[u]
+                        } else if sdb >= 0 and mir_dominates(li, sdb, sb) {
+                            def_dom = true
+                        }
+                        if def_dom {
+                            single_val[u] = sv
+                            single_blk[u] = sb
+                            single_ty[u] = st
+                            if sb == 0 and not entry_has_pred {
+                                single_imm[u] = 1
+                            }
+                        }
+                    }
+                }
+                vi += 1
+            }
+
+            // Validate that every reachable load of a single-store candidate is strictly dominated by its store
+            bi = 0
+            while bi < nb {
+                if li.rpo_pos[usize(bi)] < 0 {
+                    bi += 1
+                    continue
+                }
+                var bpos: i32 = 0
+                var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+                while cur >= 0 {
+                    let ins = m.insts[usize(cur)]
+                    cur = ins.pad
+                    if ins.dead == 0 {
+                        if ins.op == MOP_LOAD() and ins.a >= 0 and ins.a < nv {
+                            let pa = mir_bce_unwrap_copy(m, def_i, nv, ins.a)
+                            if pa >= 0 and pa < nv and single_val[usize(pa)] >= 0 {
+                                let ua = usize(pa)
+                                let sb = single_blk[ua]
+                                var load_ok = mir_bce_ty_compat(ins.ty_id, single_ty[ua])
+                                if load_ok {
+                                    if bi == sb {
+                                        load_ok = bpos > store_pos[ua]
+                                    } else {
+                                        load_ok = mir_dominates(li, sb, bi)
+                                    }
+                                }
+                                if not load_ok {
+                                    single_val[ua] = -1
+                                    single_blk[ua] = -1
+                                    single_ty[ua] = -1
+                                    single_imm[ua] = 0
+                                }
+                            }
+                        }
+                        bpos += 1
+                    }
+                }
+                bi += 1
+            }
+
+            // Pass 3: Iterative dominator-tree DFS with undo log
+            var g_base = intpool_new(64)
+            var g_off = intpool_new(64)
+            var g_len = intpool_new(64)
+            var g_mode = intpool_new(64)
+            var g_aslot = intpool_new(64)
+            var g_bslot = intpool_new(64)
+            var g_nowrap = intpool_new(64)
+            var g_defblk = intpool_new(64)
+            var g_alive = intpool_new(64)
+            var kill_stk = intpool_new(64)
+
+            var stk_blk = intpool_new(nb_u + 1)
+            var stk_child = intpool_new(nb_u + 1)
+            var stk_glen = intpool_new(nb_u + 1)
+            var stk_klen = intpool_new(nb_u + 1)
+
+            let vis_gen = mem_alloc(nb_u * 4) as *mut i32
+            bi = 0
+            while bi < nb { vis_gen[usize(bi)] = 0; bi += 1 }
+            var cur_gen: i32 = 0
+            var bfs_q = intpool_new(nb_u + 1)
+
+            var enter_blk: i32 = 0
+            while enter_blk >= 0 or stk_blk.len > 0 {
+                if enter_blk >= 0 {
+                    let cur_b = enter_blk
+                    enter_blk = -1
+                    let saved_glen = i32(g_base.len)
+                    let saved_klen = i32(kill_stk.len)
+
+                    // 1. Multi-predecessor merge validation: invalidate guards modified on any path from defblk
+                    if cur_b != 0 and li.preds_count[usize(cur_b)] > 1 {
+                        var gi: usize = 0
+                        while gi < g_base.len {
+                            if g_alive.ptr[gi] != 0 {
+                                let gas = g_aslot.ptr[gi]
+                                let gbs = g_bslot.ptr[gi]
+                                var kill_it = false
+                                if gas == -1 or gbs == -1 {
+                                    kill_it = true
+                                } else if gas >= 0 or gbs >= 0 {
+                                    cur_gen += 1
+                                    if mir_bce_path_modifies(li, blk_st_start, blk_st_cnt, blk_stores, vis_gen, cur_gen, inout bfs_q, cur_b, g_defblk.ptr[gi], gas, gbs) {
+                                        kill_it = true
+                                    }
+                                }
+                                if kill_it {
+                                    g_alive.ptr[gi] = 0
+                                    intpool_push(inout kill_stk, i32(gi))
+                                }
+                            }
+                            gi += 1
+                        }
+                    }
+
+                    // 2. Single-predecessor branch guard extraction (true and false edges, all 4 relops)
+                    if cur_b != 0 and li.preds_count[usize(cur_b)] == 1 {
+                        let pb = li.preds.ptr[usize(li.preds_start[usize(cur_b)])]
+                        if pb >= 0 and pb < nb and li.rpo_pos[usize(pb)] >= 0 {
+                            var last_i: i32 = -1
+                            var pcur = m.blocks[usize(fe.blocks_start + pb)].insts_start
+                            while pcur >= 0 {
+                                if m.insts[usize(pcur)].dead == 0 { last_i = pcur }
+                                pcur = m.insts[usize(pcur)].pad
+                            }
+                            if last_i >= 0 {
+                                let term = m.insts[usize(last_i)]
+                                if term.op == MOP_BR_COND() and term.b != term.c {
+                                    let is_true = (term.b - fe.blocks_start) == cur_b
+                                    let is_false = (term.c - fe.blocks_start) == cur_b
+                                    if is_true or is_false {
+                                        let cv = mir_bce_unwrap_copy(m, def_i, nv, term.a)
+                                        if cv >= 0 and cv < nv and def_i[usize(cv)] >= 0 and def_blk[usize(cv)] == pb {
+                                            let cmp_idx = def_i[usize(cv)]
+                                            let cmp = m.insts[usize(cmp_idx)]
+                                            var raw_a: i32 = -1
+                                            var raw_b: i32 = -1
+                                            var gmode: i32 = -1
+                                            if is_true {
+                                                if cmp.op == MOP_LT() { raw_a = cmp.a; raw_b = cmp.b; gmode = 0 }
+                                                else if cmp.op == MOP_LE() { raw_a = cmp.a; raw_b = cmp.b; gmode = 1 }
+                                                else if cmp.op == MOP_GT() { raw_a = cmp.b; raw_b = cmp.a; gmode = 0 }
+                                                else if cmp.op == MOP_GE() { raw_a = cmp.b; raw_b = cmp.a; gmode = 1 }
+                                            } else {
+                                                if cmp.op == MOP_GE() { raw_a = cmp.a; raw_b = cmp.b; gmode = 0 }
+                                                else if cmp.op == MOP_GT() { raw_a = cmp.a; raw_b = cmp.b; gmode = 1 }
+                                                else if cmp.op == MOP_LE() { raw_a = cmp.b; raw_b = cmp.a; gmode = 0 }
+                                                else if cmp.op == MOP_LT() { raw_a = cmp.b; raw_b = cmp.a; gmode = 1 }
+                                            }
+                                            if gmode >= 0 and raw_a >= 0 and raw_a < nv and raw_b >= 0 and raw_b < nv {
+                                                var cmp_ty = cmp.c
+                                                if cmp_ty <= 0 { cmp_ty = TID_I64() }
+                                                if cmp_ty != TID_F32() and cmp_ty != TID_F64() and cmp.ty_id != TID_F32() and cmp.ty_id != TID_F64() {
+                                                    var g_b: i32 = -1
+                                                    var g_o: i32 = 0
+                                                    mir_bce_split_offset(m, def_i, nv, raw_a, inout g_b, inout g_o)
+                                                    var nn_ok = false
+                                                    var nowrap_ok = false
+                                                    if cmp_ty == TID_USIZE() or cmp_ty == TID_U64() {
+                                                        nn_ok = true
+                                                        nowrap_ok = g_o > 0 and mir_bce_is_nowrap_base(m, def_i, slot_nowrap_u64, slot_nonneg_i64, nv, g_b, true)
+                                                    } else if mir_bce_is_unsigned_ty(cmp_ty) and g_o == 0 {
+                                                        nn_ok = true
+                                                    } else if cmp_ty == TID_I64() or cmp_ty == TID_ISIZE() {
+                                                        if mir_bce_is_nowrap_base(m, def_i, slot_nowrap_u64, slot_nonneg_i64, nv, g_b, false) {
+                                                            nn_ok = true
+                                                            nowrap_ok = g_o > 0
+                                                        }
+                                                    }
+                                                    if nn_ok {
+                                                        let gas = mir_bce_val_slot(m, def_i, is_alloca, slot_escaped, single_imm, nv, g_b)
+                                                        let gbs = mir_bce_val_slot(m, def_i, is_alloca, slot_escaped, single_imm, nv, raw_b)
+                                                        // Ensure no instruction between cmp and br_cond in pb clobbers g_b or raw_b
+                                                        var mcur = cmp.pad
+                                                        while mcur >= 0 and mcur != last_i and nn_ok {
+                                                            let mins = m.insts[usize(mcur)]
+                                                            mcur = mins.pad
+                                                            if mins.dead != 0 { continue }
+                                                            let mop = mins.op
+                                                            if mop == MOP_STORE() {
+                                                                let mpa = mir_bce_unwrap_copy(m, def_i, nv, mins.a)
+                                                                var mst: i32 = -1
+                                                                if mpa >= 0 and mpa < nv and is_alloca[usize(mpa)] != 0 {
+                                                                    mst = mpa
+                                                                } else {
+                                                                    mst = mir_bce_root_slot(m, def_i, nv, mins.a)
+                                                                }
+                                                                let mpure = mst >= 0 and mst < nv and is_alloca[usize(mst)] != 0 and slot_escaped[usize(mst)] == 0
+                                                                if (gas >= 0 and gas == mst) or (gbs >= 0 and gbs == mst) or (not mpure and (gas == -1 or gbs == -1)) {
+                                                                    nn_ok = false
+                                                                }
+                                                            } else if mop == MOP_CALL() or mop == MOP_CALL_INDIRECT() or mop == MOP_MEMCOPY() or mop == MOP_MEMZERO() or mop == MOP_AVX2() or mir_is_atomic_op(mop) {
+                                                                if gas == -1 or gbs == -1 {
+                                                                    nn_ok = false
+                                                                }
+                                                            }
+                                                        }
+                                                        if nn_ok and g_base.len < 256 {
+                                                            intpool_push(inout g_base, g_b)
+                                                            intpool_push(inout g_off, g_o)
+                                                            intpool_push(inout g_len, raw_b)
+                                                            intpool_push(inout g_mode, gmode)
+                                                            intpool_push(inout g_aslot, gas)
+                                                            intpool_push(inout g_bslot, gbs)
+                                                            if nowrap_ok { intpool_push(inout g_nowrap, 1) } else { intpool_push(inout g_nowrap, 0) }
+                                                            intpool_push(inout g_defblk, cur_b)
+                                                            intpool_push(inout g_alive, 1)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Scan instructions in cur_b
+                    var cur = m.blocks[usize(fe.blocks_start + cur_b)].insts_start
+                    while cur >= 0 {
+                        let idx = usize(cur)
+                        let ins = m.insts[idx]
+                        cur = ins.pad
+                        if ins.dead != 0 { continue }
+                        let op = ins.op
+                        if op == MOP_BOUNDS_CHECK() {
+                            var c_b: i32 = -1
+                            var c_o: i32 = 0
+                            mir_bce_split_offset(m, def_i, nv, ins.a, inout c_b, inout c_o)
+                            var elim = false
+                            var gi: usize = 0
+                            while gi < g_base.len {
+                                if g_alive.ptr[gi] != 0 {
+                                    let off_ok = (c_o == g_off.ptr[gi] and (g_mode.ptr[gi] == 0 or g_mode.ptr[gi] == ins.c)) or (c_o < g_off.ptr[gi] and g_nowrap.ptr[gi] != 0)
+                                    if off_ok and mir_bce_same_val(m, def_i, single_val, single_blk, single_ty, li, nv, c_b, g_base.ptr[gi], cur_b, 4) and mir_bce_same_val(m, def_i, single_val, single_blk, single_ty, li, nv, ins.b, g_len.ptr[gi], cur_b, 4) {
+                                        elim = true
+                                        break
+                                    }
+                                }
+                                gi += 1
+                            }
+                            if elim {
+                                m.insts[idx].dead = 1
+                                m.folded_count += 1
+                            } else if g_base.len < 256 {
+                                let cas = mir_bce_val_slot(m, def_i, is_alloca, slot_escaped, single_imm, nv, c_b)
+                                let cbs = mir_bce_val_slot(m, def_i, is_alloca, slot_escaped, single_imm, nv, ins.b)
+                                let c_nw = c_o > 0 and (mir_bce_is_nowrap_base(m, def_i, slot_nowrap_u64, slot_nonneg_i64, nv, c_b, true) or mir_bce_is_nowrap_base(m, def_i, slot_nowrap_u64, slot_nonneg_i64, nv, c_b, false))
+                                intpool_push(inout g_base, c_b)
+                                intpool_push(inout g_off, c_o)
+                                intpool_push(inout g_len, ins.b)
+                                intpool_push(inout g_mode, ins.c)
+                                intpool_push(inout g_aslot, cas)
+                                intpool_push(inout g_bslot, cbs)
+                                if c_nw { intpool_push(inout g_nowrap, 1) } else { intpool_push(inout g_nowrap, 0) }
+                                intpool_push(inout g_defblk, cur_b)
+                                intpool_push(inout g_alive, 1)
+                            }
+                        } else if op == MOP_STORE() {
+                            let pa = mir_bce_unwrap_copy(m, def_i, nv, ins.a)
+                            var st_slot: i32 = -1
+                            if pa >= 0 and pa < nv and is_alloca[usize(pa)] != 0 {
+                                st_slot = pa
+                            } else {
+                                st_slot = mir_bce_root_slot(m, def_i, nv, ins.a)
+                            }
+                            let st_pure = st_slot >= 0 and st_slot < nv and is_alloca[usize(st_slot)] != 0 and slot_escaped[usize(st_slot)] == 0
+                            var gi: usize = 0
+                            while gi < g_base.len {
+                                if g_alive.ptr[gi] != 0 {
+                                    let gas = g_aslot.ptr[gi]
+                                    let gbs = g_bslot.ptr[gi]
+                                    if (gas >= 0 and gas == st_slot) or (gbs >= 0 and gbs == st_slot) or (not st_pure and (gas == -1 or gbs == -1)) {
+                                        g_alive.ptr[gi] = 0
+                                        intpool_push(inout kill_stk, i32(gi))
+                                    }
+                                }
+                                gi += 1
+                            }
+                        } else if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_MEMCOPY() or op == MOP_MEMZERO() or op == MOP_AVX2() or mir_is_atomic_op(op) {
+                            var gi: usize = 0
+                            while gi < g_base.len {
+                                if g_alive.ptr[gi] != 0 and (g_aslot.ptr[gi] == -1 or g_bslot.ptr[gi] == -1) {
+                                    g_alive.ptr[gi] = 0
+                                    intpool_push(inout kill_stk, i32(gi))
+                                }
+                                gi += 1
+                            }
+                        }
+                    }
+
+                    intpool_push(inout stk_blk, cur_b)
+                    intpool_push(inout stk_child, li.dom_child_head[usize(cur_b)])
+                    intpool_push(inout stk_glen, saved_glen)
+                    intpool_push(inout stk_klen, saved_klen)
+                } else {
+                    let top = stk_blk.len - 1
+                    let ch = stk_child.ptr[top]
+                    if ch >= 0 {
+                        stk_child.ptr[top] = li.dom_child_next[usize(ch)]
+                        enter_blk = ch
+                    } else {
+                        let tg = usize(stk_glen.ptr[top])
+                        let tk = usize(stk_klen.ptr[top])
+                        while kill_stk.len > tk {
+                            kill_stk.len -= 1
+                            let gi = usize(kill_stk.ptr[kill_stk.len])
+                            if gi < tg {
+                                g_alive.ptr[gi] = 1
+                            }
+                        }
+                        g_base.len = tg
+                        g_off.len = tg
+                        g_len.len = tg
+                        g_mode.len = tg
+                        g_aslot.len = tg
+                        g_bslot.len = tg
+                        g_nowrap.len = tg
+                        g_defblk.len = tg
+                        g_alive.len = tg
+                        stk_blk.len -= 1
+                        stk_child.len -= 1
+                        stk_glen.len -= 1
+                        stk_klen.len -= 1
+                    }
+                }
+            }
+
+            mem_free(bfs_q.ptr as *mut u8)
+            mem_free(vis_gen as *mut u8)
+            mem_free(stk_blk.ptr as *mut u8)
+            mem_free(stk_child.ptr as *mut u8)
+            mem_free(stk_glen.ptr as *mut u8)
+            mem_free(stk_klen.ptr as *mut u8)
+            mem_free(kill_stk.ptr as *mut u8)
+            mem_free(g_alive.ptr as *mut u8)
+            mem_free(g_defblk.ptr as *mut u8)
+            mem_free(g_nowrap.ptr as *mut u8)
+            mem_free(g_bslot.ptr as *mut u8)
+            mem_free(g_aslot.ptr as *mut u8)
+            mem_free(g_mode.ptr as *mut u8)
+            mem_free(g_len.ptr as *mut u8)
+            mem_free(g_off.ptr as *mut u8)
+            mem_free(g_base.ptr as *mut u8)
+            mem_free(blk_stores.ptr as *mut u8)
+            mem_free(blk_st_cnt as *mut u8)
+            mem_free(blk_st_start as *mut u8)
+            mem_free(single_imm)
+            mem_free(single_ty as *mut u8)
+            mem_free(single_blk as *mut u8)
+            mem_free(single_val as *mut u8)
+            mem_free(store_ty as *mut u8)
+            mem_free(store_val as *mut u8)
+            mem_free(store_pos as *mut u8)
+            mem_free(store_blk as *mut u8)
+            mem_free(store_cnt as *mut u8)
+            mem_free(has_any_store)
+            mem_free(has_const_init)
+            mem_free(slot_nowrap_u64)
+            mem_free(slot_nonneg_i64)
+            mem_free(slot_escaped)
+            mem_free(is_alloca)
+            mem_free(def_ty as *mut u8)
+            mem_free(def_pos as *mut u8)
+            mem_free(def_blk as *mut u8)
+            mem_free(def_i as *mut u8)
+            mir_free_loops(inout li)
+            fi += 1
+        }
+    }
+}
+

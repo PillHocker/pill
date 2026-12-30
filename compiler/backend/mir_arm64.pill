@@ -1,6 +1,15 @@
 // compiler/backend/mir_arm64.pill — AAPCS64 SSA MIR -> ARM64 (AArch64) instruction selector
 // Supports standalone Linux ARM64 ELF64 (`--target=arm64-linux`) and macOS ARM64 Mach-O (`--target=arm64-macos`).
 
+
+import backend.arm64 { * }
+import backend.elf { * }
+import backend.macho { * }
+import backend.x64 { * }
+import mir.ir { * }
+import sema.types { * }
+import support.core { * }
+
 fn a64_load_val(b: inout A64Buf, rt: i32, vid: i32, val_off: *mut i32, val_reg: *mut i32) {
     unsafe {
         let vr = val_reg[usize(vid)]

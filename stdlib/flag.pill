@@ -1,0 +1,316 @@
+// stdlib/flag.pill — Zero-global-state command-line flag parser with generated help text
+
+import std.string { String }
+import std.vec { Vec }
+
+pub struct FlagError {
+    pub msg: [u8],
+    pub flag: String,
+}
+
+// kind: 0 = bool, 1 = i64, 2 = string
+struct FlagSpec {
+    kind: i32,
+    short: u8,
+    name: String,
+    help: String,
+    bval: bool,
+    ival: i64,
+    sval: String,
+}
+
+fn flag_parse_i64(s: [u8], out_val: inout i64) -> bool {
+    if s.len == 0 { return false }
+    var i: usize = 0
+    var neg = false
+    if s[0] == b'-' {
+        neg = true
+        i = 1
+    } else if s[0] == b'+' {
+        i = 1
+    }
+    if i >= s.len { return false }
+    var acc: u64 = 0
+    let max_pos: u64 = 0x7FFFFFFFFFFFFFFF
+    let max_neg: u64 = 0x8000000000000000
+    while i < s.len {
+        let ch = s[i]
+        if ch < b'0' or ch > b'9' { return false }
+        let d = u64(ch - b'0')
+        if neg {
+            if acc > (max_neg - d) / 10 { return false }
+        } else {
+            if acc > (max_pos - d) / 10 { return false }
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if neg {
+        out_val = i64(u64(0) - acc)
+    } else {
+        out_val = i64(acc)
+    }
+    return true
+}
+
+fn flag_find_long(specs: [FlagSpec], name: [u8]) -> isize {
+    var i: usize = 0
+    while i < specs.len {
+        if specs[i].name.as_bytes() == name { return isize(i) }
+        i += 1
+    }
+    return -1
+}
+
+fn flag_find_short(specs: [FlagSpec], ch: u8) -> isize {
+    if ch == 0 { return -1 }
+    var i: usize = 0
+    while i < specs.len {
+        if specs[i].short == ch { return isize(i) }
+        i += 1
+    }
+    return -1
+}
+
+pub struct FlagSet {
+    priv specs: Vec[FlagSpec],
+    priv positionals: Vec[String],
+}
+
+impl FlagSet {
+    pub fn new() -> FlagSet {
+        return Self {
+            specs: Vec[FlagSpec].new(),
+            positionals: Vec[String].new(),
+        }
+    }
+
+    pub fn add_bool(inout self, name: [u8], short: u8, help: [u8], def: bool) {
+        self.specs.push(FlagSpec {
+            kind: 0,
+            short: short,
+            name: String.from_bytes(name),
+            help: String.from_bytes(help),
+            bval: def,
+            ival: 0,
+            sval: String.new(),
+        })
+    }
+
+    pub fn add_i64(inout self, name: [u8], short: u8, help: [u8], def: i64) {
+        self.specs.push(FlagSpec {
+            kind: 1,
+            short: short,
+            name: String.from_bytes(name),
+            help: String.from_bytes(help),
+            bval: false,
+            ival: def,
+            sval: String.new(),
+        })
+    }
+
+    pub fn add_str(inout self, name: [u8], short: u8, help: [u8], def: [u8]) {
+        self.specs.push(FlagSpec {
+            kind: 2,
+            short: short,
+            name: String.from_bytes(name),
+            help: String.from_bytes(help),
+            bval: false,
+            ival: 0,
+            sval: String.from_bytes(def),
+        })
+    }
+
+    fn set_bool_at(inout self, idx: usize, v: bool) {
+        let cur = self.specs.as_slice()
+        let nm = cur[idx].name.clone()
+        let hp = cur[idx].help.clone()
+        let sh = cur[idx].short
+        let sv = cur[idx].sval.clone()
+        self.specs.set(idx, FlagSpec { kind: 0, short: sh, name: nm, help: hp, bval: v, ival: 0, sval: sv })
+    }
+
+    fn set_i64_at(inout self, idx: usize, v: i64) {
+        let cur = self.specs.as_slice()
+        let nm = cur[idx].name.clone()
+        let hp = cur[idx].help.clone()
+        let sh = cur[idx].short
+        let sv = cur[idx].sval.clone()
+        self.specs.set(idx, FlagSpec { kind: 1, short: sh, name: nm, help: hp, bval: false, ival: v, sval: sv })
+    }
+
+    fn set_str_at(inout self, idx: usize, v: [u8]) {
+        let cur = self.specs.as_slice()
+        let nm = cur[idx].name.clone()
+        let hp = cur[idx].help.clone()
+        let sh = cur[idx].short
+        self.specs.set(idx, FlagSpec { kind: 2, short: sh, name: nm, help: hp, bval: false, ival: 0, sval: String.from_bytes(v) })
+    }
+
+    // Returns Ok(true) if `-h`/`--help` was passed, Ok(false) on normal parse, Err(FlagError) on error.
+    pub fn parse(inout self, args: [[u8]]) -> Result[bool, FlagError] {
+        var i: usize = 0
+        var end_opts = false
+        while i < args.len {
+            let a = args[i]
+            if end_opts or a.len == 0 or a[0] != b'-' or a == "-" {
+                self.positionals.push(String.from_bytes(a))
+                i += 1
+                continue
+            }
+            if a == "--" {
+                end_opts = true
+                i += 1
+                continue
+            }
+            if a == "--help" or a == "-h" {
+                return Ok(true)
+            }
+            if a.len >= 2 and a[0] == b'-' and a[1] == b'-' {
+                let body = a[2..a.len]
+                var eq_pos: isize = -1
+                var j: usize = 0
+                while j < body.len {
+                    if body[j] == b'=' { eq_pos = isize(j); break }
+                    j += 1
+                }
+                var fname = body
+                var has_val = false
+                var val = body[0..0]
+                if eq_pos >= 0 {
+                    fname = body[0..usize(eq_pos)]
+                    val = body[(usize(eq_pos) + 1)..body.len]
+                    has_val = true
+                }
+                let idx = flag_find_long(self.specs.as_slice(), fname)
+                if idx < 0 {
+                    return Err(FlagError { msg: "unknown flag", flag: String.from_bytes(a) })
+                }
+                let ui = usize(idx)
+                let kind = self.specs.as_slice()[ui].kind
+                if kind == 0 {
+                    if has_val {
+                        if val == "true" or val == "1" {
+                            self.set_bool_at(ui, true)
+                        } else if val == "false" or val == "0" {
+                            self.set_bool_at(ui, false)
+                        } else {
+                            return Err(FlagError { msg: "invalid bool value", flag: String.from_bytes(a) })
+                        }
+                    } else {
+                        self.set_bool_at(ui, true)
+                    }
+                } else {
+                    if not has_val {
+                        if i + 1 >= args.len {
+                            return Err(FlagError { msg: "missing flag value", flag: String.from_bytes(a) })
+                        }
+                        i += 1
+                        val = args[i]
+                    }
+                    if kind == 1 {
+                        var iv: i64 = 0
+                        if not flag_parse_i64(val, inout iv) {
+                            return Err(FlagError { msg: "invalid integer value", flag: String.from_bytes(a) })
+                        }
+                        self.set_i64_at(ui, iv)
+                    } else {
+                        self.set_str_at(ui, val)
+                    }
+                }
+                i += 1
+                continue
+            }
+            if a.len == 2 and a[0] == b'-' {
+                let idx = flag_find_short(self.specs.as_slice(), a[1])
+                if idx < 0 {
+                    return Err(FlagError { msg: "unknown short flag", flag: String.from_bytes(a) })
+                }
+                let ui = usize(idx)
+                let kind = self.specs.as_slice()[ui].kind
+                if kind == 0 {
+                    self.set_bool_at(ui, true)
+                } else {
+                    if i + 1 >= args.len {
+                        return Err(FlagError { msg: "missing flag value", flag: String.from_bytes(a) })
+                    }
+                    i += 1
+                    let val = args[i]
+                    if kind == 1 {
+                        var iv: i64 = 0
+                        if not flag_parse_i64(val, inout iv) {
+                            return Err(FlagError { msg: "invalid integer value", flag: String.from_bytes(a) })
+                        }
+                        self.set_i64_at(ui, iv)
+                    } else {
+                        self.set_str_at(ui, val)
+                    }
+                }
+                i += 1
+                continue
+            }
+            return Err(FlagError { msg: "invalid flag syntax", flag: String.from_bytes(a) })
+        }
+        return Ok(false)
+    }
+
+    pub fn get_bool(self, name: [u8]) -> bool {
+        let idx = flag_find_long(self.specs.as_slice(), name)
+        if idx < 0 { return false }
+        return self.specs.as_slice()[usize(idx)].bval
+    }
+
+    pub fn get_i64(self, name: [u8]) -> i64 {
+        let idx = flag_find_long(self.specs.as_slice(), name)
+        if idx < 0 { return 0 }
+        return self.specs.as_slice()[usize(idx)].ival
+    }
+
+    pub fn get_str(self, name: [u8]) -> [u8] {
+        let idx = flag_find_long(self.specs.as_slice(), name)
+        if idx < 0 { return "" }
+        return self.specs.as_slice()[usize(idx)].sval.as_bytes()
+    }
+
+    pub fn positional_count(self) -> usize {
+        return self.positionals.len()
+    }
+
+    pub fn positional(self, idx: usize) -> [u8] {
+        return self.positionals.as_slice()[idx].as_bytes()
+    }
+
+    pub fn help_text(self, prog: [u8]) -> String {
+        var out = String.with_cap(256)
+        out.push_str("Usage: ")
+        out.push_str(prog)
+        out.push_str(" [options]\nOptions:\n")
+        let sp = self.specs.as_slice()
+        var i: usize = 0
+        while i < sp.len {
+            out.push_str("  ")
+            if sp[i].short != 0 {
+                out.push_byte(b'-')
+                out.push_byte(sp[i].short)
+                out.push_str(", ")
+            } else {
+                out.push_str("    ")
+            }
+            out.push_str("--")
+            out.push_str(sp[i].name.as_bytes())
+            if sp[i].kind == 1 {
+                out.push_str(" <int>")
+            } else if sp[i].kind == 2 {
+                out.push_str(" <str>")
+            }
+            if sp[i].help.len() > 0 {
+                out.push_str("  ")
+                out.push_str(sp[i].help.as_bytes())
+            }
+            out.push_byte(b'\n')
+            i += 1
+        }
+        out.push_str("  -h, --help  Show this help message\n")
+        return out
+    }
+}

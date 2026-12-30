@@ -19,9 +19,9 @@ func TestStdlibFsAndFmtCrossPlatform(t *testing.T) {
 
 	winFile := strings.ReplaceAll(filepath.Join(dir, "out_win.txt"), "\\", "/")
 	makeSrc := func(outPath string) string {
-		return `import std.core.io
-import std.core.fs
-import std.core.fmt
+		return `import std.core.io { * }
+import std.core.fs { * }
+import std.core.fmt { * }
 
 fn main() -> i32 {
     var storage = "0123456789012345678901234567890123456789012345678901234567890123"

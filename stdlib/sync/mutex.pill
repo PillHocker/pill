@@ -1,0 +1,525 @@
+// stdlib/sync/mutex.pill — Cross-platform Mutex[T], Condvar, Once, Arc[T], and SharedAtomicI64
+// Uses Win32 SRWLOCK/CONDITION_VARIABLE on Windows and Linux futex syscalls on Linux.
+
+import std.core.alloc { * }
+import std.core.os { * }
+import std.sync.atomic { * }
+import std.sync.os_sync { * }
+
+pea fn mtx_align_up(n: usize, a: usize) -> usize {
+    if a <= 1 { return n }
+    let rem = n % a
+    if rem == 0 { return n }
+    return n + (a - rem)
+}
+
+fn mtx_drop_at[T](p: *mut T) {
+    unsafe {
+        let addr = p as usize
+        let q = addr as *mut T
+        let _d: T = q[0]
+    }
+}
+
+fn mtx_write_at[T](p: *mut T, val: sink T) {
+    unsafe {
+        p[0] = val
+    }
+}
+
+fn mtx_take_at[T](p: *mut T) -> T {
+    unsafe {
+        let addr = p as usize
+        let q = addr as *mut T
+        return q[0]
+    }
+}
+
+struct MutexHdr {
+    os_mtx: *mut u8,
+    refcnt: i64,
+}
+
+@unsafe_send
+@unsafe_sync_send
+pub struct Mutex[T] {
+    priv inner: *mut u8,
+}
+
+impl[T: Send] Mutex[T] {
+    pub fn new(v: sink T) -> Mutex[T] {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        let total = val_off + @size_of(T)
+        unsafe {
+            let raw = pill_alloc_zeroed(total, 8)
+            if (raw as usize) == 0 { os_panic("Mutex::new out of memory\n") }
+            let hdr = raw as *mut MutexHdr
+            hdr[0].os_mtx = os_mutex_new()
+            hdr[0].refcnt = 1
+            let vp = ((raw as usize) + val_off) as *mut T
+            mtx_write_at(vp, sink v)
+            return Self { inner: raw }
+        }
+    }
+
+    pub fn share(self) -> Mutex[T] {
+        unsafe {
+            let hdr = self.inner as *mut MutexHdr
+            if (hdr as usize) != 0 {
+                let _o = atomic_i64_ptr_fetch_add(&hdr[0].refcnt, 1, ORDER_RELAXED())
+            }
+            return Self { inner: self.inner }
+        }
+    }
+
+    pub fn with_lock(self, f: fn(inout T)) {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        unsafe {
+            let hdr = self.inner as *mut MutexHdr
+            let mtx = hdr[0].os_mtx
+            os_mutex_lock(mtx)
+            var vp = ((self.inner as usize) + val_off) as *mut T
+            f(inout vp[0])
+            os_mutex_unlock(mtx)
+        }
+    }
+
+    pub fn with_lock_ret[R](self, f: fn(inout T) -> R) -> R {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        unsafe {
+            let hdr = self.inner as *mut MutexHdr
+            let mtx = hdr[0].os_mtx
+            os_mutex_lock(mtx)
+            var vp = ((self.inner as usize) + val_off) as *mut T
+            let res = f(inout vp[0])
+            os_mutex_unlock(mtx)
+            return res
+        }
+    }
+
+    pub fn try_with_lock(self, f: fn(inout T)) -> bool {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        unsafe {
+            let hdr = self.inner as *mut MutexHdr
+            let mtx = hdr[0].os_mtx
+            if not os_mutex_try_lock(mtx) {
+                return false
+            }
+            var vp = ((self.inner as usize) + val_off) as *mut T
+            f(inout vp[0])
+            os_mutex_unlock(mtx)
+            return true
+        }
+    }
+
+    pub fn into_inner(sink self) -> T {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        let total = val_off + @size_of(T)
+        unsafe {
+            let raw = self.inner
+            let hdr = raw as *mut MutexHdr
+            if atomic_i64_ptr_load(&hdr[0].refcnt, ORDER_ACQUIRE()) != 1 {
+                os_panic("Mutex::into_inner called with multiple live handles\n")
+            }
+            let mtx = hdr[0].os_mtx
+            let vp = ((raw as usize) + val_off) as *mut T
+            let out = mtx_take_at(vp)
+            os_mutex_free(mtx)
+            pill_alloc_free(raw, total, 8)
+            self.inner = 0 as *mut u8
+            return out
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        let total = val_off + @size_of(T)
+        unsafe {
+            let raw = self.inner
+            if (raw as usize) != 0 {
+                let hdr = raw as *mut MutexHdr
+                if atomic_i64_ptr_fetch_add(&hdr[0].refcnt, -1, ORDER_ACQ_REL()) == 1 {
+                    let vp = ((raw as usize) + val_off) as *mut T
+                    mtx_drop_at(vp)
+                    os_mutex_free(hdr[0].os_mtx)
+                    pill_alloc_free(raw, total, 8)
+                }
+            }
+        }
+    }
+}
+
+struct CondInner {
+    refcnt: i64,
+    handle: *mut u8,
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct Condvar {
+    priv inner: *mut u8,
+}
+
+impl Condvar {
+    pub fn new() -> Condvar {
+        unsafe {
+            let p = pill_alloc_zeroed(16, 8) as *mut CondInner
+            if (p as usize) == 0 { os_panic("Condvar::new out of memory\n") }
+            p[0].refcnt = 1
+            p[0].handle = os_cond_new()
+            return Self { inner: p as *mut u8 }
+        }
+    }
+
+    pub fn share(self) -> Condvar {
+        unsafe {
+            let p = self.inner as *mut CondInner
+            if (p as usize) != 0 {
+                let _o = atomic_i64_ptr_fetch_add(&p[0].refcnt, 1, ORDER_RELAXED())
+            }
+            return Self { inner: self.inner }
+        }
+    }
+
+    pub fn wait_while[T: Send](self, m: let Mutex[T], pred: fn(let T) -> bool) {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        unsafe {
+            let cp = self.inner as *mut CondInner
+            let hdr = m.inner as *mut MutexHdr
+            let mtx = hdr[0].os_mtx
+            let cv = cp[0].handle
+            os_mutex_lock(mtx)
+            let vp = ((m.inner as usize) + val_off) as *mut T
+            while pred(vp[0]) {
+                os_cond_wait(cv, mtx)
+            }
+            os_mutex_unlock(mtx)
+        }
+    }
+
+    pub fn wait_while_timeout_ms[T: Send](self, m: let Mutex[T], ms: u64, pred: fn(let T) -> bool) -> bool {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        let start = os_monotonic_ns()
+        let deadline_ns = ms * 1000000
+        unsafe {
+            let cp = self.inner as *mut CondInner
+            let hdr = m.inner as *mut MutexHdr
+            let mtx = hdr[0].os_mtx
+            let cv = cp[0].handle
+            os_mutex_lock(mtx)
+            let vp = ((m.inner as usize) + val_off) as *mut T
+            var ok = true
+            while pred(vp[0]) {
+                let elapsed = os_monotonic_ns() - start
+                if elapsed >= deadline_ns {
+                    ok = false
+                    break
+                }
+                let rem_ms = (deadline_ns - elapsed) / 1000000 + 1
+                let _w = os_cond_wait_timeout_ms(cv, mtx, rem_ms)
+            }
+            os_mutex_unlock(mtx)
+            return ok
+        }
+    }
+
+    pub fn notify_one(self) {
+        unsafe {
+            let cp = self.inner as *mut CondInner
+            if (cp as usize) != 0 { os_cond_notify_one(cp[0].handle) }
+        }
+    }
+
+    pub fn notify_all(self) {
+        unsafe {
+            let cp = self.inner as *mut CondInner
+            if (cp as usize) != 0 { os_cond_notify_all(cp[0].handle) }
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        unsafe {
+            let cp = self.inner as *mut CondInner
+            if (cp as usize) != 0 {
+                if atomic_i64_ptr_fetch_add(&cp[0].refcnt, -1, ORDER_ACQ_REL()) == 1 {
+                    os_cond_free(cp[0].handle)
+                    pill_alloc_free(cp as *mut u8, 16, 8)
+                }
+            }
+        }
+    }
+}
+
+struct OnceInner {
+    refcnt: i64,
+    state: i32, // 0=uninit, 1=running, 2=done
+    pad: i32,
+    mtx: *mut u8,
+    cv: *mut u8,
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct Once {
+    priv inner: *mut u8,
+}
+
+impl Once {
+    pub fn new() -> Once {
+        unsafe {
+            let p = pill_alloc_zeroed(32, 8) as *mut OnceInner
+            if (p as usize) == 0 { os_panic("Once::new out of memory\n") }
+            p[0].refcnt = 1
+            p[0].state = 0
+            p[0].mtx = os_mutex_new()
+            p[0].cv = os_cond_new()
+            return Self { inner: p as *mut u8 }
+        }
+    }
+
+    pub fn share(self) -> Once {
+        unsafe {
+            let p = self.inner as *mut OnceInner
+            if (p as usize) != 0 {
+                let _o = atomic_i64_ptr_fetch_add(&p[0].refcnt, 1, ORDER_RELAXED())
+            }
+            return Self { inner: self.inner }
+        }
+    }
+
+    pub fn is_completed(self) -> bool {
+        unsafe {
+            let p = self.inner as *mut OnceInner
+            if (p as usize) == 0 { return false }
+            return atomic_i32_ptr_load(&p[0].state, ORDER_ACQUIRE()) == 2
+        }
+    }
+
+    pub fn call_once(self, f: fn()) {
+        unsafe {
+            let p = self.inner as *mut OnceInner
+            if (p as usize) == 0 { return }
+            if atomic_i32_ptr_load(&p[0].state, ORDER_ACQUIRE()) == 2 {
+                return
+            }
+            let mtx = p[0].mtx
+            let cv = p[0].cv
+            os_mutex_lock(mtx)
+            var run_it = false
+            while true {
+                let st = atomic_i32_ptr_load(&p[0].state, ORDER_ACQUIRE())
+                if st == 2 {
+                    break
+                }
+                if st == 0 {
+                    atomic_i32_ptr_store(&p[0].state, 1, ORDER_RELEASE())
+                    run_it = true
+                    break
+                }
+                os_cond_wait(cv, mtx)
+            }
+            os_mutex_unlock(mtx)
+            if run_it {
+                f()
+                os_mutex_lock(mtx)
+                atomic_i32_ptr_store(&p[0].state, 2, ORDER_RELEASE())
+                os_cond_notify_all(cv)
+                os_mutex_unlock(mtx)
+            }
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        unsafe {
+            let p = self.inner as *mut OnceInner
+            if (p as usize) != 0 {
+                if atomic_i64_ptr_fetch_add(&p[0].refcnt, -1, ORDER_ACQ_REL()) == 1 {
+                    os_cond_free(p[0].cv)
+                    os_mutex_free(p[0].mtx)
+                    pill_alloc_free(p as *mut u8, 32, 8)
+                }
+            }
+        }
+    }
+}
+
+struct ArcHdr {
+    refcnt: i64,
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct Arc[T] {
+    priv inner: *mut u8,
+}
+
+impl[T: Send + Sync] Arc[T] {
+    pub fn new(v: sink T) -> Arc[T] {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(8, al)
+        let total = val_off + @size_of(T)
+        unsafe {
+            let raw = pill_alloc_zeroed(total, 8)
+            if (raw as usize) == 0 { os_panic("Arc::new out of memory\n") }
+            let hdr = raw as *mut ArcHdr
+            hdr[0].refcnt = 1
+            let vp = ((raw as usize) + val_off) as *mut T
+            mtx_write_at(vp, sink v)
+            return Self { inner: raw }
+        }
+    }
+
+    pub fn share(self) -> Arc[T] {
+        unsafe {
+            let hdr = self.inner as *mut ArcHdr
+            if (hdr as usize) != 0 {
+                let _o = atomic_i64_ptr_fetch_add(&hdr[0].refcnt, 1, ORDER_RELAXED())
+            }
+            return Self { inner: self.inner }
+        }
+    }
+
+    pub fn strong_count(self) -> i64 {
+        unsafe {
+            let hdr = self.inner as *mut ArcHdr
+            if (hdr as usize) == 0 { return 0 }
+            return atomic_i64_ptr_load(&hdr[0].refcnt, ORDER_ACQUIRE())
+        }
+    }
+
+    pub fn with_ref[R](self, f: fn(let T) -> R) -> R {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(8, al)
+        unsafe {
+            let vp = ((self.inner as usize) + val_off) as *mut T
+            return f(vp[0])
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(8, al)
+        let total = val_off + @size_of(T)
+        unsafe {
+            let raw = self.inner
+            if (raw as usize) != 0 {
+                let hdr = raw as *mut ArcHdr
+                if atomic_i64_ptr_fetch_add(&hdr[0].refcnt, -1, ORDER_ACQ_REL()) == 1 {
+                    let vp = ((raw as usize) + val_off) as *mut T
+                    mtx_drop_at(vp)
+                    pill_alloc_free(raw, total, 8)
+                }
+            }
+        }
+    }
+}
+
+struct SharedAtomInner {
+    refcnt: i64,
+    val: i64,
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct SharedAtomicI64 {
+    priv inner: *mut u8,
+}
+
+impl SharedAtomicI64 {
+    pub fn new(v: i64) -> SharedAtomicI64 {
+        unsafe {
+            let p = pill_alloc_zeroed(16, 8) as *mut SharedAtomInner
+            if (p as usize) == 0 { os_panic("SharedAtomicI64::new out of memory\n") }
+            p[0].refcnt = 1
+            p[0].val = v
+            return Self { inner: p as *mut u8 }
+        }
+    }
+
+    pub fn share(self) -> SharedAtomicI64 {
+        unsafe {
+            let p = self.inner as *mut SharedAtomInner
+            if (p as usize) != 0 {
+                let _o = atomic_i64_ptr_fetch_add(&p[0].refcnt, 1, ORDER_RELAXED())
+            }
+            return Self { inner: self.inner }
+        }
+    }
+
+    pub fn load(self, order: i32) -> i64 {
+        unsafe {
+            let p = self.inner as *mut SharedAtomInner
+            return atomic_i64_ptr_load(&p[0].val, order)
+        }
+    }
+
+    pub fn store(self, val: i64, order: i32) {
+        unsafe {
+            let p = self.inner as *mut SharedAtomInner
+            atomic_i64_ptr_store(&p[0].val, val, order)
+        }
+    }
+
+    pub fn fetch_add(self, delta: i64, order: i32) -> i64 {
+        unsafe {
+            let p = self.inner as *mut SharedAtomInner
+            return atomic_i64_ptr_fetch_add(&p[0].val, delta, order)
+        }
+    }
+
+    pub fn fetch_sub(self, delta: i64, order: i32) -> i64 {
+        unsafe {
+            let p = self.inner as *mut SharedAtomInner
+            return atomic_i64_ptr_fetch_add(&p[0].val, 0 - delta, order)
+        }
+    }
+
+    pub fn swap(self, val: i64, order: i32) -> i64 {
+        unsafe {
+            let p = self.inner as *mut SharedAtomInner
+            return atomic_i64_ptr_swap(&p[0].val, val, order)
+        }
+    }
+
+    pub fn compare_exchange(self, expected: i64, desired: i64, order: i32) -> bool {
+        unsafe {
+            let p = self.inner as *mut SharedAtomInner
+            return atomic_i64_ptr_cas(&p[0].val, expected, desired, order) == expected
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        unsafe {
+            let p = self.inner as *mut SharedAtomInner
+            if (p as usize) != 0 {
+                if atomic_i64_ptr_fetch_add(&p[0].refcnt, -1, ORDER_ACQ_REL()) == 1 {
+                    pill_alloc_free(p as *mut u8, 16, 8)
+                }
+            }
+        }
+    }
+}

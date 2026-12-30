@@ -2,8 +2,8 @@
 // Computes exact (value, derivative) pairs in a single pass with zero heap allocations.
 
 pub struct Dual64 {
-    val: f64,
-    dot: f64,
+    pub val: f64,
+    pub dot: f64,
 }
 
 pub fn dual_var(x: f64) -> Dual64 / no_alloc {

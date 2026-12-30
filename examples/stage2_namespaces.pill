@@ -1,0 +1,47 @@
+// examples/stage2_namespaces.pill — Module namespaces, aliases, selective imports, and field privacy
+// Build & run:
+//   pillc run examples/stage2_namespaces.pill
+//   pillc build --target=linux examples/stage2_namespaces.pill -o /tmp/stage2_namespaces
+
+import std.core.io { println, print, println_i64 }
+import std.core.math as m
+
+struct Gauge {
+    pub id: i64,
+    value: i64,
+}
+
+impl Gauge {
+    pub fn new(id: i64, initial: i64) -> Self {
+        return Self { id: id, value: m.clamp_i64(initial, 0, 100) }
+    }
+
+    pub fn add(inout self, delta: i64) {
+        self.value = m.clamp_i64(self.value + delta, 0, 100)
+    }
+
+    pub fn reading(self) -> i64 {
+        return self.value
+    }
+}
+
+fn main() -> i32 {
+    var g = Gauge.new(7, 85)
+    g.add(30)
+    let clamped = g.reading()
+    let divisor = m.gcd_i64(48, 18)
+    let power = m.pow_i64(2, 5)
+    if clamped != 100 or divisor != 6 or power != 32 or g.id != 7 {
+        return 1
+    }
+    println("=== Stage 2: Namespaces & Privacy ===")
+    print("gauge id=")
+    println_i64(g.id)
+    print("clamped=")
+    println_i64(clamped)
+    print("gcd(48, 18)=")
+    println_i64(divisor)
+    print("pow(2, 5)=")
+    println_i64(power)
+    return 0
+}

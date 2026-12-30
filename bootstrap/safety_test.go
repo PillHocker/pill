@@ -594,7 +594,7 @@ func TestStage1VecPrivateFieldsBoundsAndOverflow(t *testing.T) {
 	dir := t.TempDir()
 
 	// Attack #9a: mutate v.len from outside std.alloc.vec
-	privMutSrc := `import std.alloc.vec
+	privMutSrc := `import std.alloc.vec { * }
 fn main() -> i32 {
     var v = vec_i64_new(4)
     v.len = 999
@@ -615,7 +615,7 @@ fn main() -> i32 {
 	}
 
 	// Attack #9b: construct VecI64 directly with forged ptr/len from outside std.alloc.vec
-	privLitSrc := `import std.alloc.vec
+	privLitSrc := `import std.alloc.vec { * }
 fn main() -> i32 {
     let v = unsafe { VecI64 { ptr: 0 as *mut i64, len: 100, cap: 100 } }
     let _ = vec_i64_len(v)
@@ -642,7 +642,7 @@ fn main() -> i32 {
 	}{
 		{
 			name: "attack2_vec_oob_set",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn main() -> i32 {
     var v = vec_i64_new(4)
     vec_i64_push(inout v, 11)
@@ -655,7 +655,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "attack12_vec_alloc_overflow",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn main() -> i32 {
     var v = vec_i64_new(0x2000000000000000)
     vec_i64_free(sink v)
@@ -873,6 +873,301 @@ fn main() -> i32 {
 	}
 }
 
+// TestPhase2DomtreeBceSoundnessWinAndLinux verifies dominator-tree bounds-check elimination
+// removes provably redundant checks while keeping every unsafe/wrapping/mutated case
+// panicking with exit code 101 on both Windows and Linux.
+func TestPhase2DomtreeBceSoundnessWinAndLinux(t *testing.T) {
+	pillc := buildCompilerBinary(t)
+	dir := t.TempDir()
+
+	extractFn := func(mirText, name string) string {
+		marker := "fn @" + name
+		idx := strings.Index(mirText, marker)
+		if idx < 0 {
+			t.Fatalf("%s missing in MIR dump:\n%s", marker, mirText)
+		}
+		body := mirText[idx:]
+		if nextFn := strings.Index(body[1:], "\nfn @"); nextFn >= 0 {
+			body = body[:nextFn+1]
+		}
+		return body
+	}
+
+	posSrc := `@noinline
+fn sink_val(x: usize) -> usize {
+    return x
+}
+
+@noinline
+fn pos_scan_crlf(raw: [u8]) -> i64 {
+    let n = raw.len
+    var i: usize = 0
+    while i + 1 < n {
+        if raw[i] == 13 and raw[i + 1] == 10 {
+            break
+        }
+        i += 1
+    }
+    return i64(i)
+}
+
+@noinline
+fn pos_early_exit(s: [u8], i: usize) -> u8 {
+    if i >= s.len { return 0 }
+    return s[i]
+}
+
+@noinline
+fn pos_diamond(s: [u8], i: usize, flag: bool) -> i64 {
+    var bonus: i64 = 0
+    if i < s.len {
+        if flag {
+            bonus = 10
+        } else {
+            bonus = 20
+        }
+        return bonus + i64(s[i])
+    }
+    return 0
+}
+
+@noinline
+fn pos_nested_loop(outer: [u8], reps: i32) -> i64 {
+    var acc: i64 = 0
+    var i: usize = 0
+    while i < outer.len {
+        var k: i32 = 0
+        while k < reps {
+            acc += i64(outer[i])
+            k += 1
+        }
+        i += 1
+    }
+    return acc
+}
+
+@noinline
+fn pos_subslice_loop(raw: [u8]) -> i64 {
+    let sub = raw[1..raw.len]
+    let n = sub.len
+    var i: usize = 0
+    var acc: i64 = 0
+    while i < n {
+        acc += i64(sub[i])
+        i += 1
+    }
+    return acc
+}
+
+@noinline
+fn pos_call_between(s: [u8], i: usize) -> u8 {
+    if i < s.len {
+        let _x = sink_val(i)
+        return s[i]
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    if pos_scan_crlf("abc\r\ndef") != 3 { return 1 }
+    if pos_early_exit("abcd", 2) != 99 { return 2 }
+    if pos_early_exit("abcd", 9) != 0 { return 3 }
+    if pos_diamond("abcd", 1, true) != 108 { return 4 }
+    if pos_diamond("abcd", 1, false) != 118 { return 5 }
+    if pos_nested_loop("abc", 3) != 882 { return 6 }
+    if pos_subslice_loop("abcd") != 297 { return 7 }
+    if pos_call_between("abcd", 3) != 100 { return 8 }
+    return 0
+}
+`
+	posPath := filepath.Join(dir, "bce_pos.pill")
+	if err := os.WriteFile(posPath, []byte(posSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mirOut, err := exec.Command(pillc, "mir", posPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("mir dump failed: %v\n%s", err, string(mirOut))
+	}
+	mirText := string(mirOut)
+	for _, fn := range []string{"pos_scan_crlf", "pos_early_exit", "pos_diamond", "pos_nested_loop", "pos_call_between"} {
+		body := extractFn(mirText, fn)
+		if strings.Contains(body, "bounds_check") {
+			t.Fatalf("expected 0 bounds_check in %s, got:\n%s", fn, body)
+		}
+	}
+	subBody := extractFn(mirText, "pos_subslice_loop")
+	if bb1 := strings.Index(subBody, "  bb1:"); bb1 >= 0 {
+		if strings.Contains(subBody[bb1:], "bounds_check") {
+			t.Fatalf("expected 0 bounds_check inside pos_subslice_loop loop blocks, got:\n%s", subBody)
+		}
+	}
+	if code, _, stderr := runBinWin(t, pillc, posPath, filepath.Join(dir, "bce_pos_win.exe")); code != 0 {
+		t.Fatalf("Windows bce_pos failed: exit=%d stderr=%q", code, stderr)
+	}
+	if lcode, _, lstderr, ran := runBinLinux(t, pillc, posPath, filepath.Join(dir, "bce_pos_lin")); ran && lcode != 0 {
+		t.Fatalf("Linux bce_pos failed: exit=%d stderr=%q", lcode, lstderr)
+	}
+
+	negCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "u64_max_add_wrap",
+			src: `@noinline
+fn bad_u64_wrap(s: [u8], i0: usize) -> u8 {
+    var i = i0
+    if i + 1 < s.len {
+        return s[i]
+    }
+    return 0
+}
+fn main() -> i32 {
+    return i32(bad_u64_wrap("abcd", 0xFFFFFFFFFFFFFFFF))
+}
+`,
+		},
+		{
+			name: "u64_const_max_wrap",
+			src: `@noinline
+fn bad_const_wrap(s: [u8]) -> u8 {
+    var i: usize = 0xFFFFFFFFFFFFFFFF
+    if i + 1 < s.len {
+        return s[i]
+    }
+    return 0
+}
+fn main() -> i32 {
+    return i32(bad_const_wrap("abcd"))
+}
+`,
+		},
+		{
+			name: "u64_sub_underflow_wrap",
+			src: `@noinline
+fn bad_sub_wrap(s: [u8]) -> u8 {
+    var i: usize = 0
+    i -= 1
+    if i + 1 < s.len {
+        return s[i]
+    }
+    return 0
+}
+fn main() -> i32 {
+    return i32(bad_sub_wrap("abcd"))
+}
+`,
+		},
+		{
+			name: "diamond_side_mutate",
+			src: `@noinline
+fn bad_diamond(s: [u8], cond: bool) -> u8 {
+    var i: usize = 0
+    if i < s.len {
+        if cond {
+            i = 999999
+        }
+        return s[i]
+    }
+    return 0
+}
+fn main() -> i32 {
+    return i32(bad_diamond("abcd", true))
+}
+`,
+		},
+		{
+			name: "inner_loop_backedge_mutate",
+			src: `@noinline
+fn bad_loop_mutate(s: [u8]) -> i64 {
+    var i: usize = 0
+    var acc: i64 = 0
+    if i < s.len {
+        var k: i32 = 0
+        while k < 10 {
+            acc += i64(s[i])
+            i += 1
+            k += 1
+        }
+    }
+    return acc
+}
+fn main() -> i32 {
+    return i32(bad_loop_mutate("abcd"))
+}
+`,
+		},
+		{
+			name: "snapshot_alias_trap",
+			src: `@noinline
+fn bad_snapshot(s: [u8]) -> u8 {
+    var i: usize = 0
+    let saved = i
+    if saved < s.len {
+        i = 999999
+        return s[i]
+    }
+    return 0
+}
+fn main() -> i32 {
+    return i32(bad_snapshot("abcd"))
+}
+`,
+		},
+		{
+			name: "wrong_branch_polarity",
+			src: `@noinline
+fn bad_polarity(s: [u8], i: usize) -> u8 {
+    if i < s.len {
+        return 0
+    }
+    return s[i]
+}
+fn main() -> i32 {
+    return i32(bad_polarity("abcd", 4))
+}
+`,
+		},
+		{
+			name: "escaped_index_call_mutate",
+			src: `@noinline
+fn bump(x: inout usize) {
+    x = 999999
+}
+@noinline
+fn bad_escaped_call(s: [u8]) -> u8 {
+    var i: usize = 0
+    if i < s.len {
+        bump(inout i)
+        return s[i]
+    }
+    return 0
+}
+fn main() -> i32 {
+    return i32(bad_escaped_call("abcd"))
+}
+`,
+		},
+	}
+
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srcPath := filepath.Join(dir, tc.name+".pill")
+			if err := os.WriteFile(srcPath, []byte(tc.src), 0644); err != nil {
+				t.Fatal(err)
+			}
+			code, _, stderr := runBinWin(t, pillc, srcPath, filepath.Join(dir, tc.name+"_win.exe"))
+			if code != 101 {
+				t.Fatalf("Windows %s: exit=%d want 101 (stderr=%q)", tc.name, code, stderr)
+			}
+			lcode, _, lstderr, ran := runBinLinux(t, pillc, srcPath, filepath.Join(dir, tc.name+"_lin"))
+			if ran && lcode != 101 {
+				t.Fatalf("Linux %s: exit=%d want 101 (stderr=%q)", tc.name, lcode, lstderr)
+			}
+		})
+	}
+}
+
 // TestStage1UseAfterFreeDoubleFreeAndAliasRejected verifies Stage 1 Attacks #4 and #5:
 // affine ownership for VecI64, HashMapI64, Arena, and FsBytes blocks use-after-free,
 // double-free, implicit aliasing, stealing from borrowed params, and mode mismatches.
@@ -888,7 +1183,7 @@ func TestStage1UseAfterFreeDoubleFreeAndAliasRejected(t *testing.T) {
 	}{
 		{
 			name: "vec_uaf",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn main() -> i32 {
     var v = vec_i64_new(4)
     vec_i64_free(sink v)
@@ -900,7 +1195,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "vec_double_free",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn main() -> i32 {
     var v = vec_i64_new(4)
     vec_i64_free(sink v)
@@ -912,7 +1207,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "vec_alias_uaf",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn main() -> i32 {
     let v = vec_i64_new(4)
     let v2 = v
@@ -925,7 +1220,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "vec_steal_let_param",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn steal(v: let VecI64) {
     vec_i64_free(sink v)
 }
@@ -935,7 +1230,7 @@ fn main() -> i32 { return 0 }
 		},
 		{
 			name: "vec_steal_inout_param",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn steal(v: inout VecI64) {
     vec_i64_free(sink v)
 }
@@ -945,7 +1240,7 @@ fn main() -> i32 { return 0 }
 		},
 		{
 			name: "vec_free_in_if",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn main() -> i32 {
     var v = vec_i64_new(4)
     if true {
@@ -959,7 +1254,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "vec_free_in_while",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn main() -> i32 {
     var v = vec_i64_new(4)
     var k: i32 = 0
@@ -974,7 +1269,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "vec_inout_to_sink_mismatch",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn main() -> i32 {
     var v = vec_i64_new(4)
     vec_i64_free(inout v)
@@ -985,7 +1280,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "hashmap_uaf",
-			src: `import std.alloc.hashmap
+			src: `import std.alloc.hashmap { * }
 fn main() -> i32 {
     var m = map_i64_new(8)
     map_i64_free(sink m)
@@ -997,7 +1292,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "hashmap_double_free",
-			src: `import std.alloc.hashmap
+			src: `import std.alloc.hashmap { * }
 fn main() -> i32 {
     var m = map_i64_new(8)
     map_i64_free(sink m)
@@ -1009,7 +1304,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "arena_uaf",
-			src: `import std.core.arena
+			src: `import std.core.arena { * }
 fn main() -> i32 {
     var a = arena_new(64)
     arena_destroy(sink a)
@@ -1021,7 +1316,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "arena_double_free",
-			src: `import std.core.arena
+			src: `import std.core.arena { * }
 fn main() -> i32 {
     var a = arena_new(64)
     arena_destroy(sink a)
@@ -1033,7 +1328,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "fs_uaf",
-			src: `import std.core.fs
+			src: `import std.core.fs { * }
 fn main() -> i32 {
     var f = fs_read_file("missing")
     fs_free_bytes(sink f)
@@ -1045,7 +1340,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "fs_double_free",
-			src: `import std.core.fs
+			src: `import std.core.fs { * }
 fn main() -> i32 {
     var f = fs_read_file("missing")
     fs_free_bytes(sink f)
@@ -1089,7 +1384,7 @@ func TestStage1ViewInvalidationAndEscapeRejected(t *testing.T) {
 	}{
 		{
 			name: "attack6_vec_push_invalidates_slice",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn main() -> i32 {
     var v = vec_i64_new(4)
     vec_i64_push(inout v, 10)
@@ -1104,7 +1399,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "attack6_vec_free_invalidates_slice",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn main() -> i32 {
     var v = vec_i64_new(4)
     vec_i64_push(inout v, 10)
@@ -1117,8 +1412,8 @@ fn main() -> i32 {
 		},
 		{
 			name: "attack6_fs_free_invalidates_http_req",
-			src: `import std.core.fs
-import std.http.http
+			src: `import std.core.fs { * }
+import std.http.http { * }
 fn main() -> i32 {
     var fb = fs_read_file("missing")
     let req = http_parse_request(fb.data)
@@ -1130,7 +1425,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "attack7_return_local_vec_slice",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn bad() -> [i64] {
     var v = vec_i64_new(4)
     vec_i64_push(inout v, 1)
@@ -1145,7 +1440,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "attack7_return_holder_struct_local_slice",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 struct Holder { s: [i64] }
 fn bad() -> Holder {
     var v = vec_i64_new(4)
@@ -1160,7 +1455,7 @@ fn main() -> i32 {
 		},
 		{
 			name: "attack7_store_inner_view_in_outer",
-			src: `import std.alloc.vec
+			src: `import std.alloc.vec { * }
 fn main() -> i32 {
     var v0 = vec_i64_new(4)
     var out = vec_i64_as_slice(v0)
@@ -1194,8 +1489,8 @@ fn main() -> i32 {
 	}
 
 	// Positive NLL + parameter-view + static-slice test on Windows and Linux
-	okSrc := `import std.alloc.vec
-import std.http.http
+	okSrc := `import std.alloc.vec { * }
+import std.http.http { * }
 
 fn parse_from_param(raw: [u8]) -> HttpRequest {
     return http_parse_request(raw)
@@ -1323,15 +1618,15 @@ func TestStage1ContainerPrivateAndOverflowHardened(t *testing.T) {
 		name string
 		src  string
 	}{
-		{"hashmap_priv_cap", `import std.alloc.hashmap
+		{"hashmap_priv_cap", `import std.alloc.hashmap { * }
 fn main() -> i32 { var m = map_i64_new(8); m.cap = 0; map_i64_free(sink m); return 0 }`},
-		{"arena_priv_offset", `import std.core.arena
+		{"arena_priv_offset", `import std.core.arena { * }
 fn main() -> i32 { var a = arena_new(64); a.offset = 999; arena_destroy(sink a); return 0 }`},
-		{"pool_priv_len", `import std.core.arena
+		{"pool_priv_len", `import std.core.arena { * }
 fn main() -> i32 { var p = pool_i64_new(16); p.len = 999; pool_i64_destroy(sink p); return 0 }`},
-		{"ringbuf_priv_len", `import std.ds.ringbuf
+		{"ringbuf_priv_len", `import std.ds.ringbuf { * }
 fn main() -> i32 { var rb = ring_new(unsafe { 0 as *mut i64 }, 4); let _ = rb.len; return 0 }`},
-		{"fs_priv_cap", `import std.core.fs
+		{"fs_priv_cap", `import std.core.fs { * }
 fn main() -> i32 { var f = fs_read_file("missing"); f.cap = 999; fs_free_bytes(sink f); return 0 }`},
 	}
 
@@ -1350,7 +1645,7 @@ fn main() -> i32 { var f = fs_read_file("missing"); f.cap = 999; fs_free_bytes(s
 
 	// Overflow panic for map_i64_new
 	mapOvfPath := filepath.Join(dir, "map_ovf.pill")
-	mapOvfSrc := `import std.alloc.hashmap
+	mapOvfSrc := `import std.alloc.hashmap { * }
 fn main() -> i32 {
     var m = map_i64_new(0x4000000000000000)
     map_i64_free(sink m)
@@ -1371,8 +1666,8 @@ fn main() -> i32 {
 
 	// Positive cross-platform HashMapI64 + Arena + HandlePoolI64 + arena overflow check
 	okPath := filepath.Join(dir, "containers_ok.pill")
-	okSrc := `import std.alloc.hashmap
-import std.core.arena
+	okSrc := `import std.alloc.hashmap { * }
+import std.core.arena { * }
 fn main() -> i32 {
     var m = map_i64_new(8)
     map_i64_set(inout m, 7, 42)
@@ -1652,9 +1947,9 @@ func TestStage1AutomaticDropWinAndLinux(t *testing.T) {
 	root := filepath.Dir(mustGetwd(t))
 	dir := t.TempDir()
 
-	src := `import std.alloc.vec
-import std.alloc.hashmap
-import std.core.arena
+	src := `import std.alloc.vec { * }
+import std.alloc.hashmap { * }
+import std.core.arena { * }
 
 enum Res {
     Ok(i64),
@@ -1830,7 +2125,7 @@ func TestStage1VectorLoopHoistedBoundsCheckWinAndLinux(t *testing.T) {
 	root := filepath.Dir(mustGetwd(t))
 	dir := t.TempDir()
 
-	src := `import std.alloc.vec
+	src := `import std.alloc.vec { * }
 
 @noinline
 fn sum_slice(s: [i64], n: usize) -> i64 {
@@ -1890,7 +2185,7 @@ fn main() -> i32 {
 	}
 
 	// OOB n > s.len MUST fall back to scalar and panic with exit 101 at index=8
-	oobSrc := `import std.alloc.vec
+	oobSrc := `import std.alloc.vec { * }
 @noinline
 fn sum_slice(s: [i64], n: usize) -> i64 {
     var acc: i64 = 0
@@ -1931,11 +2226,11 @@ func TestStage1ViewRules40Pass40Reject(t *testing.T) {
 	root := filepath.Dir(mustGetwd(t))
 	dir := t.TempDir()
 
-	header := `import std.alloc.vec
-import std.alloc.hashmap
-import std.core.arena
-import std.core.fs
-import std.http.http
+	header := `import std.alloc.vec { * }
+import std.alloc.hashmap { * }
+import std.core.arena { * }
+import std.core.fs { * }
+import std.http.http { * }
 struct ViewBox { s: [i64] }
 struct ByteBox { s: [u8] }
 struct NestedView { b: ByteBox }
@@ -2118,9 +2413,9 @@ func TestStage1CheckMemoryCatchesOobAndUafWinAndLinux(t *testing.T) {
 		})
 	}
 
-	runMode("check_mem_valid", `import std.alloc.vec
-import std.alloc.hashmap
-import std.core.arena
+	runMode("check_mem_valid", `import std.alloc.vec { * }
+import std.alloc.hashmap { * }
+import std.core.arena { * }
 fn main() -> i32 {
     var v = vec_i64_new(8)
     var i: i64 = 0
@@ -2137,7 +2432,7 @@ fn main() -> i32 {
 }
 `, true)
 
-	runMode("check_mem_oob_fault", `import std.core.alloc
+	runMode("check_mem_oob_fault", `import std.core.alloc { * }
 fn main() -> i32 {
     let p = pill_alloc_zeroed(16, 1)
     let b = unsafe { p[16] }
@@ -2146,7 +2441,7 @@ fn main() -> i32 {
 }
 `, false)
 
-	runMode("check_mem_uaf_fault", `import std.core.alloc
+	runMode("check_mem_uaf_fault", `import std.core.alloc { * }
 fn main() -> i32 {
     let p = pill_alloc_zeroed(16, 1)
     unsafe { p[0] = 42 }

@@ -2,6 +2,9 @@
 // Variable-length child lists live in a contiguous `extra: IntPool`.
 
 // NodeKind constants
+
+import support.core { * }
+
 pub fn NK_NONE() -> i32         { return 0 }
 pub fn NK_PROGRAM() -> i32      { return 1 }
 pub fn NK_IMPORT() -> i32       { return 2 }
@@ -22,6 +25,12 @@ pub fn NK_EFFECT() -> i32       { return 14 }
 pub fn NK_GENERIC_FN() -> i32   { return 15 }
 pub fn NK_SUBSCRIPT() -> i32    { return 16 }
 pub fn NK_TY_ARRAY() -> i32     { return 17 }
+pub fn NK_IMPL() -> i32         { return 18 }
+pub fn NK_TRAIT() -> i32        { return 19 }
+// NK_TRAIT: name = trait name, a = methods_start, b = methods_count, c = supers_start (NK_TY_NAMED list), d = supers_count, pad = is_pub
+// NK_IMPL: a = methods_start, b = methods_count, c = target_ty_ref, d = tparams_start, pad = tparams_count, int_val = trait_ty_ref (0 if inherent)
+// Type-param NK_IDENT: a = bounds_start (NK_TY_NAMED list), b = bounds_count
+// NK_STRUCT/NK_ENUM pad bits: bit0 = is_pub, bit1(2) = Eq, bit2(4) = Ord, bit3(8) = Hash, bit4(16) = Show, bit5(32) = Clone
 
 // Statement nodes (20..39)
 pub fn NK_VAR() -> i32          { return 20 }
@@ -47,6 +56,17 @@ pub fn NK_YIELD() -> i32        { return 64 }
 pub fn NK_ARRAY_LIT() -> i32    { return 65 }
 pub fn NK_ARRAY_REPEAT() -> i32 { return 66 }
 pub fn NK_PAT() -> i32          { return 67 }
+pub fn NK_TY_FN() -> i32        { return 68 }
+pub fn NK_CLOSURE() -> i32      { return 69 }
+pub fn NK_FN_REF() -> i32       { return 70 }
+pub fn NK_FSTRING() -> i32      { return 71 }
+pub fn NK_FMT_ARG() -> i32      { return 72 }
+// NK_FSTRING: pad==0 raw: a=parts_start (NK_STRING | NK_FMT_ARG), b=parts_count; pad==1 checked standalone: a=write_blk_nid, b=cap (512)
+// NK_FMT_ARG: a=expr_nid, b=spec_kind (0=default, 1=:x, 2=:X, 3=:.N), c=precision (0..9)
+// NK_TY_FN: a=params_start (NK_PARAM list: a=mode, b=ty_ref), b=params_count, c=ret_ty_ref, d=eff_list_start (NK_TY_NAMED list), pad=is_owned(1)|eff_bits(4..128), int_val=u64(eff_list_count)
+// NK_CLOSURE: a=params_start (NK_PARAM: name, a=mode, b=opt_ty_ref), b=params_count, c=opt_ret_ty_ref, d=body_expr_id, pad=is_move(1)|eff_bits(4..128), name_start=eff_list_start, name_len=eff_list_count, int_val=u64(clos_id+1) (0 before sema)
+// NK_FN_REF: a=wrap_fidx, b=orig_fidx, c=is_owned, ty_id=fn_tid
+// AstNode.pad compiler-synth flags: 1048576 = AST_SYNTH_SAFE (skip unsafe check), 2097152 = AST_SYNTH_IMMUT_CAP (immutable closure capture)
 pub fn NK_IDENT() -> i32        { return 44 }
 pub fn NK_UNARY() -> i32        { return 45 }
 pub fn NK_BINARY() -> i32       { return 46 }
@@ -83,30 +103,30 @@ pub fn PAT_ARRAY() -> i32       { return 9 }
 
 // Flat AST node (56 bytes: 12 * i32 = 48 + u64 = 8)
 pub struct AstNode {
-    kind: i32,
-    line: i32,
-    col: i32,
-    file_id: i32,
-    name_start: i32,
-    name_len: i32,
-    a: i32,
-    b: i32,
-    c: i32,
-    d: i32,
-    ty_id: i32,
-    pad: i32,
-    int_val: u64,
+    pub kind: i32,
+    pub line: i32,
+    pub col: i32,
+    pub file_id: i32,
+    pub name_start: i32,
+    pub name_len: i32,
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+    pub d: i32,
+    pub ty_id: i32,
+    pub pad: i32,
+    pub int_val: u64,
 }
 
 pub struct SourceFile {
-    name: [u8],
-    src: [u8],
+    pub name: [u8],
+    pub src: [u8],
 }
 
 pub struct SourceTable {
-    ptr: *mut SourceFile,
-    len: usize,
-    cap: usize,
+    pub ptr: *mut SourceFile,
+    pub len: usize,
+    pub cap: usize,
 }
 
 pub fn srctab_new() -> SourceTable {
@@ -137,11 +157,11 @@ pub fn srctab_add(st: inout SourceTable, name: [u8], src: [u8]) -> i32 {
 }
 
 pub struct AstArena {
-    ptr: *mut AstNode,
-    len: usize,
-    cap: usize,
-    extra: IntPool,
-    sources: SourceTable,
+    pub ptr: *mut AstNode,
+    pub len: usize,
+    pub cap: usize,
+    pub extra: IntPool,
+    pub sources: SourceTable,
 }
 
 pub fn ast_new(init_cap: usize) -> AstArena {
@@ -241,8 +261,18 @@ pub fn ast_intern_name(ar: inout AstArena, name: [u8]) -> i32 {
     }
 }
 
+pub fn ast_intern_name_in_file(ar: inout AstArena, file_name: [u8], name: [u8]) -> i32 {
+    unsafe {
+        let p = mem_alloc(name.len + 1)
+        mem_copy(p, name.ptr, name.len)
+        p[name.len] = 0
+        let s = make_slice(p, name.len)
+        return srctab_add(inout ar.sources, file_name, s)
+    }
+}
+
 // Deep-clone an AST subtree with fresh NodeIds (and optional identifier substitution for subscript/yield inlining).
-pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_nodes: let IntPool) -> i32 {
+fn ast_clone_sub_ex(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_nodes: let IntPool, keep_types: bool) -> i32 {
     unsafe {
         if nid <= 0 {
             return 0
@@ -256,7 +286,7 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
                     let no_names = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
                     let no_nodes = IntPool { ptr: 0 as *mut i32, len: 0, cap: 0 }
                     let replacement = sub_nodes.ptr[si]
-                    return ast_clone_sub(inout ar, replacement, no_names, no_nodes)
+                    return ast_clone_sub_ex(inout ar, replacement, no_names, no_nodes, keep_types)
                 }
                 si += 1
             }
@@ -270,20 +300,24 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
         ar.ptr[usize(cid)].d = orig.d
         ar.ptr[usize(cid)].int_val = orig.int_val
         ar.ptr[usize(cid)].pad = orig.pad
-        ar.ptr[usize(cid)].ty_id = -1
+        if keep_types {
+            ar.ptr[usize(cid)].ty_id = orig.ty_id
+        } else {
+            ar.ptr[usize(cid)].ty_id = -1
+        }
 
         let k = orig.kind
         if k == NK_INT() or k == NK_BYTE() or k == NK_BOOL() or k == NK_FLOAT() or k == NK_STRING() or k == NK_IDENT() or k == NK_TY_NAMED() or k == NK_BREAK() or k == NK_CONTINUE() {
             return cid
         }
         if k == NK_TY_SLICE() or k == NK_TY_PTR() {
-            let na = ast_clone_sub(inout ar, orig.a, sub_names, sub_nodes)
+            let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].a = na
             return cid
         }
         if k == NK_TY_ARRAY() or k == NK_CONST() or k == NK_ARRAY_REPEAT() {
-            let na = ast_clone_sub(inout ar, orig.a, sub_names, sub_nodes)
-            let nb = ast_clone_sub(inout ar, orig.b, sub_names, sub_nodes)
+            let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
+            let nb = ast_clone_sub_ex(inout ar, orig.b, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].a = na
             ar.ptr[usize(cid)].b = nb
             return cid
@@ -293,7 +327,7 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
             var i: i32 = 0
             while i < orig.b {
                 let child = ar.extra.ptr[usize(orig.a + i)]
-                intpool_push(inout tmp, ast_clone_sub(inout ar, child, sub_names, sub_nodes))
+                intpool_push(inout tmp, ast_clone_sub_ex(inout ar, child, sub_names, sub_nodes, keep_types))
                 i += 1
             }
             let nstart = ast_copy_list(inout ar, tmp)
@@ -306,7 +340,7 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
             var i: i32 = 0
             while i < orig.b {
                 let child = ar.extra.ptr[usize(orig.a + i)]
-                intpool_push(inout tmp, ast_clone_sub(inout ar, child, sub_names, sub_nodes))
+                intpool_push(inout tmp, ast_clone_sub_ex(inout ar, child, sub_names, sub_nodes, keep_types))
                 i += 1
             }
             let nstart = ast_copy_list(inout ar, tmp)
@@ -315,12 +349,12 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
             return cid
         }
         if k == NK_TYPE_QUERY() {
-            let nb = ast_clone_sub(inout ar, orig.b, sub_names, sub_nodes)
+            let nb = ast_clone_sub_ex(inout ar, orig.b, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].b = nb
             return cid
         }
         if k == NK_PARAM() {
-            let nb = ast_clone_sub(inout ar, orig.b, sub_names, sub_nodes)
+            let nb = ast_clone_sub_ex(inout ar, orig.b, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].b = nb
             return cid
         }
@@ -329,13 +363,13 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
             var i: i32 = 0
             while i < orig.b {
                 let child = ar.extra.ptr[usize(orig.a + i)]
-                intpool_push(inout tmp, ast_clone_sub(inout ar, child, sub_names, sub_nodes))
+                intpool_push(inout tmp, ast_clone_sub_ex(inout ar, child, sub_names, sub_nodes, keep_types))
                 i += 1
             }
             let nstart = ast_copy_list(inout ar, tmp)
             mem_free(tmp.ptr as *mut u8)
-            let nc = ast_clone_sub(inout ar, orig.c, sub_names, sub_nodes)
-            let nd = ast_clone_sub(inout ar, orig.d, sub_names, sub_nodes)
+            let nc = ast_clone_sub_ex(inout ar, orig.c, sub_names, sub_nodes, keep_types)
+            let nd = ast_clone_sub_ex(inout ar, orig.d, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].a = nstart
             ar.ptr[usize(cid)].c = nc
             ar.ptr[usize(cid)].d = nd
@@ -346,58 +380,75 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
             var i: i32 = 0
             while i < orig.b {
                 let child = ar.extra.ptr[usize(orig.a + i)]
-                intpool_push(inout tmp, ast_clone_sub(inout ar, child, sub_names, sub_nodes))
+                intpool_push(inout tmp, ast_clone_sub_ex(inout ar, child, sub_names, sub_nodes, keep_types))
                 i += 1
             }
             let nstart = ast_copy_list(inout ar, tmp)
             mem_free(tmp.ptr as *mut u8)
-            let nc = ast_clone_sub(inout ar, orig.c, sub_names, sub_nodes)
+            let nc = ast_clone_sub_ex(inout ar, orig.c, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].a = nstart
             ar.ptr[usize(cid)].c = nc
             return cid
         }
         if k == NK_VAR() {
-            let nb = ast_clone_sub(inout ar, orig.b, sub_names, sub_nodes)
-            let nc = ast_clone_sub(inout ar, orig.c, sub_names, sub_nodes)
+            let nb = ast_clone_sub_ex(inout ar, orig.b, sub_names, sub_nodes, keep_types)
+            let nc = ast_clone_sub_ex(inout ar, orig.c, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].b = nb
             ar.ptr[usize(cid)].c = nc
             return cid
         }
         if k == NK_ASSIGN() or k == NK_BINARY() {
-            let na = ast_clone_sub(inout ar, orig.a, sub_names, sub_nodes)
-            let nc = ast_clone_sub(inout ar, orig.c, sub_names, sub_nodes)
+            let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
+            let nc = ast_clone_sub_ex(inout ar, orig.c, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].a = na
             ar.ptr[usize(cid)].c = nc
             return cid
         }
-        if k == NK_RETURN() or k == NK_EXPR_STMT() or k == NK_TRY() or k == NK_COMPTIME() or k == NK_FIELD_EXPR() or k == NK_FIELD_INIT() or k == NK_YIELD() {
-            let na = ast_clone_sub(inout ar, orig.a, sub_names, sub_nodes)
+        if k == NK_RETURN() or k == NK_EXPR_STMT() or k == NK_TRY() or k == NK_COMPTIME() or k == NK_FIELD_INIT() or k == NK_YIELD() {
+            let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].a = na
             return cid
         }
+        if k == NK_FIELD_EXPR() {
+            let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
+            ar.ptr[usize(cid)].a = na
+            if orig.c > 0 {
+                var tmp = intpool_new(4)
+                var i: i32 = 0
+                while i < orig.c {
+                    let child = ar.extra.ptr[usize(orig.b + i)]
+                    intpool_push(inout tmp, ast_clone_sub_ex(inout ar, child, sub_names, sub_nodes, keep_types))
+                    i += 1
+                }
+                let nstart = ast_copy_list(inout ar, tmp)
+                mem_free(tmp.ptr as *mut u8)
+                ar.ptr[usize(cid)].b = nstart
+            }
+            return cid
+        }
         if k == NK_UNARY() or k == NK_CALL_ARG() {
-            let nb = ast_clone_sub(inout ar, orig.b, sub_names, sub_nodes)
+            let nb = ast_clone_sub_ex(inout ar, orig.b, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].b = nb
             return cid
         }
         if k == NK_CAST() or k == NK_WHILE() or k == NK_FOR() or k == NK_INDEX() or k == NK_RANGE() {
-            let na = ast_clone_sub(inout ar, orig.a, sub_names, sub_nodes)
-            let nb = ast_clone_sub(inout ar, orig.b, sub_names, sub_nodes)
+            let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
+            let nb = ast_clone_sub_ex(inout ar, orig.b, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].a = na
             ar.ptr[usize(cid)].b = nb
             return cid
         }
         if k == NK_IF() or k == NK_SLICE() {
-            let na = ast_clone_sub(inout ar, orig.a, sub_names, sub_nodes)
-            let nb = ast_clone_sub(inout ar, orig.b, sub_names, sub_nodes)
-            let nc = ast_clone_sub(inout ar, orig.c, sub_names, sub_nodes)
+            let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
+            let nb = ast_clone_sub_ex(inout ar, orig.b, sub_names, sub_nodes, keep_types)
+            let nc = ast_clone_sub_ex(inout ar, orig.c, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].a = na
             ar.ptr[usize(cid)].b = nb
             ar.ptr[usize(cid)].c = nc
             return cid
         }
         if k == NK_WITH() {
-            let nc = ast_clone_sub(inout ar, orig.c, sub_names, sub_nodes)
+            let nc = ast_clone_sub_ex(inout ar, orig.c, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].c = nc
             return cid
         }
@@ -406,23 +457,23 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
             var i: i32 = 0
             while i < orig.b {
                 let child = ar.extra.ptr[usize(orig.a + i)]
-                intpool_push(inout tmp, ast_clone_sub(inout ar, child, sub_names, sub_nodes))
+                intpool_push(inout tmp, ast_clone_sub_ex(inout ar, child, sub_names, sub_nodes, keep_types))
                 i += 1
             }
             let nstart = ast_copy_list(inout ar, tmp)
             mem_free(tmp.ptr as *mut u8)
-            let nc = ast_clone_sub(inout ar, orig.c, sub_names, sub_nodes)
+            let nc = ast_clone_sub_ex(inout ar, orig.c, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].a = nstart
             ar.ptr[usize(cid)].c = nc
             return cid
         }
         if k == NK_CALL() {
-            let na = ast_clone_sub(inout ar, orig.a, sub_names, sub_nodes)
+            let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
             var tmp = intpool_new(4)
             var i: i32 = 0
             while i < orig.c {
                 let child = ar.extra.ptr[usize(orig.b + i)]
-                intpool_push(inout tmp, ast_clone_sub(inout ar, child, sub_names, sub_nodes))
+                intpool_push(inout tmp, ast_clone_sub_ex(inout ar, child, sub_names, sub_nodes, keep_types))
                 i += 1
             }
             let nstart = ast_copy_list(inout ar, tmp)
@@ -432,12 +483,12 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
             return cid
         }
         if k == NK_MATCH() {
-            let na = ast_clone_sub(inout ar, orig.a, sub_names, sub_nodes)
+            let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
             var tmp = intpool_new(4)
             var i: i32 = 0
             while i < orig.c {
                 let child = ar.extra.ptr[usize(orig.b + i)]
-                intpool_push(inout tmp, ast_clone_sub(inout ar, child, sub_names, sub_nodes))
+                intpool_push(inout tmp, ast_clone_sub_ex(inout ar, child, sub_names, sub_nodes, keep_types))
                 i += 1
             }
             let nstart = ast_copy_list(inout ar, tmp)
@@ -447,12 +498,100 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
             return cid
         }
         if k == NK_MATCH_ARM() {
-            let na = ast_clone_sub(inout ar, orig.a, sub_names, sub_nodes)
-            let nb = ast_clone_sub(inout ar, orig.b, sub_names, sub_nodes)
-            let nd = ast_clone_sub(inout ar, orig.d, sub_names, sub_nodes)
+            let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
+            let nb = ast_clone_sub_ex(inout ar, orig.b, sub_names, sub_nodes, keep_types)
+            let nd = ast_clone_sub_ex(inout ar, orig.d, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].a = na
             ar.ptr[usize(cid)].b = nb
             ar.ptr[usize(cid)].d = nd
+            return cid
+        }
+        if k == NK_TY_FN() {
+            var tmp = intpool_new(4)
+            var i: i32 = 0
+            while i < orig.b {
+                let child = ar.extra.ptr[usize(orig.a + i)]
+                intpool_push(inout tmp, ast_clone_sub_ex(inout ar, child, sub_names, sub_nodes, keep_types))
+                i += 1
+            }
+            let nstart = ast_copy_list(inout ar, tmp)
+            mem_free(tmp.ptr as *mut u8)
+            let nc = ast_clone_sub_ex(inout ar, orig.c, sub_names, sub_nodes, keep_types)
+            var nd: i32 = 0
+            let ecnt = i32(orig.int_val)
+            if ecnt > 0 {
+                var etmp = intpool_new(4)
+                i = 0
+                while i < ecnt {
+                    let ec = ar.extra.ptr[usize(orig.d + i)]
+                    intpool_push(inout etmp, ast_clone_sub_ex(inout ar, ec, sub_names, sub_nodes, keep_types))
+                    i += 1
+                }
+                nd = ast_copy_list(inout ar, etmp)
+                mem_free(etmp.ptr as *mut u8)
+            }
+            ar.ptr[usize(cid)].a = nstart
+            ar.ptr[usize(cid)].c = nc
+            ar.ptr[usize(cid)].d = nd
+            return cid
+        }
+        if k == NK_CLOSURE() {
+            var tmp = intpool_new(4)
+            var i: i32 = 0
+            while i < orig.b {
+                let child = ar.extra.ptr[usize(orig.a + i)]
+                intpool_push(inout tmp, ast_clone_sub_ex(inout ar, child, sub_names, sub_nodes, keep_types))
+                i += 1
+            }
+            let nstart = ast_copy_list(inout ar, tmp)
+            mem_free(tmp.ptr as *mut u8)
+            let nc = ast_clone_sub_ex(inout ar, orig.c, sub_names, sub_nodes, keep_types)
+            let nd = ast_clone_sub_ex(inout ar, orig.d, sub_names, sub_nodes, keep_types)
+            var es: i32 = 0
+            if orig.name_len > 0 {
+                var etmp = intpool_new(4)
+                i = 0
+                while i < orig.name_len {
+                    let ec = ar.extra.ptr[usize(orig.name_start + i)]
+                    intpool_push(inout etmp, ast_clone_sub_ex(inout ar, ec, sub_names, sub_nodes, keep_types))
+                    i += 1
+                }
+                es = ast_copy_list(inout ar, etmp)
+                mem_free(etmp.ptr as *mut u8)
+            }
+            ar.ptr[usize(cid)].a = nstart
+            ar.ptr[usize(cid)].c = nc
+            ar.ptr[usize(cid)].d = nd
+            ar.ptr[usize(cid)].name_start = es
+            if not keep_types {
+                ar.ptr[usize(cid)].int_val = 0
+            }
+            return cid
+        }
+        if k == NK_FN_REF() {
+            return cid
+        }
+        if k == NK_FSTRING() {
+            if orig.pad == 0 {
+                var tmp = intpool_new(4)
+                var i: i32 = 0
+                while i < orig.b {
+                    let child = ar.extra.ptr[usize(orig.a + i)]
+                    intpool_push(inout tmp, ast_clone_sub_ex(inout ar, child, sub_names, sub_nodes, keep_types))
+                    i += 1
+                }
+                let nstart = ast_copy_list(inout ar, tmp)
+                mem_free(tmp.ptr as *mut u8)
+                ar.ptr[usize(cid)].a = nstart
+            } else {
+                let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
+                ar.ptr[usize(cid)].a = na
+            }
+            return cid
+        }
+        if k == NK_FMT_ARG() {
+            let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
+            ar.ptr[usize(cid)].a = na
             return cid
         }
         if k == NK_PAT() {
@@ -462,21 +601,21 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
                 var i: i32 = 0
                 while i < orig.b {
                     let child = ar.extra.ptr[usize(orig.a + i)]
-                    intpool_push(inout tmp, ast_clone_sub(inout ar, child, sub_names, sub_nodes))
+                    intpool_push(inout tmp, ast_clone_sub_ex(inout ar, child, sub_names, sub_nodes, keep_types))
                     i += 1
                 }
                 let nstart = ast_copy_list(inout ar, tmp)
                 mem_free(tmp.ptr as *mut u8)
                 ar.ptr[usize(cid)].a = nstart
                 if pk == PAT_VARIANT() and orig.d > 0 {
-                    let nd = ast_clone_sub(inout ar, orig.d, sub_names, sub_nodes)
+                    let nd = ast_clone_sub_ex(inout ar, orig.d, sub_names, sub_nodes, keep_types)
                     ar.ptr[usize(cid)].d = nd
                 }
                 return cid
             }
             if pk == PAT_RANGE() {
-                let na = ast_clone_sub(inout ar, orig.a, sub_names, sub_nodes)
-                let nb = ast_clone_sub(inout ar, orig.b, sub_names, sub_nodes)
+                let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
+                let nb = ast_clone_sub_ex(inout ar, orig.b, sub_names, sub_nodes, keep_types)
                 ar.ptr[usize(cid)].a = na
                 ar.ptr[usize(cid)].b = nb
                 return cid
@@ -484,5 +623,17 @@ pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_n
             return cid
         }
         return cid
+    }
+}
+
+pub fn ast_clone_sub(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_nodes: let IntPool) -> i32 {
+    return ast_clone_sub_ex(inout ar, nid, sub_names, sub_nodes, false)
+}
+
+pub fn ast_clone_sub_typed(ar: inout AstArena, nid: i32) -> i32 {
+    unsafe {
+        let no_names = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
+        let no_nodes = IntPool { ptr: 0 as *mut i32, len: 0, cap: 0 }
+        return ast_clone_sub_ex(inout ar, nid, no_names, no_nodes, true)
     }
 }

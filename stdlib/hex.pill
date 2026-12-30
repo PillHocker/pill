@@ -1,0 +1,71 @@
+// stdlib/hex.pill — Cross-platform hexadecimal encoding and strict decoding (RFC 4648)
+
+import std.string { String }
+import std.vec { Vec }
+
+pub struct HexError {
+    pub msg: [u8],
+    pub offset: usize,
+}
+
+pea fn hex_digit_lower(v: u8) -> u8 {
+    if v < 10 { return b'0' + v }
+    return b'a' + (v - 10)
+}
+
+pea fn hex_digit_upper(v: u8) -> u8 {
+    if v < 10 { return b'0' + v }
+    return b'A' + (v - 10)
+}
+
+pea fn hex_val(b: u8) -> i32 {
+    if b >= b'0' and b <= b'9' { return i32(b - b'0') }
+    if b >= b'a' and b <= b'f' { return i32(b - b'a') + 10 }
+    if b >= b'A' and b <= b'F' { return i32(b - b'A') + 10 }
+    return -1
+}
+
+pub fn hex_encode(data: [u8]) -> String {
+    var out = String.with_cap(data.len * 2)
+    var i: usize = 0
+    while i < data.len {
+        let b = data[i]
+        out.push_byte(hex_digit_lower((b >> 4) & 0x0F))
+        out.push_byte(hex_digit_lower(b & 0x0F))
+        i += 1
+    }
+    return out
+}
+
+pub fn hex_encode_upper(data: [u8]) -> String {
+    var out = String.with_cap(data.len * 2)
+    var i: usize = 0
+    while i < data.len {
+        let b = data[i]
+        out.push_byte(hex_digit_upper((b >> 4) & 0x0F))
+        out.push_byte(hex_digit_upper(b & 0x0F))
+        i += 1
+    }
+    return out
+}
+
+pub fn hex_decode(s: [u8]) -> Result[Vec[u8], HexError] {
+    if (s.len & 1) != 0 {
+        return Err(HexError { msg: "odd-length hex input", offset: s.len })
+    }
+    var out = Vec[u8].with_cap(s.len / 2)
+    var i: usize = 0
+    while i < s.len {
+        let hi = hex_val(s[i])
+        if hi < 0 {
+            return Err(HexError { msg: "invalid hex digit", offset: i })
+        }
+        let lo = hex_val(s[i + 1])
+        if lo < 0 {
+            return Err(HexError { msg: "invalid hex digit", offset: i + 1 })
+        }
+        out.push(u8((hi << 4) | lo))
+        i += 2
+    }
+    return Ok(out)
+}

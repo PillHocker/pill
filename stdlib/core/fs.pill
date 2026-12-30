@@ -1,7 +1,7 @@
 // stdlib/core/fs.pill — Zero-dependency file I/O for Windows PE32+
 // Automatically swapped for stdlib/core/fs_linux.pill when building with --target=linux.
 
-import std.core.alloc
+import std.core.alloc { * }
 
 extern "C" fn CreateFileA(
     lpFileName: *u8,
@@ -30,8 +30,8 @@ extern "C" fn CloseHandle(hObject: i64) -> i32
 extern "C" fn GetFileSizeEx(hFile: i64, lpFileSize: *mut i64) -> i32
 
 pub struct FsBytes {
-    ok: bool,
-    data: [u8],
+    pub ok: bool,
+    pub data: [u8],
     priv cap: usize,
     priv own_ptr: *mut u8,
 }

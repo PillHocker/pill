@@ -4,15 +4,25 @@
 //           textDocument/hover, textDocument/definition, textDocument/documentSymbol,
 //           shutdown, exit.
 
+
+import frontend.ast { * }
+import frontend.lexer { * }
+import frontend.loader { * }
+import frontend.parser { * }
+import frontend.token { * }
+import sema.mvs { * }
+import sema.types { * }
+import support.core { * }
+
 struct LspDoc {
-    uri: [u8],
-    text: [u8],
+    pub uri: [u8],
+    pub text: [u8],
 }
 
 struct LspDocStore {
-    ptr: *mut LspDoc,
-    len: usize,
-    cap: usize,
+    pub ptr: *mut LspDoc,
+    pub len: usize,
+    pub cap: usize,
 }
 
 fn lsp_docs_new() -> LspDocStore {
@@ -421,36 +431,55 @@ fn lsp_line_trimmed(src: [u8], line1: i32) -> [u8] {
 
 fn lsp_parse_doc(path: [u8], src: [u8], ar: inout AstArena, decls: inout IntPool, diag: inout DiagBuf) {
     unsafe {
-        var visited = ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 }
-        arglist_push(inout visited, path)
-        let file_id = srctab_add(inout ar.sources, path, src)
+        let norm_entry = path_normalize(path)
+        var ctx = LoadCtx {
+            entry_dir: path_dirname(norm_entry),
+            proj_root: find_project_root(norm_entry),
+            stdlib_root: find_stdlib_root(norm_entry, ""),
+            visited_paths: ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 },
+            visited_fids: intpool_new(16),
+            load_stack: ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 },
+            target_linux: host_is_linux(),
+            check_memory: false,
+        }
+        let file_id = srctab_add(inout ar.sources, norm_entry, src)
+        arglist_push(inout ctx.visited_paths, norm_entry)
+        intpool_push(inout ctx.visited_fids, file_id)
+        arglist_push(inout ctx.load_stack, norm_entry)
         var toks = tokvec_new(256)
-        lex_source(path, file_id, src, inout toks, inout diag)
+        lex_source(norm_entry, file_id, src, inout toks, inout diag)
         var imports = intpool_new(8)
-        var p = parser_new(toks, file_id, path)
+        var p = parser_new(toks, file_id, norm_entry)
         parse_file(inout p, inout ar, inout decls, inout imports, inout diag)
 
-        let dir = path_dirname(path)
+        let dir = path_dirname(norm_entry)
         var total_toks: i64 = i64(toks.len)
         var ii: usize = 0
         while ii < imports.len {
             let imp_id = imports.ptr[ii]
+            if ar.ptr[usize(imp_id)].c == 1 {
+                ii += 1
+                continue
+            }
             let mod_name = ast_name(ar, imp_id)
-            var imp_path = join_import_path(dir, mod_name)
-            if mod_name.len > 4 and bytes_eq(mod_name[0..4], "std.") {
-                let test_fd = read_file_all(imp_path)
-                if not test_fd.ok {
-                    imp_path = join_import_path("stdlib", mod_name[4..mod_name.len])
-                } else {
-                    mem_free(test_fd.data.ptr)
+            let imp_path = resolve_pill_import(ctx, dir, mod_name)
+            if has_visited(ctx.load_stack, imp_path) {
+                emit_cycle_error(ar, imp_id, ctx.load_stack, imp_path, inout diag)
+                ar.ptr[usize(imp_id)].d = -1
+            } else {
+                let target_fid = load_and_parse_ctx(imp_path, inout ctx, inout ar, inout decls, inout total_toks, inout diag)
+                ar.ptr[usize(imp_id)].d = target_fid
+                if target_fid >= 0 {
+                    intpool_push(inout decls, imp_id)
                 }
             }
-            load_and_parse(imp_path, inout ar, inout decls, inout visited, inout total_toks, inout diag)
             ii += 1
         }
         mem_free(imports.ptr as *mut u8)
         mem_free(toks.ptr as *mut u8)
-        mem_free(visited.ptr as *mut u8)
+        if ctx.visited_paths.cap > 0 { mem_free(ctx.visited_paths.ptr as *mut u8) }
+        mem_free(ctx.visited_fids.ptr as *mut u8)
+        if ctx.load_stack.cap > 0 { mem_free(ctx.load_stack.ptr as *mut u8) }
     }
 }
 
@@ -552,7 +581,7 @@ fn lsp_resolve_symbol(ar: let AstArena, decls: let IntPool, ident: [u8], line0: 
     unsafe {
         if ident.len == 0 { return 0 }
         let line1 = line0 + 1
-        // 1. Check enclosing function (closest NK_FN/NK_GENERIC_FN/NK_SUBSCRIPT in file 0 with line <= line1)
+        // 1. Check enclosing function/method (closest NK_FN/NK_GENERIC_FN/NK_SUBSCRIPT or method in NK_IMPL in file 0 with line <= line1)
         var enc_fn: i32 = 0
         var di: usize = 0
         while di < decls.len {
@@ -561,6 +590,16 @@ fn lsp_resolve_symbol(ar: let AstArena, decls: let IntPool, ident: [u8], line0: 
             if n.file_id == 0 and (n.kind == NK_FN() or n.kind == NK_GENERIC_FN() or n.kind == NK_SUBSCRIPT()) {
                 if n.line <= line1 {
                     enc_fn = did
+                }
+            } else if n.file_id == 0 and (n.kind == NK_IMPL() or n.kind == NK_TRAIT()) {
+                var mi: i32 = 0
+                while mi < n.b {
+                    let mid = ar.extra.ptr[usize(n.a + mi)]
+                    let mn = ar.ptr[usize(mid)]
+                    if mn.line <= line1 {
+                        enc_fn = mid
+                    }
+                    mi += 1
                 }
             }
             di += 1
@@ -596,8 +635,8 @@ fn lsp_resolve_symbol(ar: let AstArena, decls: let IntPool, ident: [u8], line0: 
                 if n.file_id == 0 { return did }
                 if fallback == 0 { fallback = did }
             }
-            // Also check enum variants and struct fields
-            if n.kind == NK_ENUM() or n.kind == NK_STRUCT() {
+            // Also check enum variants, struct fields, impl methods, and trait methods
+            if n.kind == NK_ENUM() or n.kind == NK_STRUCT() or n.kind == NK_IMPL() or n.kind == NK_TRAIT() {
                 var mi: i32 = 0
                 while mi < n.b {
                     let mid = ar.extra.ptr[usize(n.a + mi)]
@@ -652,11 +691,82 @@ fn lsp_handle_document_symbol(store: let LspDocStore, id_raw: FileData, uri: [u8
             let did = decls.ptr[di]
             let n = ar.ptr[usize(did)]
             if n.file_id == 0 {
+                if n.kind == NK_IMPL() {
+                    var mi: i32 = 0
+                    while mi < n.b {
+                        let mid = ar.extra.ptr[usize(n.a + mi)]
+                        let mn = ar.ptr[usize(mid)]
+                        let mname = ast_name(ar, mid)
+                        if mname.len > 0 {
+                            if emitted > 0 { bytebuf_push(inout resp, b',') }
+                            var l0 = mn.line - 1
+                            if l0 < 0 { l0 = 0 }
+                            var c0 = mn.col - 1
+                            if c0 < 0 { c0 = 0 }
+                            let ec0 = c0 + i32(mname.len)
+                            bytebuf_append(inout resp, "{\"name\":\"")
+                            bytebuf_append_json_escaped(inout resp, mname)
+                            bytebuf_append(inout resp, "\",\"kind\":6,\"range\":")
+                            lsp_append_range(inout resp, l0, c0, ec0)
+                            bytebuf_append(inout resp, ",\"selectionRange\":")
+                            lsp_append_range(inout resp, l0, c0, ec0)
+                            bytebuf_push(inout resp, b'}')
+                            emitted += 1
+                        }
+                        mi += 1
+                    }
+                    di += 1
+                    continue
+                }
+                if n.kind == NK_TRAIT() {
+                    let tname = ast_name(ar, did)
+                    if tname.len > 0 {
+                        if emitted > 0 { bytebuf_push(inout resp, b',') }
+                        var l0 = n.line - 1
+                        if l0 < 0 { l0 = 0 }
+                        var c0 = n.col - 1
+                        if c0 < 0 { c0 = 0 }
+                        let ec0 = c0 + i32(tname.len)
+                        bytebuf_append(inout resp, "{\"name\":\"")
+                        bytebuf_append_json_escaped(inout resp, tname)
+                        bytebuf_append(inout resp, "\",\"kind\":11,\"range\":")
+                        lsp_append_range(inout resp, l0, c0, ec0)
+                        bytebuf_append(inout resp, ",\"selectionRange\":")
+                        lsp_append_range(inout resp, l0, c0, ec0)
+                        bytebuf_push(inout resp, b'}')
+                        emitted += 1
+                    }
+                    var mi: i32 = 0
+                    while mi < n.b {
+                        let mid = ar.extra.ptr[usize(n.a + mi)]
+                        let mn = ar.ptr[usize(mid)]
+                        let mname = ast_name(ar, mid)
+                        if mname.len > 0 {
+                            if emitted > 0 { bytebuf_push(inout resp, b',') }
+                            var l0 = mn.line - 1
+                            if l0 < 0 { l0 = 0 }
+                            var c0 = mn.col - 1
+                            if c0 < 0 { c0 = 0 }
+                            let ec0 = c0 + i32(mname.len)
+                            bytebuf_append(inout resp, "{\"name\":\"")
+                            bytebuf_append_json_escaped(inout resp, mname)
+                            bytebuf_append(inout resp, "\",\"kind\":6,\"range\":")
+                            lsp_append_range(inout resp, l0, c0, ec0)
+                            bytebuf_append(inout resp, ",\"selectionRange\":")
+                            lsp_append_range(inout resp, l0, c0, ec0)
+                            bytebuf_push(inout resp, b'}')
+                            emitted += 1
+                        }
+                        mi += 1
+                    }
+                    di += 1
+                    continue
+                }
                 var kind: i32 = 0
                 if n.kind == NK_FN() or n.kind == NK_GENERIC_FN() { kind = 12 }
                 else if n.kind == NK_STRUCT() { kind = 23 }
                 else if n.kind == NK_ENUM() { kind = 10 }
-                else if n.kind == NK_EFFECT() { kind = 11 }
+                else if n.kind == NK_EFFECT() or n.kind == NK_TRAIT() { kind = 11 }
                 else if n.kind == NK_SUBSCRIPT() { kind = 6 }
                 else if n.kind == NK_CONST() { kind = 14 }
                 if kind > 0 {
@@ -841,7 +951,30 @@ fn lsp_handle_completion(store: let LspDocStore, id_raw: FileData, uri: [u8], li
             let did = decls.ptr[di]
             let n = ar.ptr[usize(did)]
             let sname = ast_name(ar, did)
-            if sname.len > 0 and lsp_prefix_match(sname, prefix) {
+            if n.kind == NK_IMPL() {
+                var mi: i32 = 0
+                while mi < n.b {
+                    let mid = ar.extra.ptr[usize(n.a + mi)]
+                    let mname = ast_name(ar, mid)
+                    if mname.len > 0 and lsp_prefix_match(mname, prefix) {
+                        lsp_append_comp_item(inout resp, inout emitted, mname, 2) // Method
+                    }
+                    mi += 1
+                }
+            } else if n.kind == NK_TRAIT() {
+                if sname.len > 0 and lsp_prefix_match(sname, prefix) {
+                    lsp_append_comp_item(inout resp, inout emitted, sname, 8) // Interface
+                }
+                var mi: i32 = 0
+                while mi < n.b {
+                    let mid = ar.extra.ptr[usize(n.a + mi)]
+                    let mname = ast_name(ar, mid)
+                    if mname.len > 0 and lsp_prefix_match(mname, prefix) {
+                        lsp_append_comp_item(inout resp, inout emitted, mname, 2) // Method
+                    }
+                    mi += 1
+                }
+            } else if sname.len > 0 and lsp_prefix_match(sname, prefix) {
                 var kind: i32 = 0
                 if n.kind == NK_FN() or n.kind == NK_GENERIC_FN() { kind = 3 } // Function
                 else if n.kind == NK_STRUCT() { kind = 22 } // Struct
@@ -856,6 +989,24 @@ fn lsp_handle_completion(store: let LspDocStore, id_raw: FileData, uri: [u8], li
         }
         // Common keywords & primitive types matching prefix
         if lsp_prefix_match("fn", prefix) { lsp_append_comp_item(inout resp, inout emitted, "fn", 14) }
+        if lsp_prefix_match("own", prefix) { lsp_append_comp_item(inout resp, inout emitted, "own", 14) }
+        if lsp_prefix_match("move", prefix) { lsp_append_comp_item(inout resp, inout emitted, "move", 14) }
+        if lsp_prefix_match("trait", prefix) { lsp_append_comp_item(inout resp, inout emitted, "trait", 14) }
+        if lsp_prefix_match("Iter", prefix) { lsp_append_comp_item(inout resp, inout emitted, "Iter", 8) }
+        if lsp_prefix_match("IntoIter", prefix) { lsp_append_comp_item(inout resp, inout emitted, "IntoIter", 8) }
+        if lsp_prefix_match("Index", prefix) { lsp_append_comp_item(inout resp, inout emitted, "Index", 8) }
+        if lsp_prefix_match("IndexMut", prefix) { lsp_append_comp_item(inout resp, inout emitted, "IndexMut", 8) }
+        if lsp_prefix_match("Eq", prefix) { lsp_append_comp_item(inout resp, inout emitted, "Eq", 8) }
+        if lsp_prefix_match("Ord", prefix) { lsp_append_comp_item(inout resp, inout emitted, "Ord", 8) }
+        if lsp_prefix_match("Hash", prefix) { lsp_append_comp_item(inout resp, inout emitted, "Hash", 8) }
+        if lsp_prefix_match("Show", prefix) { lsp_append_comp_item(inout resp, inout emitted, "Show", 8) }
+        if lsp_prefix_match("Clone", prefix) { lsp_append_comp_item(inout resp, inout emitted, "Clone", 8) }
+        if lsp_prefix_match("Drop", prefix) { lsp_append_comp_item(inout resp, inout emitted, "Drop", 8) }
+        if lsp_prefix_match("fmt_write", prefix) { lsp_append_comp_item(inout resp, inout emitted, "fmt_write", 3) }
+        if lsp_prefix_match("@derive", prefix) { lsp_append_comp_item(inout resp, inout emitted, "@derive", 14) }
+        if lsp_prefix_match("impl", prefix) { lsp_append_comp_item(inout resp, inout emitted, "impl", 14) }
+        if lsp_prefix_match("self", prefix) { lsp_append_comp_item(inout resp, inout emitted, "self", 14) }
+        if lsp_prefix_match("Self", prefix) { lsp_append_comp_item(inout resp, inout emitted, "Self", 14) }
         if lsp_prefix_match("const", prefix) { lsp_append_comp_item(inout resp, inout emitted, "const", 14) }
         if lsp_prefix_match("match", prefix) { lsp_append_comp_item(inout resp, inout emitted, "match", 14) }
         if lsp_prefix_match("struct", prefix) { lsp_append_comp_item(inout resp, inout emitted, "struct", 14) }

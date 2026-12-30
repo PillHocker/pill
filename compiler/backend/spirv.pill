@@ -1,6 +1,12 @@
 // compiler/backend/spirv.pill — Pure-Pill SPIR-V 1.5 binary emitter (`--target=spirv`)
 // Lowers `@kernel` SSA MIR functions directly into 32-bit little-endian SPIR-V words (Vulkan/WebGPU).
 
+
+import frontend.ast { * }
+import mir.ir { * }
+import sema.types { * }
+import support.core { * }
+
 fn spv_word(b: inout ByteBuf, w: u32) {
     bytebuf_put_u32(inout b, w)
 }

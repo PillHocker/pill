@@ -1,0 +1,77 @@
+// stdlib/net/dns.pill — Windows DNS lookup (IP literals + Winsock2 getaddrinfo + RFC 1035 UDP helper)
+// Automatically swapped for stdlib/net/dns_linux.pill when building with --target=linux.
+
+import std.core.alloc { * }
+import std.net.dns_wire { * }
+import std.net.tcp { * }
+
+extern "C" from "ws2_32.dll" fn getaddrinfo(
+    pNodeName: *u8,
+    pServiceName: *u8,
+    pHints: *u8,
+    ppResult: *mut *mut u8,
+) -> i32
+extern "C" from "ws2_32.dll" fn freeaddrinfo(pAddrInfo: *mut u8)
+
+// Win64 ADDRINFOA = 48 bytes: flags@0, family@4, socktype@8, protocol@12, addrlen@16, canonname@24, addr@32, next@40.
+struct AddrInfoA {
+    flags: i32,
+    family: i32,
+    socktype: i32,
+    protocol: i32,
+    addrlen: usize,
+    canonname: *mut u8,
+    addr: *mut u8,
+    next: *mut u8,
+}
+
+pub fn dns_lookup(host: [u8]) -> DnsResult {
+    var ip4: u32 = 0
+    if net_parse_ipv4(host, inout ip4) {
+        return DnsResult { ok: true, is_v6: false, ipv4_be: ip4, ipv6: [0; 16] }
+    }
+    var ip6: [u8; 16] = [0; 16]
+    if net_parse_ipv6(host, inout ip6) {
+        return DnsResult { ok: true, is_v6: true, ipv4_be: 0, ipv6: ip6 }
+    }
+    if host.len == 0 or host.len > 255 {
+        return dns_fail()
+    }
+    let _init = tcp_init()
+    unsafe {
+        let cstr = pill_alloc_zeroed(host.len + 1, 1)
+        if (cstr as usize) == 0 { return dns_fail() }
+        var i: usize = 0
+        while i < host.len {
+            cstr[i] = host[i]
+            i += 1
+        }
+        cstr[host.len] = 0
+        var hints = AddrInfoA {
+            flags: 0, family: 0, socktype: 1, protocol: 6,
+            addrlen: 0, canonname: 0 as *mut u8, addr: 0 as *mut u8, next: 0 as *mut u8,
+        }
+        var res_ptr: *mut u8 = 0 as *mut u8
+        let rc = getaddrinfo(cstr as *u8, 0 as *u8, (&hints) as *u8, &res_ptr)
+        pill_alloc_free(cstr, host.len + 1, 1)
+        if rc != 0 or (res_ptr as usize) == 0 {
+            return dns_fail()
+        }
+        var found = dns_fail()
+        var cur = res_ptr as *mut AddrInfoA
+        while (cur as usize) != 0 {
+            if cur[0].family == 2 and (cur[0].addr as usize) != 0 and cur[0].addrlen >= 16 {
+                let sa = cur[0].addr as *SockAddrIn
+                found = DnsResult { ok: true, is_v6: false, ipv4_be: sa[0].addr_be, ipv6: [0; 16] }
+                break
+            }
+            if not found.ok and cur[0].family == 23 and (cur[0].addr as usize) != 0 and cur[0].addrlen >= 28 {
+                let sa6 = cur[0].addr as *SockAddrIn6
+                found = DnsResult { ok: true, is_v6: true, ipv4_be: 0, ipv6: sa6[0].addr }
+            }
+            cur = cur[0].next as *mut AddrInfoA
+        }
+        freeaddrinfo(res_ptr)
+        return found
+    }
+}

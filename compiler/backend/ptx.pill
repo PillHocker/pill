@@ -3,6 +3,12 @@
 // with 2D/3D GPU thread indexing (`gpu_global_id_x/y`, `gpu_local_id_x/y`, `gpu_group_id_x/y`,
 // `gpu_block_dim_x/y`, `gpu_barrier`) and typed `.u64`/`.f32`/`.f64`/`.pred` registers.
 
+
+import frontend.ast { * }
+import mir.ir { * }
+import sema.types { * }
+import support.core { * }
+
 fn ptx_append_hex64(out: inout ByteBuf, v: u64) {
     var i: i32 = 15
     while i >= 0 {

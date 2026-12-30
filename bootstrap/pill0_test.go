@@ -209,7 +209,7 @@ pub fn square(x: i64) -> i64 {
 }
 `
 	mainSrc := `
-import math
+import math { * }
 
 fn main() -> i32 {
 	return i32(square(7))

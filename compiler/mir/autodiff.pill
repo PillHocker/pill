@@ -5,6 +5,12 @@
 // Synthesize `grad_<name>(p0: f64, ..., pn: f64, out_grad: *mut f64)` for every `@grad` function
 // in `m` that has a single-block straight-line `f64` body.
 // Called right after MIR lowering (before backend emission) when `@grad` functions exist.
+
+import frontend.ast { * }
+import mir.ir { * }
+import sema.types { * }
+import support.core { * }
+
 pub fn mir_synthesize_autodiff(m: inout MirModule, env: let TypeEnv, ar: let AstArena) {
     unsafe {
         let orig_n = m.funcs_len

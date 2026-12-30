@@ -1,14 +1,19 @@
-// stdlib/http/http.pill — Zero-allocation HTTP/1.1 request parser & response formatter
-// Platform-independent (Windows & Linux).
+// stdlib/http/http.pill — HTTP/1.1 parser, formatter, chunked codec, size-limit & slow-client safe reader
+// Platform-independent (Windows & Linux). Preserves legacy zero-alloc HttpRequest API.
 
-import std.core.fmt
+import std.core.fmt { * }
+import std.core.os { * }
+import std.core.str { str_eq }
+import std.net.tcp { * }
+import std.string { * }
+import std.vec { * }
 
 pub struct HttpRequest {
-    ok: bool,
-    method: [u8],
-    path: [u8],
-    version: [u8],
-    body: [u8],
+    pub ok: bool,
+    pub method: [u8],
+    pub path: [u8],
+    pub version: [u8],
+    pub body: [u8],
 }
 
 fn http_find_byte(s: [u8], start: usize, ch: u8) -> isize {
@@ -35,7 +40,6 @@ pub fn http_parse_request(raw: [u8]) -> HttpRequest {
     var v_end = usize(line_end)
     if v_end > usize(sp2) + 1 and raw[v_end - 1] == b'\r' { v_end -= 1 }
 
-    // Find "\r\n\r\n" body separator
     var body_start = raw.len
     var i: usize = usize(line_end)
     while i + 3 < raw.len {
@@ -71,4 +75,679 @@ pub fn http_format_response(
     fmt_i64(inout out, i64(body.len))
     fmt_str(inout out, "\r\nConnection: close\r\n\r\n")
     fmt_str(inout out, body)
+}
+
+// ---------- Stage 4 Part D: full HTTP/1.1 owned types, headers, chunked codec & streaming reader ----------
+
+pub struct HttpHeaderSpan {
+    pub name_start: usize,
+    pub name_len: usize,
+    pub val_start: usize,
+    pub val_len: usize,
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct HttpRequestOwned {
+    pub ok: bool,
+    pub status_err: i32, // 0=ok, 400=bad, 413=body too large, 431=headers too large, -1=eof/timeout
+    pub keep_alive: bool,
+    pub method: String,
+    pub path: String,
+    pub version: String,
+    pub raw_headers: Vec[u8],
+    pub headers: Vec[HttpHeaderSpan],
+    pub body: Vec[u8],
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct HttpResponseOwned {
+    pub status: i32,
+    pub reason: String,
+    pub content_type: String,
+    pub chunked: bool,
+    pub raw_headers: Vec[u8],
+    pub headers: Vec[HttpHeaderSpan],
+    pub body: Vec[u8],
+}
+
+pub pea fn http_header_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        var ca = a[i]
+        var cb = b[i]
+        if ca >= b'A' and ca <= b'Z' { ca = ca + 32 }
+        if cb >= b'A' and cb <= b'Z' { cb = cb + 32 }
+        if ca != cb { return false }
+        i += 1
+    }
+    return true
+}
+
+pub pea fn http_contains_ci(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > hay.len { return false }
+    var i: usize = 0
+    while i + needle.len <= hay.len {
+        if http_header_eq_ci(hay[i..(i + needle.len)], needle) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pea fn http_trim_ws(s: [u8]) -> [u8] {
+    var lo: usize = 0
+    var hi = s.len
+    while lo < hi and (s[lo] == b' ' or s[lo] == b'\t' or s[lo] == b'\r') {
+        lo += 1
+    }
+    while hi > lo and (s[hi - 1] == b' ' or s[hi - 1] == b'\t' or s[hi - 1] == b'\r') {
+        hi -= 1
+    }
+    return s[lo..hi]
+}
+
+fn http_find_header_span(raw: [u8], spans: [HttpHeaderSpan], name: [u8]) -> [u8] {
+    var i: usize = 0
+    while i < spans.len {
+        let sp = spans[i]
+        let nm = raw[sp.name_start..(sp.name_start + sp.name_len)]
+        if http_header_eq_ci(nm, name) {
+            return raw[sp.val_start..(sp.val_start + sp.val_len)]
+        }
+        i += 1
+    }
+    return raw[0..0]
+}
+
+impl HttpRequestOwned {
+    pub fn err(code: i32) -> HttpRequestOwned {
+        return Self {
+            ok: false,
+            status_err: code,
+            keep_alive: false,
+            method: String.new(),
+            path: String.new(),
+            version: String.new(),
+            raw_headers: Vec[u8].new(),
+            headers: Vec[HttpHeaderSpan].new(),
+            body: Vec[u8].new(),
+        }
+    }
+
+    pub fn header(self, name: [u8]) -> [u8] {
+        return http_find_header_span(self.raw_headers.as_slice(), self.headers.as_slice(), name)
+    }
+}
+
+impl HttpResponseOwned {
+    pub fn new(status: i32, reason: [u8], content_type: [u8], body: [u8]) -> HttpResponseOwned {
+        var bv = Vec[u8].with_cap(body.len)
+        var i: usize = 0
+        while i < body.len {
+            bv.push(body[i])
+            i += 1
+        }
+        return Self {
+            status: status,
+            reason: String.from_bytes(reason),
+            content_type: String.from_bytes(content_type),
+            chunked: false,
+            raw_headers: Vec[u8].new(),
+            headers: Vec[HttpHeaderSpan].new(),
+            body: bv,
+        }
+    }
+
+    pub fn new_chunked(status: i32, reason: [u8], content_type: [u8], body: [u8]) -> HttpResponseOwned {
+        var r = Self.new(status, reason, content_type, body)
+        r.chunked = true
+        return r
+    }
+
+    pub fn header(self, name: [u8]) -> [u8] {
+        return http_find_header_span(self.raw_headers.as_slice(), self.headers.as_slice(), name)
+    }
+}
+
+fn http_push_bytes(out: inout Vec[u8], s: [u8]) {
+    var i: usize = 0
+    while i < s.len {
+        out.push(s[i])
+        i += 1
+    }
+}
+
+fn http_push_u64_dec(out: inout Vec[u8], v: u64) {
+    if v == 0 {
+        out.push(b'0')
+        return
+    }
+    var tmp: [u8; 24] = [0; 24]
+    var n: usize = 0
+    var cur = v
+    while cur > 0 {
+        tmp[n] = b'0' + u8(cur % 10)
+        n += 1
+        cur = cur / 10
+    }
+    while n > 0 {
+        n -= 1
+        out.push(tmp[n])
+    }
+}
+
+fn http_push_u64_hex(out: inout Vec[u8], v: u64) {
+    if v == 0 {
+        out.push(b'0')
+        return
+    }
+    let hex = "0123456789abcdef"
+    var tmp: [u8; 16] = [0; 16]
+    var n: usize = 0
+    var cur = v
+    while cur > 0 {
+        tmp[n] = hex[usize(cur & 15)]
+        n += 1
+        cur = cur >> 4
+    }
+    while n > 0 {
+        n -= 1
+        out.push(tmp[n])
+    }
+}
+
+pea fn http_hex_digit(ch: u8) -> i32 {
+    if ch >= b'0' and ch <= b'9' { return i32(ch - b'0') }
+    if ch >= b'a' and ch <= b'f' { return 10 + i32(ch - b'a') }
+    if ch >= b'A' and ch <= b'F' { return 10 + i32(ch - b'A') }
+    return -1
+}
+
+pea fn http_parse_u64_dec(s: [u8], out: inout u64) -> bool {
+    let t = http_trim_ws(s)
+    if t.len == 0 { return false }
+    var v: u64 = 0
+    var i: usize = 0
+    while i < t.len {
+        let ch = t[i]
+        if ch < b'0' or ch > b'9' { return false }
+        let d = u64(ch - b'0')
+        if v > (0x7FFFFFFFFFFFFFFF - d) / 10 { return false }
+        v = v * 10 + d
+        i += 1
+    }
+    out = v
+    return true
+}
+
+pub fn http_encode_chunked(data: [u8]) -> Vec[u8] {
+    var out = Vec[u8].with_cap(data.len + 32)
+    let chunk_sz: usize = 4096
+    var off: usize = 0
+    while off < data.len {
+        var take = data.len - off
+        if take > chunk_sz { take = chunk_sz }
+        http_push_u64_hex(inout out, u64(take))
+        http_push_bytes(inout out, "\r\n")
+        http_push_bytes(inout out, data[off..(off + take)])
+        http_push_bytes(inout out, "\r\n")
+        off += take
+    }
+    http_push_bytes(inout out, "0\r\n\r\n")
+    return out
+}
+
+// Returns 0=ok, 1=need more bytes, 400=malformed chunk, 413=exceeds max_bytes.
+pub fn http_decode_chunked(raw: [u8], max_bytes: usize, out: inout Vec[u8], out_consumed: inout usize) -> i32 {
+    out.clear()
+    var pos: usize = 0
+    while true {
+        var line_end = http_find_byte(raw, pos, b'\n')
+        if line_end < 0 { return 1 }
+        var sz_end = usize(line_end)
+        if sz_end > pos and raw[sz_end - 1] == b'\r' { sz_end -= 1 }
+        let semi = http_find_byte(raw[pos..sz_end], 0, b';')
+        var hex_end = sz_end
+        if semi >= 0 { hex_end = pos + usize(semi) }
+        let sz_s = http_trim_ws(raw[pos..hex_end])
+        if sz_s.len == 0 { return 400 }
+        var csz: usize = 0
+        var hi: usize = 0
+        while hi < sz_s.len {
+            let d = http_hex_digit(sz_s[hi])
+            if d < 0 { return 400 }
+            if csz > (0x7FFFFFFFFFFFFFFF - usize(d)) / 16 { return 413 }
+            csz = csz * 16 + usize(d)
+            hi += 1
+        }
+        pos = usize(line_end) + 1
+        if csz == 0 {
+            // Require terminating CRLF (allowing optional trailers terminated by CRLFCRLF).
+            if pos + 2 <= raw.len and raw[pos] == b'\r' and raw[pos + 1] == b'\n' {
+                out_consumed = pos + 2
+                return 0
+            }
+            var tr = pos
+            while tr + 3 < raw.len {
+                if raw[tr] == b'\r' and raw[tr + 1] == b'\n' and raw[tr + 2] == b'\r' and raw[tr + 3] == b'\n' {
+                    out_consumed = tr + 4
+                    return 0
+                }
+                tr += 1
+            }
+            return 1
+        }
+        if out.len() + csz > max_bytes { return 413 }
+        if pos + csz + 2 > raw.len { return 1 }
+        http_push_bytes(inout out, raw[pos..(pos + csz)])
+        pos += csz
+        if raw[pos] != b'\r' or raw[pos + 1] != b'\n' { return 400 }
+        pos += 2
+    }
+    return 1
+}
+
+pub fn http_format_response_ex(
+    status: i32,
+    reason: [u8],
+    content_type: [u8],
+    body: [u8],
+    keep_alive: bool,
+    chunked: bool,
+) -> Vec[u8] {
+    var out = Vec[u8].with_cap(body.len + 160)
+    http_push_bytes(inout out, "HTTP/1.1 ")
+    http_push_u64_dec(inout out, u64(status))
+    out.push(b' ')
+    http_push_bytes(inout out, reason)
+    http_push_bytes(inout out, "\r\nContent-Type: ")
+    http_push_bytes(inout out, content_type)
+    if chunked {
+        http_push_bytes(inout out, "\r\nTransfer-Encoding: chunked")
+    } else {
+        http_push_bytes(inout out, "\r\nContent-Length: ")
+        http_push_u64_dec(inout out, u64(body.len))
+    }
+    if keep_alive {
+        http_push_bytes(inout out, "\r\nConnection: keep-alive\r\n\r\n")
+    } else {
+        http_push_bytes(inout out, "\r\nConnection: close\r\n\r\n")
+    }
+    if chunked {
+        let enc = http_encode_chunked(body)
+        http_push_bytes(inout out, enc.as_slice())
+    } else {
+        http_push_bytes(inout out, body)
+    }
+    return out
+}
+
+fn http_find_hdr_end(s: [u8]) -> isize {
+    if s.len < 4 { return -1 }
+    var i: usize = 0
+    while i + 3 < s.len {
+        if s[i] == b'\r' and s[i + 1] == b'\n' and s[i + 2] == b'\r' and s[i + 3] == b'\n' {
+            return isize(i)
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn http_consume_front(buf: inout Vec[u8], n: usize) {
+    if n == 0 { return }
+    let cur = buf.len()
+    if n >= cur {
+        buf.clear()
+        return
+    }
+    let rem = cur - n
+    var i: usize = 0
+    while i < rem {
+        let v = buf[n + i]
+        buf.set(i, v)
+        i += 1
+    }
+    while buf.len() > rem {
+        let _d = buf.pop()
+    }
+}
+
+fn http_recv_more(fd: i64, buf: inout Vec[u8], deadline_ns: u64) -> i64 {
+    let now = os_monotonic_ns()
+    if deadline_ns > 0 and now >= deadline_ns {
+        return -2
+    }
+    if deadline_ns > 0 {
+        var rem_ms = (deadline_ns - now) / 1000000
+        if rem_ms == 0 { rem_ms = 1 }
+        let _ok = tcp_set_read_timeout_ms(fd, rem_ms)
+    }
+    var tmp: [u8; 4096] = [0; 4096]
+    let n = unsafe { tcp_read_fd(fd, (&tmp[0]) as *mut u8, 4096) }
+    if n > 0 {
+        var i: usize = 0
+        while i < usize(n) {
+            buf.push(tmp[i])
+            i += 1
+        }
+    }
+    return n
+}
+
+fn http_parse_headers_block(
+    hdr_bytes: [u8],
+    start: usize,
+    max_headers: usize,
+    out_raw: inout Vec[u8],
+    out_spans: inout Vec[HttpHeaderSpan],
+) -> bool {
+    out_raw.clear()
+    out_spans.clear()
+    http_push_bytes(inout out_raw, hdr_bytes)
+    var pos = start
+    while pos < hdr_bytes.len {
+        let le = http_find_byte(hdr_bytes, pos, b'\n')
+        var end = hdr_bytes.len
+        if le >= 0 { end = usize(le) }
+        var line_end = end
+        if line_end > pos and hdr_bytes[line_end - 1] == b'\r' { line_end -= 1 }
+        if line_end == pos { break }
+        if out_spans.len() >= max_headers { return false }
+        let colon = http_find_byte(hdr_bytes[pos..line_end], 0, b':')
+        if colon <= 0 { return false }
+        let nm_end = pos + usize(colon)
+        var vs = nm_end + 1
+        var ve = line_end
+        while vs < ve and (hdr_bytes[vs] == b' ' or hdr_bytes[vs] == b'\t') { vs += 1 }
+        while ve > vs and (hdr_bytes[ve - 1] == b' ' or hdr_bytes[ve - 1] == b'\t') { ve -= 1 }
+        out_spans.push(HttpHeaderSpan {
+            name_start: pos,
+            name_len: nm_end - pos,
+            val_start: vs,
+            val_len: ve - vs,
+        })
+        if le < 0 { break }
+        pos = usize(le) + 1
+    }
+    return true
+}
+
+pub fn http_read_request_from_fd(
+    fd: i64,
+    leftover: inout Vec[u8],
+    max_header_bytes: usize,
+    max_body_bytes: usize,
+    max_headers: usize,
+    deadline_ns: u64,
+) -> HttpRequestOwned {
+    // 1. Read until "\r\n\r\n" or header size limit exceeded.
+    var hdr_end: isize = -1
+    while true {
+        hdr_end = http_find_hdr_end(leftover.as_slice())
+        if hdr_end >= 0 {
+            if usize(hdr_end) + 4 > max_header_bytes {
+                return HttpRequestOwned.err(431)
+            }
+            break
+        }
+        if leftover.len() > max_header_bytes {
+            return HttpRequestOwned.err(431)
+        }
+        let n = http_recv_more(fd, inout leftover, deadline_ns)
+        if n <= 0 {
+            return HttpRequestOwned.err(-1)
+        }
+    }
+
+    let hdr_bytes_len = usize(hdr_end)
+    var raw_hdrs = Vec[u8].with_cap(hdr_bytes_len)
+    var spans = Vec[HttpHeaderSpan].with_cap(16)
+    var method_s = String.new()
+    var path_s = String.new()
+    var ver_s = String.new()
+    var hdr_ok = true
+    var req_ok = true
+    {
+        let hs = leftover.as_slice()[0..hdr_bytes_len]
+        let le0 = http_find_byte(hs, 0, b'\n')
+        var l0_end = hs.len
+        if le0 >= 0 { l0_end = usize(le0) }
+        var rl_end = l0_end
+        if rl_end > 0 and hs[rl_end - 1] == b'\r' { rl_end -= 1 }
+        let sp1 = http_find_byte(hs[0..rl_end], 0, b' ')
+        if sp1 <= 0 {
+            req_ok = false
+        } else {
+            let sp2 = http_find_byte(hs[0..rl_end], usize(sp1) + 1, b' ')
+            if sp2 <= sp1 + 1 {
+                req_ok = false
+            } else {
+                method_s = String.from_bytes(hs[0..usize(sp1)])
+                path_s = String.from_bytes(hs[(usize(sp1) + 1)..usize(sp2)])
+                ver_s = String.from_bytes(hs[(usize(sp2) + 1)..rl_end])
+                if not str_eq(ver_s.as_bytes(), "HTTP/1.1") and not str_eq(ver_s.as_bytes(), "HTTP/1.0") {
+                    req_ok = false
+                }
+                if le0 >= 0 {
+                    hdr_ok = http_parse_headers_block(hs, usize(le0) + 1, max_headers, inout raw_hdrs, inout spans)
+                }
+            }
+        }
+    }
+    if not req_ok or not hdr_ok {
+        http_consume_front(inout leftover, hdr_bytes_len + 4)
+        return HttpRequestOwned.err(400)
+    }
+
+    // Consume headers + "\r\n\r\n" so leftover starts at body byte 0.
+    http_consume_front(inout leftover, hdr_bytes_len + 4)
+
+    let conn_val = http_find_header_span(raw_hdrs.as_slice(), spans.as_slice(), "connection")
+    var keep_alive = str_eq(ver_s.as_bytes(), "HTTP/1.1")
+    if http_contains_ci(conn_val, "close") {
+        keep_alive = false
+    } else if http_contains_ci(conn_val, "keep-alive") {
+        keep_alive = true
+    }
+
+    let te_val = http_find_header_span(raw_hdrs.as_slice(), spans.as_slice(), "transfer-encoding")
+    let is_chunked = http_contains_ci(te_val, "chunked")
+    var body = Vec[u8].new()
+    if is_chunked {
+        var consumed: usize = 0
+        while true {
+            let st = http_decode_chunked(leftover.as_slice(), max_body_bytes, inout body, inout consumed)
+            if st == 0 {
+                http_consume_front(inout leftover, consumed)
+                break
+            }
+            if st != 1 {
+                return HttpRequestOwned.err(st)
+            }
+            let n = http_recv_more(fd, inout leftover, deadline_ns)
+            if n <= 0 {
+                return HttpRequestOwned.err(400)
+            }
+        }
+    } else {
+        let cl_val = http_find_header_span(raw_hdrs.as_slice(), spans.as_slice(), "content-length")
+        if cl_val.len > 0 {
+            var clen: u64 = 0
+            if not http_parse_u64_dec(cl_val, inout clen) {
+                return HttpRequestOwned.err(400)
+            }
+            if clen > u64(max_body_bytes) {
+                return HttpRequestOwned.err(413)
+            }
+            let need = usize(clen)
+            while leftover.len() < need {
+                let n = http_recv_more(fd, inout leftover, deadline_ns)
+                if n <= 0 {
+                    return HttpRequestOwned.err(400)
+                }
+            }
+            if need > 0 {
+                http_push_bytes(inout body, leftover.as_slice()[0..need])
+                http_consume_front(inout leftover, need)
+            }
+        }
+    }
+
+    return HttpRequestOwned {
+        ok: true,
+        status_err: 0,
+        keep_alive: keep_alive,
+        method: method_s,
+        path: path_s,
+        version: ver_s,
+        raw_headers: raw_hdrs,
+        headers: spans,
+        body: body,
+    }
+}
+
+pub fn http_read_response_from_fd(
+    fd: i64,
+    leftover: inout Vec[u8],
+    max_header_bytes: usize,
+    max_body_bytes: usize,
+    max_headers: usize,
+    deadline_ns: u64,
+    out_keep_alive: inout bool,
+) -> Option[HttpResponseOwned] {
+    var result: Option[HttpResponseOwned] = None
+    var hdr_end: isize = -1
+    var got_hdr = true
+    while true {
+        hdr_end = http_find_hdr_end(leftover.as_slice())
+        if hdr_end >= 0 {
+            if usize(hdr_end) + 4 > max_header_bytes { got_hdr = false }
+            break
+        }
+        if leftover.len() > max_header_bytes {
+            got_hdr = false
+            break
+        }
+        let n = http_recv_more(fd, inout leftover, deadline_ns)
+        if n <= 0 {
+            got_hdr = false
+            break
+        }
+    }
+    if got_hdr {
+        let hdr_bytes_len = usize(hdr_end)
+        var raw_hdrs = Vec[u8].with_cap(hdr_bytes_len)
+        var spans = Vec[HttpHeaderSpan].with_cap(16)
+        var status: i32 = 0
+        var reason_s = String.new()
+        var ok_line = false
+        var hdr_ok = true
+        {
+            let hs = leftover.as_slice()[0..hdr_bytes_len]
+            let le0 = http_find_byte(hs, 0, b'\n')
+            var l0_end = hs.len
+            if le0 >= 0 { l0_end = usize(le0) }
+            var rl_end = l0_end
+            if rl_end > 0 and hs[rl_end - 1] == b'\r' { rl_end -= 1 }
+            let sp1 = http_find_byte(hs[0..rl_end], 0, b' ')
+            if sp1 > 0 {
+                let sp2 = http_find_byte(hs[0..rl_end], usize(sp1) + 1, b' ')
+                var code_end = rl_end
+                if sp2 > sp1 { code_end = usize(sp2) }
+                var code_u: u64 = 0
+                if http_parse_u64_dec(hs[(usize(sp1) + 1)..code_end], inout code_u) {
+                    status = i32(code_u)
+                    if sp2 > sp1 and usize(sp2) + 1 <= rl_end {
+                        reason_s = String.from_bytes(hs[(usize(sp2) + 1)..rl_end])
+                    }
+                    ok_line = true
+                    if le0 >= 0 {
+                        hdr_ok = http_parse_headers_block(hs, usize(le0) + 1, max_headers, inout raw_hdrs, inout spans)
+                    }
+                }
+            }
+        }
+        http_consume_front(inout leftover, hdr_bytes_len + 4)
+        if ok_line and hdr_ok {
+            let conn_val = http_find_header_span(raw_hdrs.as_slice(), spans.as_slice(), "connection")
+            if http_contains_ci(conn_val, "close") {
+                out_keep_alive = false
+            }
+            let ct_val = http_find_header_span(raw_hdrs.as_slice(), spans.as_slice(), "content-type")
+            let ct_s = String.from_bytes(ct_val)
+            let te_val = http_find_header_span(raw_hdrs.as_slice(), spans.as_slice(), "transfer-encoding")
+            let is_chunked = http_contains_ci(te_val, "chunked")
+            var body = Vec[u8].new()
+            var body_ok = true
+            if is_chunked {
+                var consumed: usize = 0
+                while true {
+                    let st = http_decode_chunked(leftover.as_slice(), max_body_bytes, inout body, inout consumed)
+                    if st == 0 {
+                        http_consume_front(inout leftover, consumed)
+                        break
+                    }
+                    if st != 1 {
+                        body_ok = false
+                        break
+                    }
+                    let n = http_recv_more(fd, inout leftover, deadline_ns)
+                    if n <= 0 {
+                        body_ok = false
+                        break
+                    }
+                }
+            } else {
+                let cl_val = http_find_header_span(raw_hdrs.as_slice(), spans.as_slice(), "content-length")
+                if cl_val.len > 0 {
+                    var clen: u64 = 0
+                    if not http_parse_u64_dec(cl_val, inout clen) or clen > u64(max_body_bytes) {
+                        body_ok = false
+                    } else {
+                        let need = usize(clen)
+                        while leftover.len() < need {
+                            let n = http_recv_more(fd, inout leftover, deadline_ns)
+                            if n <= 0 {
+                                body_ok = false
+                                break
+                            }
+                        }
+                        if body_ok and need > 0 {
+                            http_push_bytes(inout body, leftover.as_slice()[0..need])
+                            http_consume_front(inout leftover, need)
+                        }
+                    }
+                } else if not out_keep_alive {
+                    while body.len() + leftover.len() <= max_body_bytes {
+                        let n = http_recv_more(fd, inout leftover, deadline_ns)
+                        if n <= 0 { break }
+                    }
+                    if leftover.len() <= max_body_bytes {
+                        http_push_bytes(inout body, leftover.as_slice())
+                        leftover.clear()
+                    } else {
+                        body_ok = false
+                    }
+                }
+            }
+            if body_ok {
+                result = Some(HttpResponseOwned {
+                    status: status,
+                    reason: reason_s,
+                    content_type: ct_s,
+                    chunked: is_chunked,
+                    raw_headers: raw_hdrs,
+                    headers: spans,
+                    body: body,
+                })
+            }
+        }
+    }
+    return result
 }

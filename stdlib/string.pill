@@ -1,0 +1,522 @@
+// stdlib/string.pill — Owned UTF-8 String, RFC 3629 checks, fast substring search, and iterators
+// Cross-platform (Windows & Linux); zero global state; pure slice functions are marked `pea fn`.
+
+import std.core.alloc { * }
+import std.core.fmt { * }
+import std.core.os { * }
+
+fn s_raw_copy(dst: *mut u8, src: *u8, n: usize) {
+    // SAFETY: caller guarantees `dst` and `src` are non-overlapping and valid for `n` bytes.
+    unsafe {
+        var i: usize = 0
+        while i < n {
+            dst[i] = src[i]
+            i += 1
+        }
+    }
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct String {
+    priv ptr: *mut u8,
+    priv len: usize,
+    priv cap: usize,
+}
+
+impl String {
+    pub fn new() -> String {
+        return String {
+            ptr: unsafe { 0 as *mut u8 },
+            len: 0,
+            cap: 0,
+        }
+    }
+
+    pub fn with_cap(cap: usize) -> String {
+        if cap == 0 {
+            return String.new()
+        }
+        if cap > 0x7FFFFFFFFFFFFFFF {
+            os_panic("panic: String allocation size overflow\n")
+        }
+        let p = pill_alloc_zeroed(cap, 1)
+        if (p as usize) == 0 {
+            os_panic("panic: String out of memory\n")
+        }
+        return String { ptr: p, len: 0, cap: cap }
+    }
+
+    pub fn from_bytes(s: [u8]) -> String {
+        if s.len == 0 {
+            return String.new()
+        }
+        var out = String.with_cap(s.len)
+        out.push_str(s)
+        return out
+    }
+
+    pub fn len(self) -> usize { return self.len }
+    pub fn cap(self) -> usize { return self.cap }
+    pub fn is_empty(self) -> bool { return self.len == 0 }
+
+    pub fn as_bytes(self) -> [u8] {
+        // SAFETY: `self.ptr` backs `self.len <= self.cap` initialized bytes while `self` is borrowed.
+        return unsafe { make_slice(self.ptr, self.len) }
+    }
+
+    pub fn reserve(inout self, extra: usize) {
+        let cur_len = self.len
+        let cur_cap = self.cap
+        if extra > 0x7FFFFFFFFFFFFFFF - cur_len {
+            os_panic("panic: String capacity overflow\n")
+        }
+        let needed = cur_len + extra
+        if needed <= cur_cap { return }
+        var ncap = cur_cap * 2
+        if ncap < 16 { ncap = 16 }
+        if ncap < needed { ncap = needed }
+        if ncap > 0x7FFFFFFFFFFFFFFF {
+            os_panic("panic: String allocation size overflow\n")
+        }
+        // SAFETY: allocates `ncap` bytes, copies `cur_len`, and frees previous buffer.
+        unsafe {
+            let np = pill_alloc_zeroed(ncap, 1)
+            if (np as usize) == 0 {
+                os_panic("panic: String out of memory\n")
+            }
+            if cur_len > 0 and (self.ptr as usize) != 0 {
+                s_raw_copy(np, self.ptr as *u8, cur_len)
+            }
+            if (self.ptr as usize) != 0 and cur_cap > 0 {
+                pill_alloc_free(self.ptr, cur_cap, 1)
+            }
+            self.ptr = np
+        }
+        self.cap = ncap
+    }
+
+    pub fn push_byte(inout self, b: u8) {
+        if self.len >= self.cap {
+            self.reserve(1)
+        }
+        let pos = self.len
+        // SAFETY: `reserve(1)` ensures `pos < self.cap`.
+        unsafe { self.ptr[pos] = b }
+        self.len = pos + 1
+    }
+
+    pub fn push_str(inout self, s: [u8]) {
+        if s.len == 0 { return }
+        self.reserve(s.len)
+        let pos = self.len
+        // SAFETY: `reserve(s.len)` ensures `pos + s.len <= self.cap`.
+        unsafe {
+            let dst = ((self.ptr as usize) + pos) as *mut u8
+            s_raw_copy(dst, s.ptr, s.len)
+        }
+        self.len = pos + s.len
+    }
+
+    pub fn clear(inout self) {
+        self.len = 0
+    }
+}
+
+impl Eq for String {
+    fn eq(self: let Self, other: let Self) -> bool {
+        let a = self.as_bytes()
+        let b = other.as_bytes()
+        if a.len != b.len { return false }
+        var i: usize = 0
+        while i < a.len {
+            if a[i] != b[i] { return false }
+            i += 1
+        }
+        return true
+    }
+}
+
+impl Ord for String {
+    fn cmp(self: let Self, other: let Self) -> i32 {
+        let a = self.as_bytes()
+        let b = other.as_bytes()
+        var n = a.len
+        if b.len < n { n = b.len }
+        var i: usize = 0
+        while i < n {
+            if a[i] < b[i] { return -1 }
+            if a[i] > b[i] { return 1 }
+            i += 1
+        }
+        if a.len < b.len { return -1 }
+        if a.len > b.len { return 1 }
+        return 0
+    }
+}
+
+impl Hash for String {
+    fn hash(self: let Self) -> u64 {
+        let s = self.as_bytes()
+        var h: u64 = 14695981039346656037
+        var i: usize = 0
+        while i < s.len {
+            h = (h ^ u64(s[i])) * 1099511628211
+            i += 1
+        }
+        return h
+    }
+}
+
+impl Show for String {
+    fn show(self: let Self, out: inout FmtBuf) {
+        fmt_str(inout out, self.as_bytes())
+    }
+}
+
+impl Clone for String {
+    fn clone(self: let Self) -> Self {
+        return String.from_bytes(self.as_bytes())
+    }
+}
+
+impl Drop for String {
+    fn drop(sink self) {
+        if (self.ptr as usize) != 0 and self.cap > 0 {
+            // SAFETY: `self.ptr` was allocated with `(self.cap, 1)`; `sink` prevents double-free.
+            unsafe { pill_alloc_free(self.ptr, self.cap, 1) }
+        }
+    }
+}
+
+// Strict RFC 3629 UTF-8 validation (rejects overlong encodings, UTF-16 surrogates, and > U+10FFFF).
+pub pea fn utf8_valid(s: [u8]) -> bool {
+    var i: usize = 0
+    while i < s.len {
+        let b0 = s[i]
+        if b0 <= 0x7F {
+            i += 1
+            continue
+        }
+        if b0 >= 0xC2 and b0 <= 0xDF {
+            if i + 1 >= s.len { return false }
+            let b1 = s[i + 1]
+            if (b1 & 0xC0) != 0x80 { return false }
+            i += 2
+            continue
+        }
+        if b0 >= 0xE0 and b0 <= 0xEF {
+            if i + 2 >= s.len { return false }
+            let b1 = s[i + 1]
+            let b2 = s[i + 2]
+            if (b2 & 0xC0) != 0x80 { return false }
+            if b0 == 0xE0 {
+                if b1 < 0xA0 or b1 > 0xBF { return false }
+            } else if b0 == 0xED {
+                if b1 < 0x80 or b1 > 0x9F { return false }
+            } else {
+                if (b1 & 0xC0) != 0x80 { return false }
+            }
+            i += 3
+            continue
+        }
+        if b0 >= 0xF0 and b0 <= 0xF4 {
+            if i + 3 >= s.len { return false }
+            let b1 = s[i + 1]
+            let b2 = s[i + 2]
+            let b3 = s[i + 3]
+            if (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80 { return false }
+            if b0 == 0xF0 {
+                if b1 < 0x90 or b1 > 0xBF { return false }
+            } else if b0 == 0xF4 {
+                if b1 < 0x80 or b1 > 0x8F { return false }
+            } else {
+                if (b1 & 0xC0) != 0x80 { return false }
+            }
+            i += 4
+            continue
+        }
+        return false
+    }
+    return true
+}
+
+// Counts Unicode scalar lead bytes (for valid UTF-8, exact codepoint count).
+pub pea fn utf8_char_count(s: [u8]) -> usize {
+    var count: usize = 0
+    var i: usize = 0
+    while i < s.len {
+        if (s[i] & 0xC0) != 0x80 {
+            count += 1
+        }
+        i += 1
+    }
+    return count
+}
+
+// Fast substring search (Boyer-Moore-Horspool bad-character skip table).
+pub pea fn str_find(haystack: [u8], needle: [u8]) -> isize {
+    let nlen = needle.len
+    let hlen = haystack.len
+    if nlen == 0 { return 0 }
+    if nlen > hlen { return -1 }
+    if nlen == 1 {
+        let target = needle[0]
+        var i: usize = 0
+        while i < hlen {
+            if haystack[i] == target { return isize(i) }
+            i += 1
+        }
+        return -1
+    }
+    let last = nlen - 1
+    var skip: [usize; 256] = [nlen; 256]
+    var k: usize = 0
+    while k < last {
+        skip[usize(needle[k])] = last - k
+        k += 1
+    }
+    let first_b = needle[0]
+    let last_b = needle[last]
+    let limit = hlen - nlen
+    var i: usize = 0
+    while i <= limit {
+        let end_b = haystack[i + last]
+        if end_b == last_b and haystack[i] == first_b {
+            var j: usize = 1
+            var matched = true
+            while j < last {
+                if haystack[i + j] != needle[j] {
+                    matched = false
+                    break
+                }
+                j += 1
+            }
+            if matched { return isize(i) }
+        }
+        i += skip[usize(end_b)]
+    }
+    return -1
+}
+
+pub pea fn str_rfind(haystack: [u8], needle: [u8]) -> isize {
+    let nlen = needle.len
+    let hlen = haystack.len
+    if nlen == 0 { return isize(hlen) }
+    if nlen > hlen { return -1 }
+    var i = hlen - nlen
+    while true {
+        var matched = true
+        var j: usize = 0
+        while j < nlen {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched { return isize(i) }
+        if i == 0 { break }
+        i -= 1
+    }
+    return -1
+}
+
+pub pea fn str_contains(s: [u8], sub: [u8]) -> bool {
+    return str_find(s, sub) >= 0
+}
+
+pub pea fn str_starts_with(s: [u8], prefix: [u8]) -> bool {
+    if prefix.len > s.len { return false }
+    var i: usize = 0
+    while i < prefix.len {
+        if s[i] != prefix[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+pub pea fn str_ends_with(s: [u8], suffix: [u8]) -> bool {
+    if suffix.len > s.len { return false }
+    let off = s.len - suffix.len
+    var i: usize = 0
+    while i < suffix.len {
+        if s[off + i] != suffix[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+pea fn s_is_ascii_space(b: u8) -> bool {
+    return b == b' ' or b == b'\t' or b == b'\r' or b == b'\n'
+}
+
+pub pea fn str_trim_start(s: [u8]) -> [u8] {
+    var lo: usize = 0
+    while lo < s.len and s_is_ascii_space(s[lo]) {
+        lo += 1
+    }
+    return s[lo..s.len]
+}
+
+pub pea fn str_trim_end(s: [u8]) -> [u8] {
+    var hi = s.len
+    while hi > 0 and s_is_ascii_space(s[hi - 1]) {
+        hi -= 1
+    }
+    return s[0..hi]
+}
+
+pub pea fn str_trim(s: [u8]) -> [u8] {
+    return str_trim_end(str_trim_start(s))
+}
+
+pub fn str_replace(s: [u8], old: [u8], new_s: [u8]) -> String {
+    var out = String.with_cap(s.len)
+    if old.len == 0 {
+        out.push_str(s)
+    } else {
+        var pos: usize = 0
+        while pos <= s.len {
+            let rem = s[pos..s.len]
+            let found = str_find(rem, old)
+            if found < 0 {
+                out.push_str(rem)
+                break
+            }
+            let fi = usize(found)
+            if fi > 0 {
+                out.push_str(rem[0..fi])
+            }
+            out.push_str(new_s)
+            pos = pos + fi + old.len
+        }
+    }
+    return out
+}
+
+pub fn str_join(parts: [[u8]], sep: [u8]) -> String {
+    var total: usize = 0
+    var i: usize = 0
+    while i < parts.len {
+        if i > 0 { total += sep.len }
+        total += parts[i].len
+        i += 1
+    }
+    var out = String.with_cap(total)
+    i = 0
+    while i < parts.len {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(parts[i])
+        i += 1
+    }
+    return out
+}
+
+pub fn str_to_lower(s: [u8]) -> String {
+    var out = String.with_cap(s.len)
+    var i: usize = 0
+    while i < s.len {
+        let b = s[i]
+        if b >= b'A' and b <= b'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    return out
+}
+
+pub fn str_to_upper(s: [u8]) -> String {
+    var out = String.with_cap(s.len)
+    var i: usize = 0
+    while i < s.len {
+        let b = s[i]
+        if b >= b'a' and b <= b'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    return out
+}
+
+pub struct SplitIter {
+    priv s: [u8],
+    priv sep: [u8],
+    priv pos: usize,
+    priv done: bool,
+}
+
+pub pea fn str_split(s: [u8], sep: [u8]) -> SplitIter {
+    return SplitIter { s: s, sep: sep, pos: 0, done: false }
+}
+
+impl Iter for SplitIter {
+    fn next(inout self) -> Option[[u8]] {
+        if self.done {
+            return None
+        }
+        let slen = self.s.len
+        let pos = self.pos
+        let seplen = self.sep.len
+        var lo = pos
+        var hi = slen
+        var found_end = false
+        if seplen == 0 {
+            if pos >= slen {
+                self.done = true
+                return None
+            }
+            hi = pos + 1
+            self.pos = pos + 1
+        } else {
+            let found = str_find(self.s[pos..slen], self.sep)
+            if found < 0 {
+                found_end = true
+            } else {
+                hi = pos + usize(found)
+            }
+            if found_end {
+                self.done = true
+            } else {
+                self.pos = hi + seplen
+            }
+        }
+        return Some(self.s[lo..hi])
+    }
+}
+
+pub struct LinesIter {
+    priv s: [u8],
+    priv pos: usize,
+}
+
+pub pea fn str_lines(s: [u8]) -> LinesIter {
+    return LinesIter { s: s, pos: 0 }
+}
+
+impl Iter for LinesIter {
+    fn next(inout self) -> Option[[u8]] {
+        if self.pos >= self.s.len {
+            return None
+        }
+        let start = self.pos
+        var i = start
+        while i < self.s.len and self.s[i] != b'\n' {
+            i += 1
+        }
+        var end = i
+        if end > start and self.s[end - 1] == b'\r' {
+            end -= 1
+        }
+        if i < self.s.len {
+            self.pos = i + 1
+        } else {
+            self.pos = self.s.len
+        }
+        return Some(self.s[start..end])
+    }
+}

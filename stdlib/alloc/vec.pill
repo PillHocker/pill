@@ -1,7 +1,7 @@
 // stdlib/alloc/vec.pill — Growable contiguous vectors (VecI64, VecI32)
 // Zero GC; private backing fields, checked indexing, and overflow-safe capacity growth.
 
-import std.core.alloc
+import std.core.alloc { * }
 
 extern "C" fn GetStdHandle(nStdHandle: i32) -> i64
 extern "C" fn WriteFile(hFile: i64, lpBuffer: *u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *mut u32, lpOverlapped: *mut u8) -> i32

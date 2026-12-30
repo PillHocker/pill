@@ -1,0 +1,243 @@
+// stdlib/vec.pill — Cross-platform generic growable vector `Vec[T]`
+// Private backing fields, checked indexing, overflow-safe growth, and RAII element Drop.
+// Note: `get(i)` and `v[i]` return by value (safe for copyable `T`); for owned types like
+// `String`, use `pop()`, `swap_remove()`, `set()`, or borrow via `as_slice()`.
+
+import std.core.alloc { * }
+import std.core.os { * }
+
+fn vec_raw_copy(dst: *mut u8, src: *u8, n: usize) {
+    // SAFETY: caller guarantees `dst` and `src` are non-overlapping and valid for `n` bytes.
+    unsafe {
+        var i: usize = 0
+        while i < n {
+            dst[i] = src[i]
+            i += 1
+        }
+    }
+}
+
+fn vec_drop_at[T](p: *mut T, idx: usize) {
+    // SAFETY: caller guarantees `p[idx]` is initialized and will not be dropped again.
+    unsafe {
+        let addr = p as usize
+        let q = addr as *mut T
+        let _d: T = q[idx]
+    }
+}
+
+fn vec_take_at[T](p: *mut T, idx: usize) -> T {
+    // SAFETY: caller transfers ownership of initialized slot `p[idx]` out of backing storage.
+    unsafe {
+        let addr = p as usize
+        let q = addr as *mut T
+        return q[idx]
+    }
+}
+
+fn vec_write_at[T](p: *mut T, idx: usize, val: sink T) {
+    // SAFETY: caller guarantees `idx < cap` and any previous value at `p[idx]` was already dropped/moved.
+    unsafe {
+        p[idx] = val
+    }
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct Vec[T] {
+    priv ptr: *mut T,
+    priv len: usize,
+    priv cap: usize,
+}
+
+impl[T] Vec[T] {
+    pub fn new() -> Vec[T] {
+        return Self {
+            ptr: unsafe { 0 as *mut T },
+            len: 0,
+            cap: 0,
+        }
+    }
+
+    pub fn with_cap(cap: usize) -> Vec[T] {
+        if cap == 0 {
+            return Self {
+                ptr: unsafe { 0 as *mut T },
+                len: 0,
+                cap: 0,
+            }
+        }
+        var esz = @size_of(T)
+        if esz == 0 { esz = 1 }
+        var eal = @align_of(T)
+        if eal == 0 { eal = 1 }
+        let max_elems = 0x7FFFFFFFFFFFFFFF / esz
+        if cap > max_elems {
+            os_panic("panic: Vec allocation size overflow\n")
+        }
+        let raw = pill_alloc_zeroed(cap * esz, eal)
+        if (raw as usize) == 0 {
+            os_panic("panic: Vec out of memory\n")
+        }
+        return Self {
+            ptr: unsafe { raw as *mut T },
+            len: 0,
+            cap: cap,
+        }
+    }
+
+    pub fn len(self) -> usize { return self.len }
+    pub fn cap(self) -> usize { return self.cap }
+    pub fn is_empty(self) -> bool { return self.len == 0 }
+
+    pub fn reserve(inout self, additional: usize) {
+        let cur_len = self.len
+        let cur_cap = self.cap
+        if additional > 0x7FFFFFFFFFFFFFFF - cur_len {
+            os_panic("panic: Vec capacity overflow\n")
+        }
+        let needed = cur_len + additional
+        if needed <= cur_cap { return }
+        var ncap = cur_cap * 2
+        if ncap < 8 { ncap = 8 }
+        if ncap < needed { ncap = needed }
+        var esz = @size_of(T)
+        if esz == 0 { esz = 1 }
+        var eal = @align_of(T)
+        if eal == 0 { eal = 1 }
+        let max_elems = 0x7FFFFFFFFFFFFFFF / esz
+        if ncap > max_elems {
+            os_panic("panic: Vec allocation size overflow\n")
+        }
+        // SAFETY: raw byte copy transfers elements without invoking Drop on moved values.
+        unsafe {
+            let np = pill_alloc_zeroed(ncap * esz, eal)
+            if (np as usize) == 0 {
+                os_panic("panic: Vec out of memory\n")
+            }
+            if cur_len > 0 and (self.ptr as usize) != 0 {
+                vec_raw_copy(np, self.ptr as *u8, cur_len * esz)
+            }
+            if (self.ptr as usize) != 0 and cur_cap > 0 {
+                pill_alloc_free(self.ptr as *mut u8, cur_cap * esz, eal)
+            }
+            self.ptr = np as *mut T
+        }
+        self.cap = ncap
+    }
+
+    pub fn push(inout self, val: sink T) {
+        if self.len >= self.cap {
+            self.reserve(1)
+        }
+        let idx = self.len
+        vec_write_at(self.ptr, idx, val)
+        self.len = idx + 1
+    }
+
+    pub fn pop(inout self) -> Option[T] {
+        if self.len == 0 {
+            return None
+        }
+        let nlen = self.len - 1
+        self.len = nlen
+        return Some(vec_take_at(self.ptr, nlen))
+    }
+
+    pub fn get(self, idx: usize) -> Option[T] {
+        if idx >= self.len {
+            return None
+        }
+        return Some(vec_take_at(self.ptr, idx))
+    }
+
+    pub fn set(inout self, idx: usize, val: sink T) {
+        if idx >= self.len {
+            os_panic("panic: Vec index out of bounds\n")
+        }
+        vec_drop_at(self.ptr, idx)
+        vec_write_at(self.ptr, idx, val)
+    }
+
+    pub fn swap_remove(inout self, idx: usize) -> T {
+        if idx >= self.len {
+            os_panic("panic: Vec index out of bounds\n")
+        }
+        var esz = @size_of(T)
+        if esz == 0 { esz = 1 }
+        let last = self.len - 1
+        let out: T = vec_take_at(self.ptr, idx)
+        if idx < last {
+            unsafe {
+                let dst = ((self.ptr as usize) + idx * esz) as *mut u8
+                let src = ((self.ptr as usize) + last * esz) as *u8
+                vec_raw_copy(dst, src, esz)
+            }
+        }
+        self.len = last
+        return out
+    }
+
+    pub fn clear(inout self) {
+        let cur_len = self.len
+        let p = self.ptr
+        var i: usize = 0
+        while i < cur_len {
+            vec_drop_at(p, i)
+            i += 1
+        }
+        self.len = 0
+    }
+
+    pub fn as_slice(self) -> [T] {
+        // SAFETY: `self.ptr` backs `self.len <= self.cap` initialized elements while `self` is borrowed.
+        return unsafe { make_slice(self.ptr, self.len) }
+    }
+}
+
+impl[T] Index for Vec[T] {
+    fn index(self, i: usize) -> T {
+        if i >= self.len {
+            os_panic("panic: Vec index out of bounds\n")
+        }
+        // SAFETY: bounds checked above.
+        return unsafe { self.ptr[i] }
+    }
+}
+
+impl[T] IndexMut for Vec[T] {
+    fn index_set(inout self, i: usize, v: T) {
+        if i >= self.len {
+            os_panic("panic: Vec index out of bounds\n")
+        }
+        // SAFETY: bounds checked above; binding `_old` drops replaced element.
+        let _old: T = unsafe { self.ptr[i] }
+        unsafe {
+            self.ptr[i] = v
+        }
+    }
+}
+
+impl[T] Drop for Vec[T] {
+    fn drop(sink self) {
+        var esz = @size_of(T)
+        if esz == 0 { esz = 1 }
+        var eal = @align_of(T)
+        if eal == 0 { eal = 1 }
+        let p = self.ptr
+        let cur_len = self.len
+        let cur_cap = self.cap
+        if (p as usize) != 0 {
+            var i: usize = 0
+            while i < cur_len {
+                vec_drop_at(p, i)
+                i += 1
+            }
+            if cur_cap > 0 {
+                unsafe {
+                    pill_alloc_free(p as *mut u8, cur_cap * esz, eal)
+                }
+            }
+        }
+    }
+}

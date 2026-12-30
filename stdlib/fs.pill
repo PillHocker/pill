@@ -1,0 +1,288 @@
+// stdlib/fs.pill — Cross-platform filesystem API (Windows x86-64 implementation)
+// Automatically swapped for stdlib/fs_linux.pill when building with --target=linux.
+// Note: uses Win32 ANSI (`*A`) APIs; non-ASCII Windows paths are not yet UTF-16 converted.
+
+import std.core.alloc { * }
+import std.string { String }
+import std.vec { Vec }
+
+extern "C" fn CreateFileA(
+    lpFileName: *u8,
+    dwDesiredAccess: u32,
+    dwShareMode: u32,
+    lpSecurityAttributes: *mut u8,
+    dwCreationDisposition: u32,
+    dwFlagsAndAttributes: u32,
+    hTemplateFile: i64,
+) -> i64
+extern "C" fn ReadFile(hFile: i64, lpBuf: *mut u8, nBytes: u32, lpRead: *mut u32, lpOverlapped: *mut u8) -> i32
+extern "C" fn WriteFile(hFile: i64, lpBuf: *u8, nBytes: u32, lpWritten: *mut u32, lpOverlapped: *mut u8) -> i32
+extern "C" fn CloseHandle(hObject: i64) -> i32
+extern "C" fn GetFileSizeEx(hFile: i64, lpFileSize: *mut i64) -> i32
+extern "C" fn GetFileAttributesA(lpFileName: *u8) -> u32
+extern "C" fn CreateDirectoryA(lpPathName: *u8, lpSecAttr: *mut u8) -> i32
+extern "C" fn DeleteFileA(lpFileName: *u8) -> i32
+extern "C" fn RemoveDirectoryA(lpPathName: *u8) -> i32
+extern "C" fn MoveFileExA(lpExisting: *u8, lpNew: *u8, dwFlags: u32) -> i32
+extern "C" fn FindFirstFileA(lpFileName: *u8, lpFindData: *mut u8) -> i64
+extern "C" fn FindNextFileA(hFind: i64, lpFindData: *mut u8) -> i32
+extern "C" fn FindClose(hFind: i64) -> i32
+extern "C" fn GetTempPathA(nBufferLen: u32, lpBuffer: *mut u8) -> u32
+extern "C" fn GetLastError() -> u32
+
+pub struct FsError {
+    pub code: i32,
+    pub msg: [u8],
+    pub path: String,
+}
+
+fn fs_err(code: i32, msg: [u8], path: [u8]) -> FsError {
+    return FsError { code: code, msg: msg, path: String.from_bytes(path) }
+}
+
+fn fs_cstr(s: [u8]) -> *mut u8 {
+    unsafe {
+        let p = pill_alloc_zeroed(s.len + 1, 1)
+        if (p as usize) == 0 { return p }
+        var i: usize = 0
+        while i < s.len {
+            p[i] = s[i]
+            i += 1
+        }
+        p[s.len] = 0
+        return p
+    }
+}
+
+pub fn fs_exists(path: [u8]) -> bool {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return false }
+    let attr = unsafe { GetFileAttributesA(cp as *u8) }
+    pill_alloc_free(cp, path.len + 1, 1)
+    return attr != 0xFFFFFFFF
+}
+
+pub fn fs_is_dir(path: [u8]) -> bool {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return false }
+    let attr = unsafe { GetFileAttributesA(cp as *u8) }
+    pill_alloc_free(cp, path.len + 1, 1)
+    if attr == 0xFFFFFFFF { return false }
+    return (attr & 0x10) != 0
+}
+
+pub fn fs_is_file(path: [u8]) -> bool {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return false }
+    let attr = unsafe { GetFileAttributesA(cp as *u8) }
+    pill_alloc_free(cp, path.len + 1, 1)
+    if attr == 0xFFFFFFFF { return false }
+    return (attr & 0x10) == 0
+}
+
+pub fn fs_file_size(path: [u8]) -> Result[u64, FsError] {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return Err(fs_err(-1, "out of memory", path)) }
+    unsafe {
+        let h = CreateFileA(cp as *u8, 0x80000000, 1, 0 as *mut u8, 3, 128, 0)
+        pill_alloc_free(cp, path.len + 1, 1)
+        if h == -1 {
+            return Err(fs_err(i32(GetLastError()), "failed to open file", path))
+        }
+        var sz: i64 = 0
+        if GetFileSizeEx(h, &sz) == 0 or sz < 0 {
+            let ec = i32(GetLastError())
+            CloseHandle(h)
+            return Err(fs_err(ec, "failed to get file size", path))
+        }
+        CloseHandle(h)
+        return Ok(u64(sz))
+    }
+}
+
+pub fn fs_read_file(path: [u8]) -> Result[Vec[u8], FsError] {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return Err(fs_err(-1, "out of memory", path)) }
+    unsafe {
+        let h = CreateFileA(cp as *u8, 0x80000000, 1, 0 as *mut u8, 3, 128, 0)
+        pill_alloc_free(cp, path.len + 1, 1)
+        if h == -1 {
+            return Err(fs_err(i32(GetLastError()), "failed to open file for reading", path))
+        }
+        var sz: i64 = 0
+        if GetFileSizeEx(h, &sz) == 0 or sz < 0 or u64(sz) > 0x7FFFFFFFFFFFFFFE {
+            let ec = i32(GetLastError())
+            CloseHandle(h)
+            return Err(fs_err(ec, "failed to stat file size", path))
+        }
+        let target = usize(sz)
+        var out = Vec[u8].with_cap(target)
+        var tmp = pill_alloc_zeroed(4096, 1)
+        if (tmp as usize) == 0 {
+            CloseHandle(h)
+            return Err(fs_err(-1, "out of memory", path))
+        }
+        var total: usize = 0
+        while total < target {
+            var want = target - total
+            if want > 4096 { want = 4096 }
+            var got: u32 = 0
+            let r = ReadFile(h, tmp, u32(want), &got, 0 as *mut u8)
+            if r == 0 {
+                let ec = i32(GetLastError())
+                pill_alloc_free(tmp, 4096, 1)
+                CloseHandle(h)
+                return Err(fs_err(ec, "read failed", path))
+            }
+            if got == 0 { break }
+            var i: usize = 0
+            while i < usize(got) {
+                out.push(tmp[i])
+                i += 1
+            }
+            total += usize(got)
+        }
+        pill_alloc_free(tmp, 4096, 1)
+        CloseHandle(h)
+        return Ok(out)
+    }
+}
+
+pub fn fs_write_file(path: [u8], data: [u8]) -> Result[i32, FsError] {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return Err(fs_err(-1, "out of memory", path)) }
+    unsafe {
+        let h = CreateFileA(cp as *u8, 0x40000000, 0, 0 as *mut u8, 2, 128, 0)
+        pill_alloc_free(cp, path.len + 1, 1)
+        if h == -1 {
+            return Err(fs_err(i32(GetLastError()), "failed to open file for writing", path))
+        }
+        var off: usize = 0
+        while off < data.len {
+            var wr: u32 = 0
+            var chunk = data.len - off
+            if chunk > 0x40000000 { chunk = 0x40000000 }
+            let src = ((data.ptr as usize) + off) as *u8
+            let r = WriteFile(h, src, u32(chunk), &wr, 0 as *mut u8)
+            if r == 0 or wr == 0 {
+                let ec = i32(GetLastError())
+                CloseHandle(h)
+                return Err(fs_err(ec, "write failed", path))
+            }
+            off += usize(wr)
+        }
+        CloseHandle(h)
+        return Ok(0)
+    }
+}
+
+pub fn fs_create_dir(path: [u8]) -> Result[i32, FsError] {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return Err(fs_err(-1, "out of memory", path)) }
+    let ok = unsafe { CreateDirectoryA(cp as *u8, 0 as *mut u8) }
+    let ec = unsafe { i32(GetLastError()) }
+    pill_alloc_free(cp, path.len + 1, 1)
+    if ok == 0 { return Err(fs_err(ec, "failed to create directory", path)) }
+    return Ok(0)
+}
+
+pub fn fs_remove_file(path: [u8]) -> Result[i32, FsError] {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return Err(fs_err(-1, "out of memory", path)) }
+    let ok = unsafe { DeleteFileA(cp as *u8) }
+    let ec = unsafe { i32(GetLastError()) }
+    pill_alloc_free(cp, path.len + 1, 1)
+    if ok == 0 { return Err(fs_err(ec, "failed to remove file", path)) }
+    return Ok(0)
+}
+
+pub fn fs_remove_dir(path: [u8]) -> Result[i32, FsError] {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return Err(fs_err(-1, "out of memory", path)) }
+    let ok = unsafe { RemoveDirectoryA(cp as *u8) }
+    let ec = unsafe { i32(GetLastError()) }
+    pill_alloc_free(cp, path.len + 1, 1)
+    if ok == 0 { return Err(fs_err(ec, "failed to remove directory", path)) }
+    return Ok(0)
+}
+
+pub fn fs_rename(old_p: [u8], new_p: [u8]) -> Result[i32, FsError] {
+    let co = fs_cstr(old_p)
+    let cn = fs_cstr(new_p)
+    if (co as usize) == 0 or (cn as usize) == 0 {
+        if (co as usize) != 0 { pill_alloc_free(co, old_p.len + 1, 1) }
+        if (cn as usize) != 0 { pill_alloc_free(cn, new_p.len + 1, 1) }
+        return Err(fs_err(-1, "out of memory", old_p))
+    }
+    // MOVEFILE_REPLACE_EXISTING = 1
+    let ok = unsafe { MoveFileExA(co as *u8, cn as *u8, 1) }
+    let ec = unsafe { i32(GetLastError()) }
+    pill_alloc_free(co, old_p.len + 1, 1)
+    pill_alloc_free(cn, new_p.len + 1, 1)
+    if ok == 0 { return Err(fs_err(ec, "failed to rename path", old_p)) }
+    return Ok(0)
+}
+
+pub fn fs_read_dir(path: [u8]) -> Result[Vec[String], FsError] {
+    var pat = String.with_cap(path.len + 4)
+    pat.push_str(path)
+    if path.len > 0 {
+        let last = path[path.len - 1]
+        if last != b'/' and last != b'\\' {
+            pat.push_byte(b'\\')
+        }
+    }
+    pat.push_byte(b'*')
+    let cpat = fs_cstr(pat.as_bytes())
+    let fdata = pill_alloc_zeroed(320, 8)
+    if (cpat as usize) == 0 or (fdata as usize) == 0 {
+        if (cpat as usize) != 0 { pill_alloc_free(cpat, pat.len() + 1, 1) }
+        if (fdata as usize) != 0 { pill_alloc_free(fdata, 320, 8) }
+        return Err(fs_err(-1, "out of memory", path))
+    }
+    var entries = Vec[String].new()
+    // SAFETY: WIN32_FIND_DATAA is 320 bytes; `cFileName` starts at offset 44 (up to 260 bytes).
+    unsafe {
+        let h = FindFirstFileA(cpat as *u8, fdata)
+        pill_alloc_free(cpat, pat.len() + 1, 1)
+        if h == -1 {
+            let ec = i32(GetLastError())
+            pill_alloc_free(fdata, 320, 8)
+            return Err(fs_err(ec, "failed to list directory", path))
+        }
+        while true {
+            var nlen: usize = 0
+            while nlen < 260 and fdata[44 + nlen] != 0 {
+                nlen += 1
+            }
+            let name_ptr = ((fdata as usize) + 44) as *u8
+            let name_sl = make_slice(name_ptr, nlen)
+            if name_sl != "." and name_sl != ".." {
+                entries.push(String.from_bytes(name_sl))
+            }
+            if FindNextFileA(h, fdata) == 0 {
+                break
+            }
+        }
+        FindClose(h)
+        pill_alloc_free(fdata, 320, 8)
+    }
+    return Ok(entries)
+}
+
+pub fn fs_temp_dir() -> String {
+    let cap: usize = 512
+    let buf = pill_alloc_zeroed(cap, 1)
+    if (buf as usize) == 0 {
+        return String.from_bytes(".")
+    }
+    let n = unsafe { GetTempPathA(u32(cap), buf) }
+    if n == 0 or usize(n) >= cap {
+        pill_alloc_free(buf, cap, 1)
+        return String.from_bytes(".")
+    }
+    let sl = unsafe { make_slice(buf as *u8, usize(n)) }
+    let out = String.from_bytes(sl)
+    pill_alloc_free(buf, cap, 1)
+    return out
+}

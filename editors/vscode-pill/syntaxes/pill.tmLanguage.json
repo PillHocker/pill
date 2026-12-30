@@ -10,12 +10,14 @@
     { "include": "#fn-declaration" },
     { "include": "#struct-declaration" },
     { "include": "#enum-declaration" },
+    { "include": "#trait-declaration" },
     { "include": "#statements" }
   ],
   "repository": {
     "statements": {
       "patterns": [
         { "include": "#comments" },
+        { "include": "#fstrings" },
         { "include": "#strings" },
         { "include": "#bytes" },
         { "include": "#numbers" },
@@ -60,6 +62,25 @@
         { "name": "invalid.illegal.escape.pill", "match": "\\\\." }
       ]
     },
+    "fstrings": {
+      "name": "string.quoted.double.interpolated.pill",
+      "begin": "\\bf\"",
+      "end": "\"",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.pill" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.pill" } },
+      "patterns": [
+        { "name": "constant.character.escape.brace.pill", "match": "\\{\\{|\\}\\}" },
+        { "include": "#escapes" },
+        {
+          "name": "meta.interpolation.pill",
+          "begin": "\\{",
+          "end": "\\}",
+          "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.pill" } },
+          "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.pill" } },
+          "patterns": [{ "include": "#statements" }]
+        }
+      ]
+    },
     "strings": {
       "name": "string.quoted.double.pill",
       "begin": "\"",
@@ -87,10 +108,12 @@
     },
 
     "import": {
-      "match": "\\b(import)\\s+([A-Za-z_][A-Za-z0-9_.]*)",
+      "match": "\\b(import)\\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\\s+(as)\\s+([A-Za-z_][A-Za-z0-9_]*))?",
       "captures": {
         "1": { "name": "keyword.control.import.pill" },
-        "2": { "name": "entity.name.namespace.pill" }
+        "2": { "name": "entity.name.namespace.pill" },
+        "3": { "name": "keyword.operator.cast.pill" },
+        "4": { "name": "entity.name.namespace.pill" }
       }
     },
     "extern": {
@@ -174,11 +197,31 @@
       ]
     },
 
+    "trait-declaration": {
+      "begin": "\\b(?:(pub)\\s+)?(trait)\\s+([A-Za-z_][A-Za-z0-9_]*)(?:\\s*(:)\\s*([A-Za-z0-9_.,+\\s]+))?\\s*(\\{)",
+      "end": "\\}",
+      "beginCaptures": {
+        "1": { "name": "storage.modifier.visibility.pill" },
+        "2": { "name": "storage.type.trait.pill keyword.declaration.trait.pill" },
+        "3": { "name": "entity.name.type.trait.pill" },
+        "4": { "name": "punctuation.separator.type.pill" },
+        "5": { "patterns": [{ "include": "#type-expression" }, { "include": "#operators" }] },
+        "6": { "name": "punctuation.section.block.begin.pill" }
+      },
+      "endCaptures": { "0": { "name": "punctuation.section.block.end.pill" } },
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#fn-declaration" },
+        { "include": "#punctuation" }
+      ]
+    },
+
     "type-expression": {
       "patterns": [
         { "include": "#comments" },
-        { "name": "storage.modifier.pill", "match": "\\b(mut|inout|sink)\\b" },
+        { "name": "storage.modifier.pill", "match": "\\b(mut|inout|sink|own)\\b" },
         { "include": "#primitive-types" },
+        { "name": "storage.type.function.pill", "match": "\\bfn\\b" },
         { "name": "entity.name.type.pill", "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b" },
         { "name": "keyword.operator.pointer.pill", "match": "\\*" },
         { "name": "keyword.operator.arrow.pill", "match": "->" },
@@ -230,8 +273,10 @@
         { "name": "keyword.control.flow.pill", "match": "\\b(return|yield|pea)\\b" },
         { "name": "keyword.control.import.pill", "match": "\\bimport\\b" },
         { "name": "keyword.other.effect.pill", "match": "\\b(with|comptime|subscript)\\b" },
-        { "name": "storage.type.pill", "match": "\\b(fn|struct|enum|effect|let|var|const)\\b" },
-        { "name": "storage.modifier.pill", "match": "\\b(pub|extern|mut|inout|sink)\\b" },
+        { "name": "storage.type.pill", "match": "\\b(fn|struct|enum|effect|trait|impl|let|var|const)\\b" },
+        { "name": "variable.language.self.pill", "match": "\\bself\\b" },
+        { "name": "support.type.self.pill", "match": "\\bSelf\\b" },
+        { "name": "storage.modifier.pill", "match": "\\b(pub|priv|extern|mut|inout|sink|own|move)\\b" },
         { "name": "keyword.operator.logical.pill", "match": "\\b(and|or|not)\\b" },
         { "name": "keyword.operator.cast.pill", "match": "\\bas\\b" },
         { "name": "constant.language.boolean.pill", "match": "\\b(true|false)\\b" }
@@ -242,13 +287,13 @@
         { "name": "support.function.builtin.pill", "match": "@[A-Za-z_][A-Za-z0-9_]*" },
         {
           "name": "support.function.builtin.pill",
-          "match": "\\b(make_slice|mem_alloc|mem_free|mem_copy|bytes_eq)\\b(?=\\s*\\()"
+          "match": "\\b(make_slice|mem_alloc|mem_free|mem_copy|bytes_eq|fmt_write)\\b(?=\\s*\\()"
         }
       ]
     },
     "primitive-types": {
       "name": "support.type.primitive.pill",
-      "match": "\\b(i8|i16|i32|i64|isize|u8|u16|u32|u64|usize|f32|f64|bool|void)\\b"
+      "match": "\\b(i8|i16|i32|i64|isize|u8|u16|u32|u64|usize|f32|f64|bool|void|Eq|Ord|Hash|Show|Clone|Drop|Iter|IntoIter|Index|IndexMut)\\b"
     },
     "struct-literal": {
       "comment": "TypeName { field: value }",

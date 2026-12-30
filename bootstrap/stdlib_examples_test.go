@@ -32,10 +32,10 @@ func TestStdlibModulesAndExamples(t *testing.T) {
 	}
 
 	vecProg := filepath.Join(dir, "vec.pill")
-	if err := os.WriteFile(vecProg, []byte(`import std.core.io
-import std.core.arena
-import std.alloc.hashmap
-import std.alloc.vec
+	if err := os.WriteFile(vecProg, []byte(`import std.core.io { * }
+import std.core.arena { * }
+import std.alloc.hashmap { * }
+import std.alloc.vec { * }
 
 fn main() -> i32 {
 	var a = vec_i64_new(1)

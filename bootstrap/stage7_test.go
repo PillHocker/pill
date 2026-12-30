@@ -36,7 +36,7 @@ fn main() -> i32 {
 	}
 
 	// 2. Runtime forward-mode Dual64 autodiff
-	rtSrc := `import std.ml.autodiff
+	rtSrc := `import std.ml.autodiff { * }
 
 fn main() -> i32 {
     // f(x) = (x*x + 3*x) / (x + 1) at x=2 -> val = 10/3, f'(2) = 11/9

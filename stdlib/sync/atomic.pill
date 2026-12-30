@@ -1,0 +1,227 @@
+// stdlib/sync/atomic.pill — C11 memory-ordering atomics (32-bit and 64-bit)
+// Lowered directly to hardware x86-64 atomic instructions (`MOV`, `XCHG`, `LOCK XADD`,
+// `LOCK CMPXCHG`, `MFENCE`, `PAUSE`) with full compiler optimizer barriers across every MIR pass.
+// Note: hardware atomics are currently implemented on x86-64 only (ARM64 is not yet implemented).
+
+pub pea fn ORDER_RELAXED() -> i32 { return 0 }
+pub pea fn ORDER_ACQUIRE() -> i32 { return 1 }
+pub pea fn ORDER_RELEASE() -> i32 { return 2 }
+pub pea fn ORDER_ACQ_REL() -> i32 { return 3 }
+pub pea fn ORDER_SEQ_CST() -> i32 { return 4 }
+
+pub pea fn fence(order: i32) {
+    if order == 0 { atomic_fence(0) }
+    else if order == 1 { atomic_fence(1) }
+    else if order == 2 { atomic_fence(2) }
+    else if order == 3 { atomic_fence(3) }
+    else { atomic_fence(4) }
+}
+
+pub pea fn spin_hint() {
+    cpu_pause()
+}
+
+// Raw shared-pointer helpers (unsafe; caller ensures valid aligned pointer & synchronization).
+pub pea fn atomic_i64_ptr_load(ptr: *mut i64, order: i32) -> i64 {
+    return unsafe {
+        if order == 0 { atomic_load_i64(ptr, 0) }
+        else if order == 1 { atomic_load_i64(ptr, 1) }
+        else if order == 2 { atomic_load_i64(ptr, 2) }
+        else if order == 3 { atomic_load_i64(ptr, 3) }
+        else { atomic_load_i64(ptr, 4) }
+    }
+}
+
+pub pea fn atomic_i64_ptr_store(ptr: *mut i64, val: i64, order: i32) {
+    unsafe {
+        if order == 0 { atomic_store_i64(ptr, val, 0) }
+        else if order == 1 { atomic_store_i64(ptr, val, 1) }
+        else if order == 2 { atomic_store_i64(ptr, val, 2) }
+        else if order == 3 { atomic_store_i64(ptr, val, 3) }
+        else { atomic_store_i64(ptr, val, 4) }
+    }
+}
+
+pub pea fn atomic_i64_ptr_fetch_add(ptr: *mut i64, delta: i64, order: i32) -> i64 {
+    return unsafe {
+        if order == 0 { atomic_xadd_i64(ptr, delta, 0) }
+        else if order == 1 { atomic_xadd_i64(ptr, delta, 1) }
+        else if order == 2 { atomic_xadd_i64(ptr, delta, 2) }
+        else if order == 3 { atomic_xadd_i64(ptr, delta, 3) }
+        else { atomic_xadd_i64(ptr, delta, 4) }
+    }
+}
+
+pub pea fn atomic_i64_ptr_swap(ptr: *mut i64, val: i64, order: i32) -> i64 {
+    return unsafe {
+        if order == 0 { atomic_xchg_i64(ptr, val, 0) }
+        else if order == 1 { atomic_xchg_i64(ptr, val, 1) }
+        else if order == 2 { atomic_xchg_i64(ptr, val, 2) }
+        else if order == 3 { atomic_xchg_i64(ptr, val, 3) }
+        else { atomic_xchg_i64(ptr, val, 4) }
+    }
+}
+
+pub pea fn atomic_i64_ptr_cas(ptr: *mut i64, expected: i64, desired: i64, order: i32) -> i64 {
+    return unsafe {
+        if order == 0 { atomic_cmpxchg_i64(ptr, expected, desired, 0) }
+        else if order == 1 { atomic_cmpxchg_i64(ptr, expected, desired, 1) }
+        else if order == 2 { atomic_cmpxchg_i64(ptr, expected, desired, 2) }
+        else if order == 3 { atomic_cmpxchg_i64(ptr, expected, desired, 3) }
+        else { atomic_cmpxchg_i64(ptr, expected, desired, 4) }
+    }
+}
+
+pub pea fn atomic_i32_ptr_load(ptr: *mut i32, order: i32) -> i32 {
+    return unsafe {
+        if order == 0 { atomic_load_i32(ptr, 0) }
+        else if order == 1 { atomic_load_i32(ptr, 1) }
+        else if order == 2 { atomic_load_i32(ptr, 2) }
+        else if order == 3 { atomic_load_i32(ptr, 3) }
+        else { atomic_load_i32(ptr, 4) }
+    }
+}
+
+pub pea fn atomic_i32_ptr_store(ptr: *mut i32, val: i32, order: i32) {
+    unsafe {
+        if order == 0 { atomic_store_i32(ptr, val, 0) }
+        else if order == 1 { atomic_store_i32(ptr, val, 1) }
+        else if order == 2 { atomic_store_i32(ptr, val, 2) }
+        else if order == 3 { atomic_store_i32(ptr, val, 3) }
+        else { atomic_store_i32(ptr, val, 4) }
+    }
+}
+
+pub pea fn atomic_i32_ptr_fetch_add(ptr: *mut i32, delta: i32, order: i32) -> i32 {
+    return unsafe {
+        if order == 0 { atomic_xadd_i32(ptr, delta, 0) }
+        else if order == 1 { atomic_xadd_i32(ptr, delta, 1) }
+        else if order == 2 { atomic_xadd_i32(ptr, delta, 2) }
+        else if order == 3 { atomic_xadd_i32(ptr, delta, 3) }
+        else { atomic_xadd_i32(ptr, delta, 4) }
+    }
+}
+
+pub pea fn atomic_i32_ptr_swap(ptr: *mut i32, val: i32, order: i32) -> i32 {
+    return unsafe {
+        if order == 0 { atomic_xchg_i32(ptr, val, 0) }
+        else if order == 1 { atomic_xchg_i32(ptr, val, 1) }
+        else if order == 2 { atomic_xchg_i32(ptr, val, 2) }
+        else if order == 3 { atomic_xchg_i32(ptr, val, 3) }
+        else { atomic_xchg_i32(ptr, val, 4) }
+    }
+}
+
+pub pea fn atomic_i32_ptr_cas(ptr: *mut i32, expected: i32, desired: i32, order: i32) -> i32 {
+    return unsafe {
+        if order == 0 { atomic_cmpxchg_i32(ptr, expected, desired, 0) }
+        else if order == 1 { atomic_cmpxchg_i32(ptr, expected, desired, 1) }
+        else if order == 2 { atomic_cmpxchg_i32(ptr, expected, desired, 2) }
+        else if order == 3 { atomic_cmpxchg_i32(ptr, expected, desired, 3) }
+        else { atomic_cmpxchg_i32(ptr, expected, desired, 4) }
+    }
+}
+
+// Atomic wrapper types — methods take `inout self` so operations act on the caller's actual storage.
+
+@unsafe_send
+@unsafe_sync
+pub struct AtomicI64 {
+    priv val: i64,
+}
+
+impl AtomicI64 {
+    pub pea fn new(v: i64) -> AtomicI64 { return Self { val: v } }
+    pub pea fn load(inout self, order: i32) -> i64 { return unsafe { atomic_i64_ptr_load(&self.val, order) } }
+    pub pea fn store(inout self, val: i64, order: i32) { unsafe { atomic_i64_ptr_store(&self.val, val, order) } }
+    pub pea fn fetch_add(inout self, delta: i64, order: i32) -> i64 { return unsafe { atomic_i64_ptr_fetch_add(&self.val, delta, order) } }
+    pub pea fn fetch_sub(inout self, delta: i64, order: i32) -> i64 { return unsafe { atomic_i64_ptr_fetch_add(&self.val, 0 - delta, order) } }
+    pub pea fn swap(inout self, val: i64, order: i32) -> i64 { return unsafe { atomic_i64_ptr_swap(&self.val, val, order) } }
+    pub pea fn compare_exchange_val(inout self, expected: i64, desired: i64, order: i32) -> i64 { return unsafe { atomic_i64_ptr_cas(&self.val, expected, desired, order) } }
+    pub pea fn compare_exchange(inout self, expected: i64, desired: i64, order: i32) -> bool { return self.compare_exchange_val(expected, desired, order) == expected }
+    pub pea fn as_mut_ptr(inout self) -> *mut i64 { return unsafe { &self.val } }
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct AtomicU64 {
+    priv val: i64,
+}
+
+impl AtomicU64 {
+    pub pea fn new(v: u64) -> AtomicU64 { return Self { val: i64(v) } }
+    pub pea fn load(inout self, order: i32) -> u64 { return u64(unsafe { atomic_i64_ptr_load(&self.val, order) }) }
+    pub pea fn store(inout self, val: u64, order: i32) { unsafe { atomic_i64_ptr_store(&self.val, i64(val), order) } }
+    pub pea fn fetch_add(inout self, delta: u64, order: i32) -> u64 { return u64(unsafe { atomic_i64_ptr_fetch_add(&self.val, i64(delta), order) }) }
+    pub pea fn fetch_sub(inout self, delta: u64, order: i32) -> u64 { return u64(unsafe { atomic_i64_ptr_fetch_add(&self.val, i64(u64(0) - delta), order) }) }
+    pub pea fn swap(inout self, val: u64, order: i32) -> u64 { return u64(unsafe { atomic_i64_ptr_swap(&self.val, i64(val), order) }) }
+    pub pea fn compare_exchange_val(inout self, expected: u64, desired: u64, order: i32) -> u64 { return u64(unsafe { atomic_i64_ptr_cas(&self.val, i64(expected), i64(desired), order) }) }
+    pub pea fn compare_exchange(inout self, expected: u64, desired: u64, order: i32) -> bool { return self.compare_exchange_val(expected, desired, order) == expected }
+    pub pea fn as_mut_ptr(inout self) -> *mut i64 { return unsafe { &self.val } }
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct AtomicI32 {
+    priv val: i32,
+}
+
+impl AtomicI32 {
+    pub pea fn new(v: i32) -> AtomicI32 { return Self { val: v } }
+    pub pea fn load(inout self, order: i32) -> i32 { return unsafe { atomic_i32_ptr_load(&self.val, order) } }
+    pub pea fn store(inout self, val: i32, order: i32) { unsafe { atomic_i32_ptr_store(&self.val, val, order) } }
+    pub pea fn fetch_add(inout self, delta: i32, order: i32) -> i32 { return unsafe { atomic_i32_ptr_fetch_add(&self.val, delta, order) } }
+    pub pea fn fetch_sub(inout self, delta: i32, order: i32) -> i32 { return unsafe { atomic_i32_ptr_fetch_add(&self.val, 0 - delta, order) } }
+    pub pea fn swap(inout self, val: i32, order: i32) -> i32 { return unsafe { atomic_i32_ptr_swap(&self.val, val, order) } }
+    pub pea fn compare_exchange_val(inout self, expected: i32, desired: i32, order: i32) -> i32 { return unsafe { atomic_i32_ptr_cas(&self.val, expected, desired, order) } }
+    pub pea fn compare_exchange(inout self, expected: i32, desired: i32, order: i32) -> bool { return self.compare_exchange_val(expected, desired, order) == expected }
+    pub pea fn as_mut_ptr(inout self) -> *mut i32 { return unsafe { &self.val } }
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct AtomicU32 {
+    priv val: i32,
+}
+
+impl AtomicU32 {
+    pub pea fn new(v: u32) -> AtomicU32 { return Self { val: i32(v) } }
+    pub pea fn load(inout self, order: i32) -> u32 { return u32(unsafe { atomic_i32_ptr_load(&self.val, order) }) }
+    pub pea fn store(inout self, val: u32, order: i32) { unsafe { atomic_i32_ptr_store(&self.val, i32(val), order) } }
+    pub pea fn fetch_add(inout self, delta: u32, order: i32) -> u32 { return u32(unsafe { atomic_i32_ptr_fetch_add(&self.val, i32(delta), order) }) }
+    pub pea fn fetch_sub(inout self, delta: u32, order: i32) -> u32 { return u32(unsafe { atomic_i32_ptr_fetch_add(&self.val, i32(u32(0) - delta), order) }) }
+    pub pea fn swap(inout self, val: u32, order: i32) -> u32 { return u32(unsafe { atomic_i32_ptr_swap(&self.val, i32(val), order) }) }
+    pub pea fn compare_exchange_val(inout self, expected: u32, desired: u32, order: i32) -> u32 { return u32(unsafe { atomic_i32_ptr_cas(&self.val, i32(expected), i32(desired), order) }) }
+    pub pea fn compare_exchange(inout self, expected: u32, desired: u32, order: i32) -> bool { return self.compare_exchange_val(expected, desired, order) == expected }
+    pub pea fn as_mut_ptr(inout self) -> *mut i32 { return unsafe { &self.val } }
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct AtomicBool {
+    priv val: i32,
+}
+
+impl AtomicBool {
+    pub pea fn new(v: bool) -> AtomicBool {
+        if v { return Self { val: 1 } }
+        return Self { val: 0 }
+    }
+    pub pea fn load(inout self, order: i32) -> bool { return unsafe { atomic_i32_ptr_load(&self.val, order) } != 0 }
+    pub pea fn store(inout self, val: bool, order: i32) {
+        var iv: i32 = 0
+        if val { iv = 1 }
+        unsafe { atomic_i32_ptr_store(&self.val, iv, order) }
+    }
+    pub pea fn swap(inout self, val: bool, order: i32) -> bool {
+        var iv: i32 = 0
+        if val { iv = 1 }
+        return unsafe { atomic_i32_ptr_swap(&self.val, iv, order) } != 0
+    }
+    pub pea fn compare_exchange(inout self, expected: bool, desired: bool, order: i32) -> bool {
+        var ev: i32 = 0; if expected { ev = 1 }
+        var dv: i32 = 0; if desired { dv = 1 }
+        return unsafe { atomic_i32_ptr_cas(&self.val, ev, dv, order) } == ev
+    }
+    pub pea fn as_mut_ptr(inout self) -> *mut i32 { return unsafe { &self.val } }
+}

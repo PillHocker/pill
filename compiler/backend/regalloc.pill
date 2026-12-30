@@ -4,22 +4,29 @@
 // All 7 survive every function call with zero spilling.
 
 // sizeof(RaEntry) = 32 bytes (16 + 4 * i32)
+
+import backend.x64 { * }
+import frontend.ast { * }
+import frontend.token { * }
+import sema.types { * }
+import support.core { * }
+
 pub struct RaEntry {
-    name: [u8],
-    weight: i32,
-    banned: i32,    // 1 if address-taken, inout, aggregate, or shadowed
-    reg: i32,       // -1 = stack slot, else physical register
-    seen_decl: i32, // detects shadowing within the same function
+    pub name: [u8],
+    pub weight: i32,
+    pub banned: i32,    // 1 if address-taken, inout, aggregate, or shadowed
+    pub reg: i32,       // -1 = stack slot, else physical register
+    pub seen_decl: i32, // detects shadowing within the same function
 }
 
 pub struct RegAlloc {
-    entries: *mut RaEntry,
-    len: usize,
-    cap: usize,
-    used_regs: IntPool,
+    pub entries: *mut RaEntry,
+    pub len: usize,
+    pub cap: usize,
+    pub used_regs: IntPool,
 }
 
-fn ra_callee_reg(slot: i32) -> i32 {
+pub fn ra_callee_reg(slot: i32) -> i32 {
     if slot == 0 { return REG_RBX() }
     if slot == 1 { return REG_RDI() }
     if slot == 2 { return REG_RSI() }
@@ -29,7 +36,7 @@ fn ra_callee_reg(slot: i32) -> i32 {
     return REG_R15()
 }
 
-fn ra_new() -> RegAlloc {
+pub fn ra_new() -> RegAlloc {
     unsafe {
         return RegAlloc {
             entries: mem_alloc(usize(64 * 32)) as *mut RaEntry,
@@ -40,7 +47,7 @@ fn ra_new() -> RegAlloc {
     }
 }
 
-fn ra_free(ra: inout RegAlloc) {
+pub fn ra_free(ra: inout RegAlloc) {
     unsafe {
         mem_free(ra.entries as *mut u8)
         mem_free(ra.used_regs.ptr as *mut u8)
@@ -229,6 +236,27 @@ fn ra_scan_expr(ra: inout RegAlloc, env: let TypeEnv, ar: let AstArena, eid: i32
         let e = ar.ptr[usize(eid)]
         if e.kind == NK_IDENT() {
             ra_use(inout ra, ast_name(ar, eid), depth)
+        } else if e.kind == NK_CLOSURE() {
+            if e.int_val > 0 {
+                let cid = usize(e.int_val - 1)
+                if cid < env.closures_len {
+                    let ce = env.closures[cid]
+                    var ci: i32 = 0
+                    while ci < ce.caps_count {
+                        let cidx = usize(ce.caps_start + ci)
+                        ra_ban(inout ra, env.clos_cap_names.ptr[usize(cidx)])
+                        if env.clos_cap_from_outer.ptr[usize(cidx)] != 0 {
+                            ra_ban(inout ra, "__env")
+                        }
+                        ci += 1
+                    }
+                }
+            }
+            ra_scan_expr(inout ra, env, ar, e.d, depth + 1)
+        } else if e.kind == NK_FSTRING() {
+            if e.pad != 0 {
+                ra_scan_expr(inout ra, env, ar, e.a, depth)
+            }
         } else if e.kind == NK_UNARY() {
             if e.a == TK_AMP() or e.a == TK_INOUT() {
                 let op_n = ar.ptr[usize(e.b)]

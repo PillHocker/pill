@@ -1,7 +1,7 @@
 // examples/stage2_const_arrays_match.pill — Stage 2 Milestone 1: const, fixed arrays [T; N], and exhaustive match
 // Run with: pillc run examples/stage2_const_arrays_match.pill
 
-import std.core.io
+import std.core.io { * }
 
 const TABLE_LEN: usize = 4
 const SCALE: i64 = comptime {

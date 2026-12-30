@@ -1,11 +1,17 @@
 // compiler/frontend/parser.pill — Pratt parser producing a flat-arena AST with error recovery
 
+
+import frontend.ast { * }
+import frontend.lexer { lex_source }
+import frontend.token { * }
+import support.core { * }
+
 pub struct Parser {
-    toks: TokenVec,
-    pos: usize,
-    allow_struct_lit: bool,
-    file_id: i32,
-    file_name: [u8],
+    pub toks: TokenVec,
+    pub pos: usize,
+    pub allow_struct_lit: bool,
+    pub file_id: i32,
+    pub file_name: [u8],
 }
 
 pub fn parser_new(toks: TokenVec, file_id: i32, file_name: [u8]) -> Parser {
@@ -120,14 +126,59 @@ pub fn parse_file(
                     let seg = p_expect(inout p, TK_IDENT(), "expected module segment", inout diag)
                     end_pos = seg.start + seg.len
                 }
+                var imp_kind: i32 = 0
+                var imp_a: i32 = 0
+                var imp_b: i32 = 0
+                if p_match(inout p, TK_AS()) {
+                    let at = p_expect(inout p, TK_IDENT(), "expected module alias after 'as'", inout diag)
+                    let aid = ast_alloc(inout ar, NK_IDENT(), p.file_id, at.line, at.col)
+                    ar.ptr[usize(aid)].name_start = at.start
+                    ar.ptr[usize(aid)].name_len = at.len
+                    imp_kind = 2
+                    imp_a = aid
+                } else if p_match(inout p, TK_LBRACE()) {
+                    if p_match(inout p, TK_STAR()) {
+                        p_expect(inout p, TK_RBRACE(), "expected '}' after '*'", inout diag)
+                        imp_kind = 4
+                    } else {
+                        var items = intpool_new(8)
+                        while not p_check(p, TK_RBRACE()) and not p_check(p, TK_EOF()) {
+                            let it = p_expect(inout p, TK_IDENT(), "expected symbol name in import list", inout diag)
+                            let iid = ast_alloc(inout ar, NK_IDENT(), p.file_id, it.line, it.col)
+                            ar.ptr[usize(iid)].name_start = it.start
+                            ar.ptr[usize(iid)].name_len = it.len
+                            if p_match(inout p, TK_AS()) {
+                                let alt = p_expect(inout p, TK_IDENT(), "expected alias name after 'as'", inout diag)
+                                let alid = ast_alloc(inout ar, NK_IDENT(), p.file_id, alt.line, alt.col)
+                                ar.ptr[usize(alid)].name_start = alt.start
+                                ar.ptr[usize(alid)].name_len = alt.len
+                                ar.ptr[usize(iid)].a = alid
+                            }
+                            intpool_push(inout items, iid)
+                            if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RBRACE()) {
+                                break
+                            }
+                        }
+                        p_expect(inout p, TK_RBRACE(), "expected '}'", inout diag)
+                        imp_a = ast_copy_list(inout ar, items)
+                        imp_b = i32(items.len)
+                        imp_kind = 3
+                        mem_free(items.ptr as *mut u8)
+                    }
+                }
                 p_match(inout p, TK_SEMI())
                 let id = ast_alloc(inout ar, NK_IMPORT(), p.file_id, t.line, t.col)
                 ar.ptr[usize(id)].name_start = start
                 ar.ptr[usize(id)].name_len = end_pos - start
+                ar.ptr[usize(id)].a = imp_a
+                ar.ptr[usize(id)].b = imp_b
+                ar.ptr[usize(id)].c = imp_kind
+                ar.ptr[usize(id)].d = -1
                 intpool_push(inout imports, id)
                 continue
             }
             var fn_attrs: i32 = 0
+            var derive_bits: i32 = 0
             while p_match(inout p, TK_AT()) {
                 let at = p_expect(inout p, TK_IDENT(), "expected attribute name after '@'", inout diag)
                 let aname = tok_text(ar, at)
@@ -140,6 +191,28 @@ pub fn parse_file(
                 else if bytes_eq(aname, "verify") { fn_attrs = fn_attrs | 16384 }
                 else if bytes_eq(aname, "no_bounds_check") { fn_attrs = fn_attrs | 65536 }
                 else if bytes_eq(aname, "drop") { fn_attrs = fn_attrs | 131072 }
+                else if bytes_eq(aname, "no_send") { derive_bits = derive_bits | 64 }
+                else if bytes_eq(aname, "no_sync") { derive_bits = derive_bits | 128 }
+                else if bytes_eq(aname, "unsafe_send") { derive_bits = derive_bits | 256 }
+                else if bytes_eq(aname, "unsafe_sync") { derive_bits = derive_bits | 512 }
+                else if bytes_eq(aname, "unsafe_sync_send") { derive_bits = derive_bits | 1024 }
+                else if bytes_eq(aname, "derive") {
+                    p_expect(inout p, TK_LPAREN(), "expected '(' after '@derive'", inout diag)
+                    while not p_check(p, TK_RPAREN()) and not p_check(p, TK_EOF()) {
+                        let dt = p_expect(inout p, TK_IDENT(), "expected trait name in @derive", inout diag)
+                        let dname = tok_text(ar, dt)
+                        if bytes_eq(dname, "Eq") { derive_bits = derive_bits | 2 }
+                        else if bytes_eq(dname, "Ord") { derive_bits = derive_bits | 4 }
+                        else if bytes_eq(dname, "Hash") { derive_bits = derive_bits | 8 }
+                        else if bytes_eq(dname, "Show") { derive_bits = derive_bits | 16 }
+                        else if bytes_eq(dname, "Clone") { derive_bits = derive_bits | 32 }
+                        else { diag_error(inout diag, p.file_name, dt.line, dt.col, "unknown @derive trait") }
+                        if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RPAREN()) {
+                            break
+                        }
+                    }
+                    p_expect(inout p, TK_RPAREN(), "expected ')' after @derive list", inout diag)
+                }
                 else { diag_error(inout diag, p.file_name, at.line, at.col, "unknown function attribute") }
             }
             var is_pub: i32 = 0
@@ -158,9 +231,35 @@ pub fn parse_file(
                 else if bytes_eq(aname, "verify") { fn_attrs = fn_attrs | 16384 }
                 else if bytes_eq(aname, "no_bounds_check") { fn_attrs = fn_attrs | 65536 }
                 else if bytes_eq(aname, "drop") { fn_attrs = fn_attrs | 131072 }
+                else if bytes_eq(aname, "no_send") { derive_bits = derive_bits | 64 }
+                else if bytes_eq(aname, "no_sync") { derive_bits = derive_bits | 128 }
+                else if bytes_eq(aname, "unsafe_send") { derive_bits = derive_bits | 256 }
+                else if bytes_eq(aname, "unsafe_sync") { derive_bits = derive_bits | 512 }
+                else if bytes_eq(aname, "unsafe_sync_send") { derive_bits = derive_bits | 1024 }
+                else if bytes_eq(aname, "derive") {
+                    p_expect(inout p, TK_LPAREN(), "expected '(' after '@derive'", inout diag)
+                    while not p_check(p, TK_RPAREN()) and not p_check(p, TK_EOF()) {
+                        let dt = p_expect(inout p, TK_IDENT(), "expected trait name in @derive", inout diag)
+                        let dname = tok_text(ar, dt)
+                        if bytes_eq(dname, "Eq") { derive_bits = derive_bits | 2 }
+                        else if bytes_eq(dname, "Ord") { derive_bits = derive_bits | 4 }
+                        else if bytes_eq(dname, "Hash") { derive_bits = derive_bits | 8 }
+                        else if bytes_eq(dname, "Show") { derive_bits = derive_bits | 16 }
+                        else if bytes_eq(dname, "Clone") { derive_bits = derive_bits | 32 }
+                        else { diag_error(inout diag, p.file_name, dt.line, dt.col, "unknown @derive trait") }
+                        if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RPAREN()) {
+                            break
+                        }
+                    }
+                    p_expect(inout p, TK_RPAREN(), "expected ')' after @derive list", inout diag)
+                }
                 else { diag_error(inout diag, p.file_name, at.line, at.col, "unknown function attribute") }
             }
             let k = p_peek(p).kind
+            if derive_bits != 0 and k != TK_STRUCT() and k != TK_ENUM() {
+                let dt = p_peek(p)
+                diag_error(inout diag, p.file_name, dt.line, dt.col, "@derive is only supported on struct and enum declarations")
+            }
             if k == TK_EXTERN() {
                 let id = parse_fn(inout p, inout ar, is_pub, 1, inout diag)
                 ar.ptr[usize(id)].pad = ar.ptr[usize(id)].pad | fn_attrs
@@ -176,9 +275,11 @@ pub fn parse_file(
                 intpool_push(inout decls, id)
             } else if k == TK_STRUCT() {
                 let id = parse_struct(inout p, inout ar, is_pub, inout diag)
+                ar.ptr[usize(id)].pad = ar.ptr[usize(id)].pad | derive_bits
                 intpool_push(inout decls, id)
             } else if k == TK_ENUM() {
                 let id = parse_enum(inout p, inout ar, is_pub, inout diag)
+                ar.ptr[usize(id)].pad = ar.ptr[usize(id)].pad | derive_bits
                 intpool_push(inout decls, id)
             } else if k == TK_EFFECT() {
                 let id = parse_effect(inout p, inout ar, is_pub, inout diag)
@@ -189,6 +290,20 @@ pub fn parse_file(
             } else if k == TK_CONST() {
                 let id = parse_const(inout p, inout ar, is_pub, inout diag)
                 intpool_push(inout decls, id)
+            } else if k == TK_IDENT() and bytes_eq(tok_text(ar, p_peek(p)), "trait") {
+                if fn_attrs != 0 {
+                    let t = p_peek(p)
+                    diag_error(inout diag, p.file_name, t.line, t.col, "'trait' declaration cannot have function attributes")
+                }
+                let id = parse_trait(inout p, inout ar, is_pub, inout diag)
+                intpool_push(inout decls, id)
+            } else if k == TK_IDENT() and bytes_eq(tok_text(ar, p_peek(p)), "impl") {
+                if is_pub != 0 or fn_attrs != 0 {
+                    let t = p_peek(p)
+                    diag_error(inout diag, p.file_name, t.line, t.col, "'impl' block cannot have 'pub' or attributes")
+                }
+                let id = parse_impl(inout p, inout ar, inout diag)
+                intpool_push(inout decls, id)
             } else {
                 let t = p_advance(inout p)
                 diag_error(inout diag, p.file_name, t.line, t.col, "unexpected top-level token")
@@ -197,8 +312,236 @@ pub fn parse_file(
     }
 }
 
+fn parse_trait_ref(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i32 {
+    unsafe {
+        var name_t = p_expect(inout p, TK_IDENT(), "expected trait name", inout diag)
+        var mod_nid: i32 = 0
+        if p_match(inout p, TK_DOT()) {
+            mod_nid = ast_alloc(inout ar, NK_IDENT(), p.file_id, name_t.line, name_t.col)
+            ar.ptr[usize(mod_nid)].name_start = name_t.start
+            ar.ptr[usize(mod_nid)].name_len = name_t.len
+            name_t = p_expect(inout p, TK_IDENT(), "expected trait name after '.'", inout diag)
+        }
+        let id = ast_alloc(inout ar, NK_TY_NAMED(), p.file_id, name_t.line, name_t.col)
+        ar.ptr[usize(id)].name_start = name_t.start
+        ar.ptr[usize(id)].name_len = name_t.len
+        ar.ptr[usize(id)].c = mod_nid
+        return id
+    }
+}
+
+// Parse `[T, U: Eq + Show, ...]` type parameter list with optional trait bounds.
+// Each NK_IDENT stores `a = bounds_start`, `b = bounds_count`.
+fn parse_type_params(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> IntPool {
+    unsafe {
+        var tparams = intpool_new(4)
+        if p_match(inout p, TK_LBRACKET()) {
+            if not p_check(p, TK_RBRACKET()) {
+                while not p_check(p, TK_EOF()) {
+                    let tp = p_expect(inout p, TK_IDENT(), "expected type parameter name", inout diag)
+                    var bstart: i32 = 0
+                    var bcnt: i32 = 0
+                    if p_match(inout p, TK_COLON()) {
+                        var bounds = intpool_new(4)
+                        while not p_check(p, TK_EOF()) {
+                            let bref = parse_trait_ref(inout p, inout ar, inout diag)
+                            intpool_push(inout bounds, bref)
+                            if not p_match(inout p, TK_PLUS()) {
+                                break
+                            }
+                        }
+                        bstart = ast_copy_list(inout ar, bounds)
+                        bcnt = i32(bounds.len)
+                        mem_free(bounds.ptr as *mut u8)
+                    }
+                    let tpid = ast_alloc(inout ar, NK_IDENT(), p.file_id, tp.line, tp.col)
+                    ar.ptr[usize(tpid)].name_start = tp.start
+                    ar.ptr[usize(tpid)].name_len = tp.len
+                    ar.ptr[usize(tpid)].a = bstart
+                    ar.ptr[usize(tpid)].b = bcnt
+                    intpool_push(inout tparams, tpid)
+                    if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RBRACKET()) {
+                        break
+                    }
+                }
+            }
+            p_expect(inout p, TK_RBRACKET(), "expected ']'", inout diag)
+        }
+        return tparams
+    }
+}
+
+// NK_TRAIT: a = methods_start, b = methods_count, c = supers_start, d = supers_count, pad = is_pub
+fn parse_trait(p: inout Parser, ar: inout AstArena, is_pub: i32, diag: inout DiagBuf) -> i32 {
+    unsafe {
+        let sp = p_advance(inout p) // 'trait'
+        let name_t = p_expect(inout p, TK_IDENT(), "expected trait name", inout diag)
+        var supers = intpool_new(4)
+        if p_match(inout p, TK_COLON()) {
+            while not p_check(p, TK_LBRACE()) and not p_check(p, TK_EOF()) {
+                let sref = parse_trait_ref(inout p, inout ar, inout diag)
+                intpool_push(inout supers, sref)
+                if not p_match(inout p, TK_PLUS()) {
+                    break
+                }
+            }
+        }
+        p_expect(inout p, TK_LBRACE(), "expected '{'", inout diag)
+        var methods = intpool_new(8)
+        while not p_check(p, TK_RBRACE()) and not p_check(p, TK_EOF()) {
+            if p_match(inout p, TK_SEMI()) {
+                continue
+            }
+            var fn_attrs: i32 = 0
+            while p_match(inout p, TK_AT()) {
+                let at = p_expect(inout p, TK_IDENT(), "expected attribute name after '@'", inout diag)
+                let aname = tok_text(ar, at)
+                if bytes_eq(aname, "inline") { fn_attrs = fn_attrs | 256 }
+                else if bytes_eq(aname, "noinline") { fn_attrs = fn_attrs | 512 }
+                else { diag_error(inout diag, p.file_name, at.line, at.col, "unsupported attribute on trait method") }
+            }
+            var m_pub: i32 = 0
+            if p_match(inout p, TK_PUB()) {
+                m_pub = 1
+            }
+            let mk = p_peek(p).kind
+            if mk == TK_FN() {
+                let mid = parse_fn_ex(inout p, inout ar, m_pub, 2, true, inout diag)
+                var target_fn = mid
+                if ar.ptr[usize(mid)].kind == NK_GENERIC_FN() {
+                    target_fn = ar.ptr[usize(mid)].a
+                }
+                ar.ptr[usize(target_fn)].pad = ar.ptr[usize(target_fn)].pad | fn_attrs
+                intpool_push(inout methods, mid)
+            } else if mk == TK_PEA() {
+                p_advance(inout p) // pea
+                let mid = parse_fn_ex(inout p, inout ar, m_pub, 2, true, inout diag)
+                var target_fn = mid
+                if ar.ptr[usize(mid)].kind == NK_GENERIC_FN() {
+                    target_fn = ar.ptr[usize(mid)].a
+                }
+                ar.ptr[usize(target_fn)].pad = ar.ptr[usize(target_fn)].pad | fn_attrs | 32768
+                intpool_push(inout methods, mid)
+            } else {
+                let bt = p_advance(inout p)
+                diag_error(inout diag, p.file_name, bt.line, bt.col, "expected 'fn' or 'pea fn' inside 'trait' declaration")
+            }
+        }
+        p_expect(inout p, TK_RBRACE(), "expected '}'", inout diag)
+        let mstart = ast_copy_list(inout ar, methods)
+        let sstart = ast_copy_list(inout ar, supers)
+        let id = ast_alloc(inout ar, NK_TRAIT(), p.file_id, sp.line, sp.col)
+        ar.ptr[usize(id)].name_start = name_t.start
+        ar.ptr[usize(id)].name_len = name_t.len
+        ar.ptr[usize(id)].a = mstart
+        ar.ptr[usize(id)].b = i32(methods.len)
+        ar.ptr[usize(id)].c = sstart
+        ar.ptr[usize(id)].d = i32(supers.len)
+        ar.ptr[usize(id)].pad = is_pub
+        mem_free(methods.ptr as *mut u8)
+        mem_free(supers.ptr as *mut u8)
+        return id
+    }
+}
+
+// NK_IMPL: a = methods_start, b = methods_count, c = target_ty_ref, d = tparams_start, pad = tparams_count, int_val = trait_ty_ref (0 if inherent)
+fn parse_impl(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i32 {
+    unsafe {
+        let sp = p_advance(inout p) // 'impl'
+        var tparams = parse_type_params(inout p, inout ar, inout diag)
+        let first_ty = parse_type(inout p, inout ar, inout diag)
+        var trait_ty: i32 = 0
+        var target_ty = first_ty
+        if p_match(inout p, TK_FOR()) {
+            trait_ty = first_ty
+            target_ty = parse_type(inout p, inout ar, inout diag)
+        }
+        p_expect(inout p, TK_LBRACE(), "expected '{'", inout diag)
+
+        var methods = intpool_new(8)
+        while not p_check(p, TK_RBRACE()) and not p_check(p, TK_EOF()) {
+            if p_match(inout p, TK_SEMI()) {
+                continue
+            }
+            var fn_attrs: i32 = 0
+            while p_match(inout p, TK_AT()) {
+                let at = p_expect(inout p, TK_IDENT(), "expected attribute name after '@'", inout diag)
+                let aname = tok_text(ar, at)
+                if bytes_eq(aname, "inline") { fn_attrs = fn_attrs | 256 }
+                else if bytes_eq(aname, "noinline") { fn_attrs = fn_attrs | 512 }
+                else if bytes_eq(aname, "fast_math") { fn_attrs = fn_attrs | 1024 }
+                else if bytes_eq(aname, "test") { fn_attrs = fn_attrs | 2048 }
+                else if bytes_eq(aname, "kernel") { fn_attrs = fn_attrs | 4096 }
+                else if bytes_eq(aname, "grad") { fn_attrs = fn_attrs | 8192 }
+                else if bytes_eq(aname, "verify") { fn_attrs = fn_attrs | 16384 }
+                else if bytes_eq(aname, "no_bounds_check") { fn_attrs = fn_attrs | 65536 }
+                else if bytes_eq(aname, "drop") { fn_attrs = fn_attrs | 131072 }
+                else { diag_error(inout diag, p.file_name, at.line, at.col, "unknown function attribute") }
+            }
+            var m_pub: i32 = 0
+            if p_match(inout p, TK_PUB()) {
+                m_pub = 1
+            }
+            while p_match(inout p, TK_AT()) {
+                let at = p_expect(inout p, TK_IDENT(), "expected attribute name after '@'", inout diag)
+                let aname = tok_text(ar, at)
+                if bytes_eq(aname, "inline") { fn_attrs = fn_attrs | 256 }
+                else if bytes_eq(aname, "noinline") { fn_attrs = fn_attrs | 512 }
+                else if bytes_eq(aname, "fast_math") { fn_attrs = fn_attrs | 1024 }
+                else if bytes_eq(aname, "test") { fn_attrs = fn_attrs | 2048 }
+                else if bytes_eq(aname, "kernel") { fn_attrs = fn_attrs | 4096 }
+                else if bytes_eq(aname, "grad") { fn_attrs = fn_attrs | 8192 }
+                else if bytes_eq(aname, "verify") { fn_attrs = fn_attrs | 16384 }
+                else if bytes_eq(aname, "no_bounds_check") { fn_attrs = fn_attrs | 65536 }
+                else if bytes_eq(aname, "drop") { fn_attrs = fn_attrs | 131072 }
+                else { diag_error(inout diag, p.file_name, at.line, at.col, "unknown function attribute") }
+            }
+            let mk = p_peek(p).kind
+            if mk == TK_FN() {
+                let mid = parse_fn_ex(inout p, inout ar, m_pub, 0, true, inout diag)
+                var target_fn = mid
+                if ar.ptr[usize(mid)].kind == NK_GENERIC_FN() {
+                    target_fn = ar.ptr[usize(mid)].a
+                }
+                ar.ptr[usize(target_fn)].pad = ar.ptr[usize(target_fn)].pad | fn_attrs
+                intpool_push(inout methods, mid)
+            } else if mk == TK_PEA() {
+                p_advance(inout p) // pea
+                let mid = parse_fn_ex(inout p, inout ar, m_pub, 0, true, inout diag)
+                var target_fn = mid
+                if ar.ptr[usize(mid)].kind == NK_GENERIC_FN() {
+                    target_fn = ar.ptr[usize(mid)].a
+                }
+                ar.ptr[usize(target_fn)].pad = ar.ptr[usize(target_fn)].pad | fn_attrs | 32768
+                intpool_push(inout methods, mid)
+            } else {
+                let bt = p_advance(inout p)
+                diag_error(inout diag, p.file_name, bt.line, bt.col, "expected 'fn' or 'pea fn' inside 'impl' block")
+            }
+        }
+        p_expect(inout p, TK_RBRACE(), "expected '}'", inout diag)
+
+        let mstart = ast_copy_list(inout ar, methods)
+        let tpstart = ast_copy_list(inout ar, tparams)
+        let id = ast_alloc(inout ar, NK_IMPL(), p.file_id, sp.line, sp.col)
+        ar.ptr[usize(id)].a = mstart
+        ar.ptr[usize(id)].b = i32(methods.len)
+        ar.ptr[usize(id)].c = target_ty
+        ar.ptr[usize(id)].d = tpstart
+        ar.ptr[usize(id)].pad = i32(tparams.len)
+        ar.ptr[usize(id)].int_val = u64(trait_ty)
+        mem_free(methods.ptr as *mut u8)
+        mem_free(tparams.ptr as *mut u8)
+        return id
+    }
+}
+
 // NK_FN: a = param_start, b = param_count, c = ret_ty_id (0 if void), d = body_id (or dll NK_STRING node for extern), pad = (is_pub | (is_extern << 1))
 fn parse_fn(p: inout Parser, ar: inout AstArena, is_pub: i32, is_extern: i32, diag: inout DiagBuf) -> i32 {
+    return parse_fn_ex(inout p, inout ar, is_pub, is_extern, false, inout diag)
+}
+
+fn parse_fn_ex(p: inout Parser, ar: inout AstArena, is_pub: i32, is_extern: i32, in_impl: bool, diag: inout DiagBuf) -> i32 {
     unsafe {
         let sp = p_peek(p)
         var dll_node: i32 = 0
@@ -224,27 +567,55 @@ fn parse_fn(p: inout Parser, ar: inout AstArena, is_pub: i32, is_extern: i32, di
         }
         p_expect(inout p, TK_FN(), "expected 'fn'", inout diag)
         let name_t = p_expect(inout p, TK_IDENT(), "expected function name", inout diag)
-        var tparams = intpool_new(4)
-        if p_match(inout p, TK_LBRACKET()) {
-            if not p_check(p, TK_RBRACKET()) {
-                while not p_check(p, TK_EOF()) {
-                    let tp = p_expect(inout p, TK_IDENT(), "expected type parameter name", inout diag)
-                    let tpid = ast_alloc(inout ar, NK_IDENT(), p.file_id, tp.line, tp.col)
-                    ar.ptr[usize(tpid)].name_start = tp.start
-                    ar.ptr[usize(tpid)].name_len = tp.len
-                    intpool_push(inout tparams, tpid)
-                    if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RBRACKET()) {
-                        break
-                    }
-                }
-            }
-            p_expect(inout p, TK_RBRACKET(), "expected ']'", inout diag)
-        }
+        var tparams = parse_type_params(inout p, inout ar, inout diag)
         p_expect(inout p, TK_LPAREN(), "expected '('", inout diag)
 
         var params = intpool_new(8)
         if not p_check(p, TK_RPAREN()) {
             while not p_check(p, TK_EOF()) {
+                if in_impl and params.len == 0 {
+                    let t0 = p_peek(p)
+                    let t1 = p_peek_at(p, 1)
+                    let t2 = p_peek_at(p, 2)
+                    if (t0.kind == TK_LET() or t0.kind == TK_INOUT() or t0.kind == TK_SINK()) and t1.kind == TK_IDENT() and bytes_eq(tok_text(ar, t1), "self") and (t2.kind == TK_COMMA() or t2.kind == TK_RPAREN()) {
+                        var smode = MODE_LET()
+                        if t0.kind == TK_INOUT() { smode = MODE_INOUT() }
+                        else if t0.kind == TK_SINK() { smode = MODE_SINK() }
+                        p_advance(inout p)
+                        let sn = p_advance(inout p)
+                        let sfid = ast_intern_name_in_file(inout ar, p.file_name, "Self")
+                        let sty = ast_alloc(inout ar, NK_TY_NAMED(), sfid, sn.line, sn.col)
+                        ar.ptr[usize(sty)].name_start = 0
+                        ar.ptr[usize(sty)].name_len = 4
+                        let spid = ast_alloc(inout ar, NK_PARAM(), p.file_id, sn.line, sn.col)
+                        ar.ptr[usize(spid)].name_start = sn.start
+                        ar.ptr[usize(spid)].name_len = sn.len
+                        ar.ptr[usize(spid)].a = smode
+                        ar.ptr[usize(spid)].b = sty
+                        intpool_push(inout params, spid)
+                        if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RPAREN()) {
+                            break
+                        }
+                        continue
+                    }
+                    if t0.kind == TK_IDENT() and bytes_eq(tok_text(ar, t0), "self") and (t1.kind == TK_COMMA() or t1.kind == TK_RPAREN()) {
+                        let sn = p_advance(inout p)
+                        let sfid = ast_intern_name_in_file(inout ar, p.file_name, "Self")
+                        let sty = ast_alloc(inout ar, NK_TY_NAMED(), sfid, sn.line, sn.col)
+                        ar.ptr[usize(sty)].name_start = 0
+                        ar.ptr[usize(sty)].name_len = 4
+                        let spid = ast_alloc(inout ar, NK_PARAM(), p.file_id, sn.line, sn.col)
+                        ar.ptr[usize(spid)].name_start = sn.start
+                        ar.ptr[usize(spid)].name_len = sn.len
+                        ar.ptr[usize(spid)].a = MODE_LET()
+                        ar.ptr[usize(spid)].b = sty
+                        intpool_push(inout params, spid)
+                        if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RPAREN()) {
+                            break
+                        }
+                        continue
+                    }
+                }
                 let pn = p_expect(inout p, TK_IDENT(), "expected parameter name", inout diag)
                 p_expect(inout p, TK_COLON(), "expected ':'", inout diag)
                 var mode = MODE_LET()
@@ -275,35 +646,26 @@ fn parse_fn(p: inout Parser, ar: inout AstArena, is_pub: i32, is_extern: i32, di
         }
 
         // Optional effect clause: `/ Alloc + Fs` or `/ no_alloc`
-        var eff_bits: i32 = 0
-        if p_match(inout p, TK_SLASH()) {
-            while not p_check(p, TK_EOF()) {
-                let et = p_expect(inout p, TK_IDENT(), "expected effect name", inout diag)
-                let ename = tok_text(ar, et)
-                if bytes_eq(ename, "Alloc") or bytes_eq(ename, "Allocator") {
-                    eff_bits = eff_bits | 4
-                } else if bytes_eq(ename, "Fs") {
-                    eff_bits = eff_bits | 8
-                } else if bytes_eq(ename, "Async") {
-                    eff_bits = eff_bits | 16
-                } else if bytes_eq(ename, "Yield") {
-                    eff_bits = eff_bits | 32
-                } else if bytes_eq(ename, "no_alloc") {
-                    eff_bits = eff_bits | 64
-                } else {
-                    // User-defined algebraic effect: mark bit 7 (128) so evidence context is passed
-                    eff_bits = eff_bits | 128
-                }
-                if not p_match(inout p, TK_PLUS()) {
-                    break
-                }
-            }
+        var user_effs = intpool_new(4)
+        let eff_bits = parse_effect_clause(inout p, inout ar, inout user_effs, inout diag)
+        var eff_start: i32 = 0
+        let eff_count = i32(user_effs.len)
+        if eff_count > 0 {
+            eff_start = ast_copy_list(inout ar, user_effs)
         }
+        mem_free(user_effs.ptr as *mut u8)
 
         var body_id: i32 = 0
-        if is_extern != 0 {
+        if is_extern == 1 {
             p_match(inout p, TK_SEMI())
             body_id = dll_node
+        } else if is_extern == 2 {
+            if p_check(p, TK_LBRACE()) {
+                body_id = parse_block(inout p, inout ar, inout diag)
+            } else {
+                p_match(inout p, TK_SEMI())
+                body_id = 0
+            }
         } else {
             body_id = parse_block(inout p, inout ar, inout diag)
         }
@@ -316,7 +678,12 @@ fn parse_fn(p: inout Parser, ar: inout AstArena, is_pub: i32, is_extern: i32, di
         ar.ptr[usize(id)].b = i32(params.len)
         ar.ptr[usize(id)].c = ret_ty
         ar.ptr[usize(id)].d = body_id
-        ar.ptr[usize(id)].pad = is_pub + is_extern * 2 + eff_bits
+        var ext_bit: i32 = 0
+        if is_extern == 1 { ext_bit = 2 }
+        ar.ptr[usize(id)].pad = is_pub + ext_bit + eff_bits
+        if eff_count > 0 {
+            ar.ptr[usize(id)].int_val = u64(eff_start) | (u64(eff_count) << 32)
+        }
         mem_free(params.ptr as *mut u8)
         if tparams.len > 0 {
             let tp_start = ast_copy_list(inout ar, tparams)
@@ -340,31 +707,16 @@ fn parse_struct(p: inout Parser, ar: inout AstArena, is_pub: i32, diag: inout Di
     unsafe {
         let sp = p_advance(inout p)
         let name_t = p_expect(inout p, TK_IDENT(), "expected struct name", inout diag)
-        var tparams = intpool_new(4)
-        if p_match(inout p, TK_LBRACKET()) {
-            if not p_check(p, TK_RBRACKET()) {
-                while not p_check(p, TK_EOF()) {
-                    let tp = p_expect(inout p, TK_IDENT(), "expected type parameter name", inout diag)
-                    let tpid = ast_alloc(inout ar, NK_IDENT(), p.file_id, tp.line, tp.col)
-                    ar.ptr[usize(tpid)].name_start = tp.start
-                    ar.ptr[usize(tpid)].name_len = tp.len
-                    intpool_push(inout tparams, tpid)
-                    if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RBRACKET()) {
-                        break
-                    }
-                }
-            }
-            p_expect(inout p, TK_RBRACKET(), "expected ']'", inout diag)
-        }
+        var tparams = parse_type_params(inout p, inout ar, inout diag)
         p_expect(inout p, TK_LBRACE(), "expected '{'", inout diag)
 
         var fields = intpool_new(8)
         while not p_check(p, TK_RBRACE()) and not p_check(p, TK_EOF()) {
-            var field_priv: i32 = 0
-            if p_match(inout p, TK_PRIV()) {
-                field_priv = 1
-            } else {
-                let _ = p_match(inout p, TK_PUB())
+            var field_priv: i32 = 1 // private by default
+            if p_match(inout p, TK_PUB()) {
+                field_priv = 0
+            } else if p_match(inout p, TK_PRIV()) {
+                field_priv = 2 // explicit priv (also marks owned raw-ptr/slice handle for Stage 1 MVS)
             }
             let fn_t = p_expect(inout p, TK_IDENT(), "expected field name", inout diag)
             p_expect(inout p, TK_COLON(), "expected ':'", inout diag)
@@ -403,22 +755,7 @@ fn parse_enum(p: inout Parser, ar: inout AstArena, is_pub: i32, diag: inout Diag
     unsafe {
         let sp = p_advance(inout p)
         let name_t = p_expect(inout p, TK_IDENT(), "expected enum name", inout diag)
-        var tparams = intpool_new(4)
-        if p_match(inout p, TK_LBRACKET()) {
-            if not p_check(p, TK_RBRACKET()) {
-                while not p_check(p, TK_EOF()) {
-                    let tp = p_expect(inout p, TK_IDENT(), "expected type parameter name", inout diag)
-                    let tpid = ast_alloc(inout ar, NK_IDENT(), p.file_id, tp.line, tp.col)
-                    ar.ptr[usize(tpid)].name_start = tp.start
-                    ar.ptr[usize(tpid)].name_len = tp.len
-                    intpool_push(inout tparams, tpid)
-                    if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RBRACKET()) {
-                        break
-                    }
-                }
-            }
-            p_expect(inout p, TK_RBRACKET(), "expected ']'", inout diag)
-        }
+        var tparams = parse_type_params(inout p, inout ar, inout diag)
         p_expect(inout p, TK_LBRACE(), "expected '{'", inout diag)
 
         var vars = intpool_new(8)
@@ -592,11 +929,204 @@ fn parse_const(p: inout Parser, ar: inout AstArena, is_pub: i32, diag: inout Dia
     }
 }
 
+fn parse_effect_clause(p: inout Parser, ar: inout AstArena, out_user_effs: inout IntPool, diag: inout DiagBuf) -> i32 {
+    unsafe {
+        var eff_bits: i32 = 0
+        if not (p_check(p, TK_SLASH()) and p_peek_at(p, 1).kind == TK_IDENT()) {
+            return 0
+        }
+        p_advance(inout p) // '/'
+        while not p_check(p, TK_EOF()) {
+            var et = p_expect(inout p, TK_IDENT(), "expected effect name", inout diag)
+            let ename = tok_text(ar, et)
+            if bytes_eq(ename, "Alloc") or bytes_eq(ename, "Allocator") {
+                eff_bits = eff_bits | 4
+            } else if bytes_eq(ename, "Fs") {
+                eff_bits = eff_bits | 8
+            } else if bytes_eq(ename, "Async") {
+                eff_bits = eff_bits | 16
+            } else if bytes_eq(ename, "Yield") {
+                eff_bits = eff_bits | 32
+            } else if bytes_eq(ename, "no_alloc") {
+                eff_bits = eff_bits | 64
+            } else if bytes_eq(ename, "send") {
+                eff_bits = eff_bits | 4194304
+            } else if bytes_eq(ename, "sync") {
+                eff_bits = eff_bits | 8388608
+            } else {
+                var mod_nid: i32 = 0
+                if p_match(inout p, TK_DOT()) {
+                    mod_nid = ast_alloc(inout ar, NK_IDENT(), p.file_id, et.line, et.col)
+                    ar.ptr[usize(mod_nid)].name_start = et.start
+                    ar.ptr[usize(mod_nid)].name_len = et.len
+                    et = p_expect(inout p, TK_IDENT(), "expected effect name after '.'", inout diag)
+                }
+                let eid = ast_alloc(inout ar, NK_TY_NAMED(), p.file_id, et.line, et.col)
+                ar.ptr[usize(eid)].name_start = et.start
+                ar.ptr[usize(eid)].name_len = et.len
+                ar.ptr[usize(eid)].c = mod_nid
+                intpool_push(inout out_user_effs, eid)
+                eff_bits = eff_bits | 128
+            }
+            if not p_match(inout p, TK_PLUS()) {
+                break
+            }
+        }
+        return eff_bits
+    }
+}
+
+fn parse_fn_type(p: inout Parser, ar: inout AstArena, sp: Token, is_owned: i32, diag: inout DiagBuf) -> i32 {
+    unsafe {
+        p_expect(inout p, TK_LPAREN(), "expected '(' in function type", inout diag)
+        var params = intpool_new(4)
+        if not p_check(p, TK_RPAREN()) {
+            while not p_check(p, TK_EOF()) {
+                var mode = MODE_LET()
+                var pn_start: i32 = 0
+                var pn_len: i32 = 0
+                var p_line = p_peek(p).line
+                var p_col = p_peek(p).col
+                if p_peek(p).kind == TK_IDENT() and p_peek_at(p, 1).kind == TK_COLON() {
+                    let nt = p_advance(inout p)
+                    p_advance(inout p) // ':'
+                    pn_start = nt.start
+                    pn_len = nt.len
+                    p_line = nt.line
+                    p_col = nt.col
+                }
+                if p_match(inout p, TK_LET()) { mode = MODE_LET() }
+                else if p_match(inout p, TK_INOUT()) { mode = MODE_INOUT() }
+                else if p_match(inout p, TK_SINK()) { mode = MODE_SINK() }
+                let ty_ref = parse_type(inout p, inout ar, inout diag)
+                let pid = ast_alloc(inout ar, NK_PARAM(), p.file_id, p_line, p_col)
+                ar.ptr[usize(pid)].name_start = pn_start
+                ar.ptr[usize(pid)].name_len = pn_len
+                ar.ptr[usize(pid)].a = mode
+                ar.ptr[usize(pid)].b = ty_ref
+                intpool_push(inout params, pid)
+                if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RPAREN()) {
+                    break
+                }
+            }
+        }
+        p_expect(inout p, TK_RPAREN(), "expected ')' in function type", inout diag)
+        var ret_ty: i32 = 0
+        if p_match(inout p, TK_ARROW()) {
+            ret_ty = parse_type(inout p, inout ar, inout diag)
+        }
+        var user_effs = intpool_new(4)
+        let eff_bits = parse_effect_clause(inout p, inout ar, inout user_effs, inout diag)
+        var eff_start: i32 = 0
+        let eff_count = i32(user_effs.len)
+        if eff_count > 0 {
+            eff_start = ast_copy_list(inout ar, user_effs)
+        }
+        mem_free(user_effs.ptr as *mut u8)
+        let pstart = ast_copy_list(inout ar, params)
+        let id = ast_alloc(inout ar, NK_TY_FN(), p.file_id, sp.line, sp.col)
+        ar.ptr[usize(id)].a = pstart
+        ar.ptr[usize(id)].b = i32(params.len)
+        ar.ptr[usize(id)].c = ret_ty
+        ar.ptr[usize(id)].d = eff_start
+        ar.ptr[usize(id)].pad = is_owned | eff_bits
+        ar.ptr[usize(id)].int_val = u64(eff_count)
+        mem_free(params.ptr as *mut u8)
+        return id
+    }
+}
+
+fn parse_closure(p: inout Parser, ar: inout AstArena, sp: Token, is_move: i32, diag: inout DiagBuf) -> i32 {
+    unsafe {
+        p_expect(inout p, TK_PIPE(), "expected '|'", inout diag)
+        var params = intpool_new(4)
+        if not p_check(p, TK_PIPE()) {
+            while not p_check(p, TK_EOF()) {
+                var mode = MODE_LET()
+                if p_match(inout p, TK_LET()) { mode = MODE_LET() }
+                else if p_match(inout p, TK_INOUT()) { mode = MODE_INOUT() }
+                else if p_match(inout p, TK_SINK()) { mode = MODE_SINK() }
+                let nt = p_expect(inout p, TK_IDENT(), "expected closure parameter name", inout diag)
+                var ty_ref: i32 = 0
+                if p_match(inout p, TK_COLON()) {
+                    if p_match(inout p, TK_LET()) { mode = MODE_LET() }
+                    else if p_match(inout p, TK_INOUT()) { mode = MODE_INOUT() }
+                    else if p_match(inout p, TK_SINK()) { mode = MODE_SINK() }
+                    ty_ref = parse_type(inout p, inout ar, inout diag)
+                }
+                let pid = ast_alloc(inout ar, NK_PARAM(), p.file_id, nt.line, nt.col)
+                ar.ptr[usize(pid)].name_start = nt.start
+                ar.ptr[usize(pid)].name_len = nt.len
+                ar.ptr[usize(pid)].a = mode
+                ar.ptr[usize(pid)].b = ty_ref
+                intpool_push(inout params, pid)
+                if not p_match(inout p, TK_COMMA()) or p_check(p, TK_PIPE()) {
+                    break
+                }
+            }
+        }
+        p_expect(inout p, TK_PIPE(), "expected '|' after closure parameters", inout diag)
+        var ret_ty: i32 = 0
+        if p_match(inout p, TK_ARROW()) {
+            ret_ty = parse_type(inout p, inout ar, inout diag)
+        }
+        var user_effs = intpool_new(4)
+        let eff_bits = parse_effect_clause(inout p, inout ar, inout user_effs, inout diag)
+        var eff_start: i32 = 0
+        let eff_count = i32(user_effs.len)
+        if eff_count > 0 {
+            eff_start = ast_copy_list(inout ar, user_effs)
+        }
+        mem_free(user_effs.ptr as *mut u8)
+        var body: i32 = 0
+        if p_check(p, TK_LBRACE()) {
+            body = parse_block(inout p, inout ar, inout diag)
+        } else {
+            body = parse_expr(inout p, inout ar, inout diag)
+        }
+        let pstart = ast_copy_list(inout ar, params)
+        let id = ast_alloc(inout ar, NK_CLOSURE(), p.file_id, sp.line, sp.col)
+        ar.ptr[usize(id)].a = pstart
+        ar.ptr[usize(id)].b = i32(params.len)
+        ar.ptr[usize(id)].c = ret_ty
+        ar.ptr[usize(id)].d = body
+        ar.ptr[usize(id)].pad = is_move | eff_bits
+        ar.ptr[usize(id)].name_start = eff_start
+        ar.ptr[usize(id)].name_len = eff_count
+        ar.ptr[usize(id)].int_val = 0
+        mem_free(params.ptr as *mut u8)
+        return id
+    }
+}
+
 fn parse_type(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i32 {
     unsafe {
         let t = p_peek(p)
+        if t.kind == TK_LPAREN() {
+            p_advance(inout p)
+            let inner = parse_type(inout p, inout ar, inout diag)
+            p_expect(inout p, TK_RPAREN(), "expected ')'", inout diag)
+            return inner
+        }
+        if t.kind == TK_FN() {
+            p_advance(inout p)
+            return parse_fn_type(inout p, inout ar, t, 0, inout diag)
+        }
+        if t.kind == TK_IDENT() and bytes_eq(tok_text(ar, t), "own") and p_peek_at(p, 1).kind == TK_FN() {
+            p_advance(inout p) // 'own'
+            p_advance(inout p) // 'fn'
+            return parse_fn_type(inout p, inout ar, t, 1, inout diag)
+        }
         if t.kind == TK_IDENT() {
             p_advance(inout p)
+            var mod_nid: i32 = 0
+            var name_t = t
+            if p_match(inout p, TK_DOT()) {
+                mod_nid = ast_alloc(inout ar, NK_IDENT(), p.file_id, t.line, t.col)
+                ar.ptr[usize(mod_nid)].name_start = t.start
+                ar.ptr[usize(mod_nid)].name_len = t.len
+                name_t = p_expect(inout p, TK_IDENT(), "expected type name after '.'", inout diag)
+            }
             if p_match(inout p, TK_LBRACKET()) {
                 var gargs = intpool_new(4)
                 if not p_check(p, TK_RBRACKET()) {
@@ -610,17 +1140,19 @@ fn parse_type(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i32 {
                 }
                 p_expect(inout p, TK_RBRACKET(), "expected ']'", inout diag)
                 let gstart = ast_copy_list(inout ar, gargs)
-                let gid = ast_alloc(inout ar, NK_TY_GENERIC(), p.file_id, t.line, t.col)
-                ar.ptr[usize(gid)].name_start = t.start
-                ar.ptr[usize(gid)].name_len = t.len
+                let gid = ast_alloc(inout ar, NK_TY_GENERIC(), p.file_id, name_t.line, name_t.col)
+                ar.ptr[usize(gid)].name_start = name_t.start
+                ar.ptr[usize(gid)].name_len = name_t.len
                 ar.ptr[usize(gid)].a = gstart
                 ar.ptr[usize(gid)].b = i32(gargs.len)
+                ar.ptr[usize(gid)].c = mod_nid
                 mem_free(gargs.ptr as *mut u8)
                 return gid
             }
-            let id = ast_alloc(inout ar, NK_TY_NAMED(), p.file_id, t.line, t.col)
-            ar.ptr[usize(id)].name_start = t.start
-            ar.ptr[usize(id)].name_len = t.len
+            let id = ast_alloc(inout ar, NK_TY_NAMED(), p.file_id, name_t.line, name_t.col)
+            ar.ptr[usize(id)].name_start = name_t.start
+            ar.ptr[usize(id)].name_len = name_t.len
+            ar.ptr[usize(id)].c = mod_nid
             return id
         }
         if t.kind == TK_LBRACKET() {
@@ -696,18 +1228,34 @@ fn parse_ply_or_with(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -
         // Parse one or more `EffectName(h1, h2)` separated by `,`, then `{ body }`
         var eff_names_start = intpool_new(4)
         var eff_names_len = intpool_new(4)
+        var eff_mod_nids = intpool_new(4)
         var eff_hstarts = intpool_new(4)
         var eff_hcounts = intpool_new(4)
         while not p_check(p, TK_EOF()) {
-            let en = p_expect(inout p, TK_IDENT(), "expected effect name after 'with'/'ply'", inout diag)
+            var en = p_expect(inout p, TK_IDENT(), "expected effect name after 'with'/'ply'", inout diag)
+            var eff_mod: i32 = 0
+            if p_match(inout p, TK_DOT()) {
+                eff_mod = ast_alloc(inout ar, NK_IDENT(), p.file_id, en.line, en.col)
+                ar.ptr[usize(eff_mod)].name_start = en.start
+                ar.ptr[usize(eff_mod)].name_len = en.len
+                en = p_expect(inout p, TK_IDENT(), "expected effect name after '.'", inout diag)
+            }
             p_expect(inout p, TK_LPAREN(), "expected '('", inout diag)
             var handlers = intpool_new(4)
             if not p_check(p, TK_RPAREN()) {
                 while not p_check(p, TK_EOF()) {
                     let ht = p_expect(inout p, TK_IDENT(), "expected handler function name", inout diag)
-                    let hid = ast_alloc(inout ar, NK_IDENT(), p.file_id, ht.line, ht.col)
+                    var hid = ast_alloc(inout ar, NK_IDENT(), p.file_id, ht.line, ht.col)
                     ar.ptr[usize(hid)].name_start = ht.start
                     ar.ptr[usize(hid)].name_len = ht.len
+                    if p_match(inout p, TK_DOT()) {
+                        let ht2 = p_expect(inout p, TK_IDENT(), "expected handler function name after '.'", inout diag)
+                        let fid = ast_alloc(inout ar, NK_FIELD_EXPR(), p.file_id, ht.line, ht.col)
+                        ar.ptr[usize(fid)].a = hid
+                        ar.ptr[usize(fid)].name_start = ht2.start
+                        ar.ptr[usize(fid)].name_len = ht2.len
+                        hid = fid
+                    }
                     intpool_push(inout handlers, hid)
                     if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RPAREN()) {
                         break
@@ -718,6 +1266,7 @@ fn parse_ply_or_with(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -
             let hstart = ast_copy_list(inout ar, handlers)
             intpool_push(inout eff_names_start, en.start)
             intpool_push(inout eff_names_len, en.len)
+            intpool_push(inout eff_mod_nids, eff_mod)
             intpool_push(inout eff_hstarts, hstart)
             intpool_push(inout eff_hcounts, i32(handlers.len))
             mem_free(handlers.ptr as *mut u8)
@@ -736,6 +1285,7 @@ fn parse_ply_or_with(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -
             ar.ptr[usize(wid)].a = eff_hstarts.ptr[ui]
             ar.ptr[usize(wid)].b = eff_hcounts.ptr[ui]
             ar.ptr[usize(wid)].c = inner_blk
+            ar.ptr[usize(wid)].d = eff_mod_nids.ptr[ui]
             root_wid = wid
             if idx > 0 {
                 // Wrap inner NK_WITH as tail expression of a synthetic NK_BLOCK so every NK_WITH.c is an NK_BLOCK
@@ -749,6 +1299,7 @@ fn parse_ply_or_with(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -
         }
         mem_free(eff_names_start.ptr as *mut u8)
         mem_free(eff_names_len.ptr as *mut u8)
+        mem_free(eff_mod_nids.ptr as *mut u8)
         mem_free(eff_hstarts.ptr as *mut u8)
         mem_free(eff_hcounts.ptr as *mut u8)
         return root_wid
@@ -1023,11 +1574,85 @@ fn parse_postfix(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i3
                 p_advance(inout p)
                 let ft = p_expect(inout p, TK_IDENT(), "expected field name", inout diag)
                 let en = ar.ptr[usize(e)]
-                // NK_FIELD_EXPR: a = obj, name = field
+                // Qualified struct literal: mod.Point { ... } or mod.Box[i64] { ... }
+                if en.kind == NK_IDENT() and p.allow_struct_lit and p_check(p, TK_LBRACE()) {
+                    let ty_ref = ast_alloc(inout ar, NK_TY_NAMED(), p.file_id, ft.line, ft.col)
+                    ar.ptr[usize(ty_ref)].name_start = ft.start
+                    ar.ptr[usize(ty_ref)].name_len = ft.len
+                    ar.ptr[usize(ty_ref)].c = e
+                    e = parse_struct_lit(inout p, inout ar, ft, ty_ref, inout diag)
+                    continue
+                }
+                if en.kind == NK_IDENT() and p.allow_struct_lit and p_is_generic_struct_lit(p) {
+                    p_advance(inout p) // '['
+                    var gargs = intpool_new(4)
+                    if not p_check(p, TK_RBRACKET()) {
+                        while not p_check(p, TK_EOF()) {
+                            intpool_push(inout gargs, parse_type(inout p, inout ar, inout diag))
+                            if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RBRACKET()) {
+                                break
+                            }
+                        }
+                    }
+                    p_expect(inout p, TK_RBRACKET(), "expected ']'", inout diag)
+                    let gstart = ast_copy_list(inout ar, gargs)
+                    let ty_ref = ast_alloc(inout ar, NK_TY_GENERIC(), p.file_id, ft.line, ft.col)
+                    ar.ptr[usize(ty_ref)].name_start = ft.start
+                    ar.ptr[usize(ty_ref)].name_len = ft.len
+                    ar.ptr[usize(ty_ref)].a = gstart
+                    ar.ptr[usize(ty_ref)].b = i32(gargs.len)
+                    ar.ptr[usize(ty_ref)].c = e
+                    mem_free(gargs.ptr as *mut u8)
+                    e = parse_struct_lit(inout p, inout ar, ft, ty_ref, inout diag)
+                    continue
+                }
+                // Qualified generic associated call: mod.Box[i64].new(...)
+                if en.kind == NK_IDENT() and p_is_generic_assoc_call(p, ar) {
+                    p_advance(inout p) // '['
+                    var gargs = intpool_new(4)
+                    if not p_check(p, TK_RBRACKET()) {
+                        while not p_check(p, TK_EOF()) {
+                            intpool_push(inout gargs, parse_type(inout p, inout ar, inout diag))
+                            if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RBRACKET()) {
+                                break
+                            }
+                        }
+                    }
+                    p_expect(inout p, TK_RBRACKET(), "expected ']'", inout diag)
+                    let gstart = ast_copy_list(inout ar, gargs)
+                    let ty_ref = ast_alloc(inout ar, NK_TY_GENERIC(), p.file_id, ft.line, ft.col)
+                    ar.ptr[usize(ty_ref)].name_start = ft.start
+                    ar.ptr[usize(ty_ref)].name_len = ft.len
+                    ar.ptr[usize(ty_ref)].a = gstart
+                    ar.ptr[usize(ty_ref)].b = i32(gargs.len)
+                    ar.ptr[usize(ty_ref)].c = e
+                    mem_free(gargs.ptr as *mut u8)
+                    e = ty_ref
+                    continue
+                }
+                // NK_FIELD_EXPR: a = obj, name = field, b = optional method targs_start, c = method targs_count
                 let fid = ast_alloc(inout ar, NK_FIELD_EXPR(), p.file_id, en.line, en.col)
                 ar.ptr[usize(fid)].a = e
                 ar.ptr[usize(fid)].name_start = ft.start
                 ar.ptr[usize(fid)].name_len = ft.len
+                if p_is_generic_call(p) {
+                    p_advance(inout p) // '['
+                    var targs = intpool_new(4)
+                    if not p_check(p, TK_RBRACKET()) {
+                        while not p_check(p, TK_EOF()) {
+                            let tr = parse_type(inout p, inout ar, inout diag)
+                            intpool_push(inout targs, tr)
+                            if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RBRACKET()) {
+                                break
+                            }
+                        }
+                    }
+                    p_expect(inout p, TK_RBRACKET(), "expected ']'", inout diag)
+                    let tstart = ast_copy_list(inout ar, targs)
+                    ar.ptr[usize(fid)].b = tstart
+                    ar.ptr[usize(fid)].c = i32(targs.len)
+                    mem_free(targs.ptr as *mut u8)
+                }
                 e = fid
             } else if k == TK_QUESTION() {
                 p_advance(inout p)
@@ -1126,6 +1751,10 @@ fn parse_primary(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i3
             ar.ptr[usize(id)].name_len = t.len
             return id
         }
+        if t.kind == TK_FSTRING() {
+            p_advance(inout p)
+            return parse_fstring(inout p, inout ar, t, inout diag)
+        }
         if t.kind == TK_TRUE() {
             p_advance(inout p)
             let id = ast_alloc(inout ar, NK_BOOL(), p.file_id, t.line, t.col)
@@ -1184,6 +1813,13 @@ fn parse_primary(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i3
             p_expect(inout p, TK_RPAREN(), "expected ')'", inout diag)
             return inner
         }
+        if t.kind == TK_PIPE() {
+            return parse_closure(inout p, inout ar, t, 0, inout diag)
+        }
+        if t.kind == TK_IDENT() and bytes_eq(tok_text(ar, t), "move") and p_peek_at(p, 1).kind == TK_PIPE() {
+            p_advance(inout p) // 'move'
+            return parse_closure(inout p, inout ar, t, 1, inout diag)
+        }
         if t.kind == TK_IDENT() {
             p_advance(inout p)
             if p.allow_struct_lit and p_check(p, TK_LBRACE()) {
@@ -1195,7 +1831,7 @@ fn parse_primary(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i3
                 let ty_ref = parse_type(inout p, inout ar, inout diag)
                 return parse_struct_lit(inout p, inout ar, t, ty_ref, inout diag)
             }
-            if p_is_generic_call(p) {
+            if p_is_generic_call(p) or p_is_generic_assoc_call(p, ar) {
                 let saved_pos = p.pos - 1
                 p.pos = saved_pos
                 return parse_type(inout p, inout ar, inout diag)
@@ -1211,9 +1847,240 @@ fn parse_primary(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf) -> i3
     }
 }
 
+fn p_fstr_is_ws(ch: u8) -> bool {
+    return ch == b' ' or ch == b'\t' or ch == b'\n' or ch == b'\r'
+}
+
+fn p_fstr_hex_val(ch: u8) -> u8 {
+    if ch >= b'0' and ch <= b'9' { return ch - b'0' }
+    if ch >= b'a' and ch <= b'f' { return ch - b'a' + 10 }
+    if ch >= b'A' and ch <= b'F' { return ch - b'A' + 10 }
+    return 0
+}
+
+fn p_fstr_hex_dig(v: u8) -> u8 {
+    let d = v & 15
+    if d < 10 { return b'0' + d }
+    return b'a' + (d - 10)
+}
+
+fn p_fstr_emit_str(ar: inout AstArena, file_name: [u8], line: i32, col: i32, raw: [u8]) -> i32 {
+    unsafe {
+        var qb = bytebuf_new(raw.len + 8)
+        bytebuf_push(inout qb, b'"')
+        var i: usize = 0
+        while i < raw.len {
+            let c = raw[i]
+            if c == b'\\' { bytebuf_append(inout qb, "\\\\") }
+            else if c == b'"' { bytebuf_append(inout qb, "\\\"") }
+            else if c == b'\n' { bytebuf_append(inout qb, "\\n") }
+            else if c == b'\r' { bytebuf_append(inout qb, "\\r") }
+            else if c == b'\t' { bytebuf_append(inout qb, "\\t") }
+            else if c == 0 { bytebuf_append(inout qb, "\\0") }
+            else if c < 32 or c == 127 {
+                bytebuf_append(inout qb, "\\x")
+                bytebuf_push(inout qb, p_fstr_hex_dig(c >> 4))
+                bytebuf_push(inout qb, p_fstr_hex_dig(c))
+            } else {
+                bytebuf_push(inout qb, c)
+            }
+            i += 1
+        }
+        bytebuf_push(inout qb, b'"')
+        let qlen = i32(qb.len)
+        let sfid = ast_intern_name_in_file(inout ar, file_name, bytebuf_slice(qb))
+        mem_free(qb.ptr)
+        let id = ast_alloc(inout ar, NK_STRING(), sfid, line, col)
+        ar.ptr[usize(id)].name_start = 0
+        ar.ptr[usize(id)].name_len = qlen
+        return id
+    }
+}
+
+fn parse_fstring(p: inout Parser, ar: inout AstArena, t: Token, diag: inout DiagBuf) -> i32 {
+    unsafe {
+        var parts = intpool_new(8)
+        if t.len < 3 {
+            let empty_id = p_fstr_emit_str(inout ar, p.file_name, t.line, t.col, "")
+            intpool_push(inout parts, empty_id)
+            let pstart_e = ast_copy_list(inout ar, parts)
+            mem_free(parts.ptr as *mut u8)
+            let fid_e = ast_alloc(inout ar, NK_FSTRING(), p.file_id, t.line, t.col)
+            ar.ptr[usize(fid_e)].a = pstart_e
+            ar.ptr[usize(fid_e)].b = 1
+            ar.ptr[usize(fid_e)].pad = 0
+            return fid_e
+        }
+        let full_src = ar.sources.ptr[usize(p.file_id)].src
+        let r_start = usize(t.start + 2)
+        var r_end = usize(t.start + t.len - 1)
+        if r_end > full_src.len { r_end = full_src.len }
+        let raw_len = r_end - r_start
+        var lit = bytebuf_new(32)
+        var i: usize = 0
+        while i < raw_len {
+            let ch = full_src[r_start + i]
+            if ch == b'\\' {
+                i += 1
+                if i < raw_len {
+                    let esc = full_src[r_start + i]
+                    i += 1
+                    if esc == b'n' { bytebuf_push(inout lit, b'\n') }
+                    else if esc == b'r' { bytebuf_push(inout lit, b'\r') }
+                    else if esc == b't' { bytebuf_push(inout lit, b'\t') }
+                    else if esc == b'0' { bytebuf_push(inout lit, 0) }
+                    else if esc == b'\\' { bytebuf_push(inout lit, b'\\') }
+                    else if esc == b'"' { bytebuf_push(inout lit, b'"') }
+                    else if esc == b'\'' { bytebuf_push(inout lit, b'\'') }
+                    else if esc == b'x' and i + 1 < raw_len {
+                        let hi = p_fstr_hex_val(full_src[r_start + i])
+                        let lo = p_fstr_hex_val(full_src[r_start + i + 1])
+                        i += 2
+                        bytebuf_push(inout lit, u8(hi * 16 + lo))
+                    } else {
+                        bytebuf_push(inout lit, esc)
+                    }
+                }
+                continue
+            }
+            if ch == b'{' {
+                if i + 1 < raw_len and full_src[r_start + i + 1] == b'{' {
+                    bytebuf_push(inout lit, b'{')
+                    i += 2
+                    continue
+                }
+                if lit.len > 0 {
+                    intpool_push(inout parts, p_fstr_emit_str(inout ar, p.file_name, t.line, t.col, bytebuf_slice(lit)))
+                    lit.len = 0
+                }
+                var j = i + 1
+                var bdepth: i32 = 0
+                var pdepth: i32 = 0
+                var sdepth: i32 = 0
+                var colon_pos: i64 = -1
+                var found_close = false
+                while j < raw_len {
+                    let c = full_src[r_start + j]
+                    if c == b'"' {
+                        j += 1
+                        while j < raw_len and full_src[r_start + j] != b'"' {
+                            if full_src[r_start + j] == b'\\' and j + 1 < raw_len { j += 2 }
+                            else { j += 1 }
+                        }
+                        if j < raw_len { j += 1 }
+                        continue
+                    }
+                    if c == b'b' and j + 1 < raw_len and full_src[r_start + j + 1] == b'\'' {
+                        j += 2
+                        if j < raw_len and full_src[r_start + j] == b'\\' and j + 1 < raw_len { j += 2 }
+                        else if j < raw_len { j += 1 }
+                        if j < raw_len and full_src[r_start + j] == b'\'' { j += 1 }
+                        continue
+                    }
+                    if c == b'{' { bdepth += 1 }
+                    else if c == b'}' {
+                        if bdepth == 0 {
+                            found_close = true
+                            break
+                        }
+                        bdepth -= 1
+                    } else if c == b'(' { pdepth += 1 }
+                    else if c == b')' { if pdepth > 0 { pdepth -= 1 } }
+                    else if c == b'[' { sdepth += 1 }
+                    else if c == b']' { if sdepth > 0 { sdepth -= 1 } }
+                    else if c == b':' and bdepth == 0 and pdepth == 0 and sdepth == 0 {
+                        colon_pos = i64(j)
+                    }
+                    j += 1
+                }
+                if not found_close {
+                    diag_error(inout diag, p.file_name, t.line, t.col, "unclosed '{' in format string (use '{{' for a literal brace)")
+                    break
+                }
+                var expr_lo = i + 1
+                var expr_hi = j
+                var spec_kind: i32 = 0
+                var spec_prec: i32 = 0
+                if colon_pos >= 0 {
+                    expr_hi = usize(colon_pos)
+                    var sp_lo = usize(colon_pos) + 1
+                    var sp_hi = j
+                    while sp_lo < sp_hi and p_fstr_is_ws(full_src[r_start + sp_lo]) { sp_lo += 1 }
+                    while sp_hi > sp_lo and p_fstr_is_ws(full_src[r_start + sp_hi - 1]) { sp_hi -= 1 }
+                    let slen = sp_hi - sp_lo
+                    if slen == 0 {
+                        spec_kind = 0
+                    } else if slen == 1 and full_src[r_start + sp_lo] == b'x' {
+                        spec_kind = 1
+                    } else if slen == 1 and full_src[r_start + sp_lo] == b'X' {
+                        spec_kind = 2
+                    } else if slen == 2 and full_src[r_start + sp_lo] == b'.' and full_src[r_start + sp_lo + 1] >= b'0' and full_src[r_start + sp_lo + 1] <= b'9' {
+                        spec_kind = 3
+                        spec_prec = i32(full_src[r_start + sp_lo + 1] - b'0')
+                    } else {
+                        diag_error(inout diag, p.file_name, t.line, t.col, "invalid format specifier in format string")
+                    }
+                }
+                while expr_lo < expr_hi and p_fstr_is_ws(full_src[r_start + expr_lo]) { expr_lo += 1 }
+                while expr_hi > expr_lo and p_fstr_is_ws(full_src[r_start + expr_hi - 1]) { expr_hi -= 1 }
+                if expr_lo >= expr_hi {
+                    diag_error(inout diag, p.file_name, t.line, t.col, "empty interpolation '{}' in format string")
+                } else {
+                    let expr_slice = full_src[r_start + expr_lo..r_start + expr_hi]
+                    let efid = ast_intern_name_in_file(inout ar, p.file_name, expr_slice)
+                    let esrc = ar.sources.ptr[usize(efid)].src
+                    var sub_toks = tokvec_new(16)
+                    lex_source(p.file_name, efid, esrc, inout sub_toks, inout diag)
+                    var sub_p = parser_new(sub_toks, efid, p.file_name)
+                    let expr_id = parse_expr(inout sub_p, inout ar, inout diag)
+                    if not p_check(sub_p, TK_EOF()) {
+                        diag_error(inout diag, p.file_name, t.line, t.col, "unexpected token inside format string interpolation")
+                    }
+                    mem_free(sub_toks.ptr as *mut u8)
+                    let arg_id = ast_alloc(inout ar, NK_FMT_ARG(), p.file_id, t.line, t.col)
+                    ar.ptr[usize(arg_id)].a = expr_id
+                    ar.ptr[usize(arg_id)].b = spec_kind
+                    ar.ptr[usize(arg_id)].c = spec_prec
+                    intpool_push(inout parts, arg_id)
+                }
+                i = j + 1
+                continue
+            }
+            if ch == b'}' {
+                if i + 1 < raw_len and full_src[r_start + i + 1] == b'}' {
+                    bytebuf_push(inout lit, b'}')
+                    i += 2
+                    continue
+                }
+                diag_error(inout diag, p.file_name, t.line, t.col, "unmatched '}' in format string (use '}}' for a literal brace)")
+                i += 1
+                continue
+            }
+            bytebuf_push(inout lit, ch)
+            i += 1
+        }
+        if lit.len > 0 or parts.len == 0 {
+            intpool_push(inout parts, p_fstr_emit_str(inout ar, p.file_name, t.line, t.col, bytebuf_slice(lit)))
+        }
+        mem_free(lit.ptr)
+        let pstart = ast_copy_list(inout ar, parts)
+        let pcount = i32(parts.len)
+        mem_free(parts.ptr as *mut u8)
+        let fid = ast_alloc(inout ar, NK_FSTRING(), p.file_id, t.line, t.col)
+        ar.ptr[usize(fid)].a = pstart
+        ar.ptr[usize(fid)].b = pcount
+        ar.ptr[usize(fid)].pad = 0
+        return fid
+    }
+}
+
 // Look ahead from current '[' to see if matching ']' is immediately followed by '('
 fn p_is_generic_call(p: let Parser) -> bool {
     if not p_check(p, TK_LBRACKET()) {
+        return false
+    }
+    let t1k = p_peek_at(p, 1).kind
+    if t1k != TK_IDENT() and t1k != TK_FN() and t1k != TK_STAR() and t1k != TK_LBRACKET() and t1k != TK_LPAREN() {
         return false
     }
     var off: usize = 1
@@ -1229,6 +2096,54 @@ fn p_is_generic_call(p: let Parser) -> bool {
         return false
     }
     return p_peek_at(p, off).kind == TK_LPAREN()
+}
+
+fn p_is_prim_type_tok(ar: let AstArena, t: Token) -> bool {
+    if t.kind != TK_IDENT() {
+        return false
+    }
+    let s = tok_text(ar, t)
+    return bytes_eq(s, "i8") or bytes_eq(s, "i16") or bytes_eq(s, "i32") or bytes_eq(s, "i64") or bytes_eq(s, "isize") or bytes_eq(s, "u8") or bytes_eq(s, "u16") or bytes_eq(s, "u32") or bytes_eq(s, "u64") or bytes_eq(s, "usize") or bytes_eq(s, "f32") or bytes_eq(s, "f64") or bytes_eq(s, "bool") or bytes_eq(s, "void")
+}
+
+// Look ahead from current '[' to recognize generic associated calls like Box[i64].new(...)
+// or Pair[Point, i64].make(...) without breaking value indexing like points[i].length(),
+// nodes[usize(cur)].key, or arr[*idx].field.
+fn p_is_generic_assoc_call(p: let Parser, ar: let AstArena) -> bool {
+    if not p_check(p, TK_LBRACKET()) {
+        return false
+    }
+    let t1 = p_peek_at(p, 1)
+    let t2 = p_peek_at(p, 2)
+    let t3 = p_peek_at(p, 3)
+    var starts_type = false
+    if p_is_prim_type_tok(ar, t1) and (t2.kind == TK_RBRACKET() or t2.kind == TK_COMMA()) {
+        starts_type = true
+    } else if t1.kind == TK_STAR() and t2.kind == TK_MUT() {
+        starts_type = true
+    } else if t1.kind == TK_STAR() and p_is_prim_type_tok(ar, t2) and (t3.kind == TK_RBRACKET() or t3.kind == TK_COMMA()) {
+        starts_type = true
+    } else if t1.kind == TK_LBRACKET() {
+        starts_type = true
+    }
+    var has_comma_d1 = false
+    var off: usize = 1
+    var depth: i32 = 1
+    while p.pos + off < p.toks.len and depth > 0 {
+        let tk = p_peek_at(p, off).kind
+        if tk == TK_LBRACKET() { depth += 1 }
+        else if tk == TK_RBRACKET() { depth -= 1 }
+        else if tk == TK_COMMA() and depth == 1 { has_comma_d1 = true }
+        else if tk == TK_EOF() { return false }
+        off += 1
+    }
+    if depth != 0 {
+        return false
+    }
+    if not starts_type and not has_comma_d1 {
+        return false
+    }
+    return p_peek_at(p, off).kind == TK_DOT() and p_peek_at(p, off + 1).kind == TK_IDENT()
 }
 
 // Look ahead from current '[' to see if matching ']' is immediately followed by '{'
@@ -1496,9 +2411,62 @@ fn parse_single_pattern(p: inout Parser, ar: inout AstArena, diag: inout DiagBuf
                 qual_id = ast_alloc(inout ar, NK_IDENT(), p.file_id, pt.line, pt.col)
                 ar.ptr[usize(qual_id)].name_start = pt.start
                 ar.ptr[usize(qual_id)].name_len = pt.len
-                let vt = p_expect(inout p, TK_IDENT(), "expected variant name", inout diag)
-                vstart = vt.start
-                vlen = vt.len
+                let vt = p_expect(inout p, TK_IDENT(), "expected variant or type name", inout diag)
+                if p_match(inout p, TK_DOT()) {
+                    // mod.Enum.Variant(...)
+                    let enum_q = ast_alloc(inout ar, NK_IDENT(), p.file_id, vt.line, vt.col)
+                    ar.ptr[usize(enum_q)].name_start = vt.start
+                    ar.ptr[usize(enum_q)].name_len = vt.len
+                    ar.ptr[usize(enum_q)].a = qual_id
+                    qual_id = enum_q
+                    let vt2 = p_expect(inout p, TK_IDENT(), "expected variant name", inout diag)
+                    vstart = vt2.start
+                    vlen = vt2.len
+                } else if p_match(inout p, TK_LBRACE()) {
+                    // mod.Struct { ... }
+                    var fpats = intpool_new(4)
+                    var has_rest: i32 = 0
+                    while not p_check(p, TK_RBRACE()) and not p_check(p, TK_EOF()) {
+                        if p_match(inout p, TK_DOTDOT()) {
+                            has_rest = 1
+                            p_match(inout p, TK_COMMA())
+                            break
+                        }
+                        let ft = p_expect(inout p, TK_IDENT(), "expected field name in struct pattern", inout diag)
+                        var sub_p: i32 = 0
+                        if p_match(inout p, TK_COLON()) {
+                            sub_p = parse_pattern(inout p, inout ar, inout diag)
+                        } else {
+                            sub_p = ast_alloc(inout ar, NK_PAT(), p.file_id, ft.line, ft.col)
+                            ar.ptr[usize(sub_p)].pad = PAT_IDENT()
+                            ar.ptr[usize(sub_p)].name_start = ft.start
+                            ar.ptr[usize(sub_p)].name_len = ft.len
+                        }
+                        let fid = ast_alloc(inout ar, NK_FIELD_INIT(), p.file_id, ft.line, ft.col)
+                        ar.ptr[usize(fid)].name_start = ft.start
+                        ar.ptr[usize(fid)].name_len = ft.len
+                        ar.ptr[usize(fid)].a = sub_p
+                        intpool_push(inout fpats, fid)
+                        if not p_match(inout p, TK_COMMA()) or p_check(p, TK_RBRACE()) {
+                            break
+                        }
+                    }
+                    p_expect(inout p, TK_RBRACE(), "expected '}'", inout diag)
+                    let fstart = ast_copy_list(inout ar, fpats)
+                    let pid = ast_alloc(inout ar, NK_PAT(), p.file_id, vt.line, vt.col)
+                    ar.ptr[usize(pid)].pad = PAT_STRUCT()
+                    ar.ptr[usize(pid)].name_start = vt.start
+                    ar.ptr[usize(pid)].name_len = vt.len
+                    ar.ptr[usize(pid)].a = fstart
+                    ar.ptr[usize(pid)].b = i32(fpats.len)
+                    ar.ptr[usize(pid)].c = has_rest
+                    ar.ptr[usize(pid)].d = qual_id
+                    mem_free(fpats.ptr as *mut u8)
+                    return pid
+                } else {
+                    vstart = vt.start
+                    vlen = vt.len
+                }
             }
             var subs = intpool_new(4)
             if p_match(inout p, TK_LPAREN()) {

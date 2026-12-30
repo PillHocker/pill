@@ -1,0 +1,344 @@
+// stdlib/net/poller_linux.pill — Real Linux epoll async event loop (packed 12-byte epoll_event)
+// Automatically selected for `import std.net.poller` when building with --target=linux.
+
+import std.core.alloc { * }
+import std.core.os { * }
+import std.net.tcp { * }
+import std.net.udp { * }
+import std.sync.os_sync { * }
+
+extern "C" fn epoll_create1(flags: i32) -> i32
+extern "C" fn epoll_ctl(epfd: i32, op: i32, fd: i32, ev: *mut u8) -> i32
+extern "C" fn epoll_wait(epfd: i32, events: *mut u8, maxevents: i32, timeout: i32) -> i32
+extern "C" fn read(fd: i32, buf: *mut u8, len: usize) -> i64
+extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
+extern "C" fn close(fd: i32) -> i32
+
+pub pea fn POLL_READ() -> i32 { return 1 }
+pub pea fn POLL_WRITE() -> i32 { return 2 }
+pub pea fn POLL_WAKE() -> i32 { return 3 }
+pub pea fn POLL_ERR() -> i32 { return 4 }
+
+pub struct NetEvent {
+    pub kind: i32,
+    pub err: i32,
+    pub token: u64,
+    pub bytes: i64,
+}
+
+// Verified Linux x86-64 ABI: sizeof(struct epoll_event) = 12 (events@0, data@4).
+struct EpollEvent {
+    events: u32,
+    data_lo: u32,
+    data_hi: u32,
+}
+
+struct EpEntry {
+    fd: i64,
+    token: u64,
+    r_buf: *mut u8,
+    r_cap: usize,
+    r_tok: u64,
+    w_buf: *u8,
+    w_len: usize,
+    w_tok: u64,
+    r_active: i32,
+    w_active: i32,
+    in_epoll: i32,
+    pad: i32,
+}
+
+struct EpInner {
+    epfd: i32,
+    pad0: i32,
+    wake_fd: i64,
+    wake_port: u16,
+    pad1: u16,
+    pad2: i32,
+    mtx: *mut u8,
+    entries: *mut EpEntry,
+    len: usize,
+    cap: usize,
+}
+
+fn ep_find_entry(st: *mut EpInner, fd: i64) -> isize {
+    unsafe {
+        var i: usize = 0
+        while i < st[0].len {
+            if st[0].entries[i].fd == fd { return isize(i) }
+            i += 1
+        }
+        return -1
+    }
+}
+
+fn ep_ensure_entry(st: *mut EpInner, fd: i64, tok: u64) -> usize {
+    unsafe {
+        let idx = ep_find_entry(st, fd)
+        if idx >= 0 { return usize(idx) }
+        if st[0].len >= st[0].cap {
+            var ncap = st[0].cap * 2
+            if ncap < 16 { ncap = 16 }
+            let esz = @size_of(EpEntry)
+            let np = pill_alloc_zeroed(ncap * esz, 8) as *mut EpEntry
+            var k: usize = 0
+            while k < st[0].len {
+                np[k] = st[0].entries[k]
+                k += 1
+            }
+            if (st[0].entries as usize) != 0 {
+                pill_alloc_free(st[0].entries as *mut u8, st[0].cap * esz, 8)
+            }
+            st[0].entries = np
+            st[0].cap = ncap
+        }
+        let ni = st[0].len
+        st[0].entries[ni] = EpEntry {
+            fd: fd, token: tok,
+            r_buf: 0 as *mut u8, r_cap: 0, r_tok: 0,
+            w_buf: 0 as *u8, w_len: 0, w_tok: 0,
+            r_active: 0, w_active: 0, in_epoll: 0, pad: 0,
+        }
+        st[0].len += 1
+        return ni
+    }
+}
+
+fn ep_sync_ctl(st: *mut EpInner, idx: usize) {
+    unsafe {
+        var e = &st[0].entries[idx]
+        var mask: u32 = 0
+        if e[0].r_active != 0 { mask = mask | 1 } // EPOLLIN
+        if e[0].w_active != 0 { mask = mask | 4 } // EPOLLOUT
+        var ev = EpollEvent { events: mask, data_lo: u32(e[0].fd & 0xFFFFFFFF), data_hi: 0 }
+        if mask == 0 {
+            if e[0].in_epoll != 0 {
+                let _r = epoll_ctl(st[0].epfd, 2, i32(e[0].fd), (&ev) as *mut u8) // DEL
+                e[0].in_epoll = 0
+            }
+        } else if e[0].in_epoll == 0 {
+            let _r = epoll_ctl(st[0].epfd, 1, i32(e[0].fd), (&ev) as *mut u8) // ADD
+            e[0].in_epoll = 1
+        } else {
+            let _r = epoll_ctl(st[0].epfd, 3, i32(e[0].fd), (&ev) as *mut u8) // MOD
+        }
+    }
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct Poller {
+    priv inner: *mut u8,
+}
+
+impl Poller {
+    pub fn new() -> Poller {
+        unsafe {
+            // EPOLL_CLOEXEC = 0x80000
+            let epfd = epoll_create1(0x80000)
+            if epfd < 0 {
+                return Self { inner: 0 as *mut u8 }
+            }
+            var wport: u16 = 0
+            let wfd = udp_bind_ipv4(net_ipv4(127, 0, 0, 1), 0, inout wport)
+            if wfd < 0 {
+                close(epfd)
+                return Self { inner: 0 as *mut u8 }
+            }
+            let _nb = tcp_set_nonblocking(wfd, true)
+            var ev = EpollEvent { events: 1, data_lo: u32(wfd & 0xFFFFFFFF), data_hi: 0 }
+            let _rc = epoll_ctl(epfd, 1, i32(wfd), (&ev) as *mut u8)
+            let st = pill_alloc_zeroed(64, 8) as *mut EpInner
+            st[0].epfd = epfd
+            st[0].wake_fd = wfd
+            st[0].wake_port = wport
+            st[0].mtx = os_mutex_new()
+            st[0].entries = 0 as *mut EpEntry
+            st[0].len = 0
+            st[0].cap = 0
+            return Self { inner: st as *mut u8 }
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        return (self.inner as usize) != 0
+    }
+
+    pub fn register_fd(self, fd: i64, token: u64) -> bool {
+        if (self.inner as usize) == 0 or fd < 0 { return false }
+        let _nb = tcp_set_nonblocking(fd, true)
+        unsafe {
+            let st = self.inner as *mut EpInner
+            os_mutex_lock(st[0].mtx)
+            let idx = ep_ensure_entry(st, fd, token)
+            st[0].entries[idx].token = token
+            os_mutex_unlock(st[0].mtx)
+        }
+        return true
+    }
+
+    pub fn submit_read(self, fd: i64, token: u64, buf: *mut u8, cap: usize) -> bool {
+        if (self.inner as usize) == 0 or fd < 0 { return false }
+        unsafe {
+            let st = self.inner as *mut EpInner
+            os_mutex_lock(st[0].mtx)
+            let idx = ep_ensure_entry(st, fd, token)
+            st[0].entries[idx].r_buf = buf
+            st[0].entries[idx].r_cap = cap
+            st[0].entries[idx].r_tok = token
+            st[0].entries[idx].r_active = 1
+            ep_sync_ctl(st, idx)
+            os_mutex_unlock(st[0].mtx)
+        }
+        return true
+    }
+
+    pub fn submit_write(self, fd: i64, token: u64, buf: *u8, len: usize) -> bool {
+        if (self.inner as usize) == 0 or fd < 0 { return false }
+        unsafe {
+            let st = self.inner as *mut EpInner
+            os_mutex_lock(st[0].mtx)
+            let idx = ep_ensure_entry(st, fd, token)
+            st[0].entries[idx].w_buf = buf
+            st[0].entries[idx].w_len = len
+            st[0].entries[idx].w_tok = token
+            st[0].entries[idx].w_active = 1
+            ep_sync_ctl(st, idx)
+            os_mutex_unlock(st[0].mtx)
+        }
+        return true
+    }
+
+    pub fn wake(self) {
+        if (self.inner as usize) == 0 { return }
+        unsafe {
+            let st = self.inner as *mut EpInner
+            let b: [u8; 1] = [1]
+            let _n = udp_send_to_ipv4(st[0].wake_fd, net_ipv4(127, 0, 0, 1), st[0].wake_port, b[0..1])
+        }
+    }
+
+    pub fn wait_one(self, timeout_ms: u64, out_ev: inout NetEvent) -> bool {
+        if (self.inner as usize) == 0 { return false }
+        let start = os_monotonic_ns()
+        let deadline_ns = timeout_ms * 1000000
+        unsafe {
+            let st = self.inner as *mut EpInner
+            let epfd = st[0].epfd
+            let wake_fd = st[0].wake_fd
+            var ev = EpollEvent { events: 0, data_lo: 0, data_hi: 0 }
+            while true {
+                let elapsed = os_monotonic_ns() - start
+                if elapsed >= deadline_ns { return false }
+                var rem_ms: i32 = i32((deadline_ns - elapsed) / 1000000)
+                if rem_ms <= 0 { rem_ms = 1 }
+                let n = epoll_wait(epfd, (&ev) as *mut u8, 1, rem_ms)
+                if n == 0 { return false }
+                if n < 0 {
+                    // Retry on -EINTR (-4)
+                    if n == -4 { continue }
+                    return false
+                }
+                let fd = i64(ev.data_lo)
+                if fd == wake_fd {
+                    var dump: [u8; 64] = [0; 64]
+                    var sip: u32 = 0
+                    var spt: u16 = 0
+                    while udp_recv_from_ipv4(wake_fd, (&dump[0]) as *mut u8, 64, inout sip, inout spt) > 0 {}
+                    out_ev = NetEvent { kind: POLL_WAKE(), err: 0, token: 0, bytes: 0 }
+                    return true
+                }
+                os_mutex_lock(st[0].mtx)
+                let idx_s = ep_find_entry(st, fd)
+                if idx_s < 0 {
+                    os_mutex_unlock(st[0].mtx)
+                    continue
+                }
+                let idx = usize(idx_s)
+                if (ev.events & 1) != 0 and st[0].entries[idx].r_active != 0 {
+                    let rb = st[0].entries[idx].r_buf
+                    let rc = st[0].entries[idx].r_cap
+                    let rt = st[0].entries[idx].r_tok
+                    let nr = read(i32(fd), rb, rc)
+                    if nr == -11 {
+                        os_mutex_unlock(st[0].mtx)
+                        continue
+                    }
+                    st[0].entries[idx].r_active = 0
+                    ep_sync_ctl(st, idx)
+                    os_mutex_unlock(st[0].mtx)
+                    if nr < 0 {
+                        out_ev = NetEvent { kind: POLL_ERR(), err: i32(nr), token: rt, bytes: 0 }
+                    } else {
+                        out_ev = NetEvent { kind: POLL_READ(), err: 0, token: rt, bytes: nr }
+                    }
+                    return true
+                }
+                if (ev.events & 4) != 0 and st[0].entries[idx].w_active != 0 {
+                    let wb = st[0].entries[idx].w_buf
+                    let wl = st[0].entries[idx].w_len
+                    let wt = st[0].entries[idx].w_tok
+                    let nw = write(i32(fd), wb, wl)
+                    if nw == -11 {
+                        os_mutex_unlock(st[0].mtx)
+                        continue
+                    }
+                    st[0].entries[idx].w_active = 0
+                    ep_sync_ctl(st, idx)
+                    os_mutex_unlock(st[0].mtx)
+                    if nw < 0 {
+                        out_ev = NetEvent { kind: POLL_ERR(), err: i32(nw), token: wt, bytes: 0 }
+                    } else {
+                        out_ev = NetEvent { kind: POLL_WRITE(), err: 0, token: wt, bytes: nw }
+                    }
+                    return true
+                }
+                if (ev.events & 24) != 0 { // EPOLLERR | EPOLLHUP
+                    let tok = st[0].entries[idx].token
+                    st[0].entries[idx].r_active = 0
+                    st[0].entries[idx].w_active = 0
+                    ep_sync_ctl(st, idx)
+                    os_mutex_unlock(st[0].mtx)
+                    out_ev = NetEvent { kind: POLL_ERR(), err: -1, token: tok, bytes: 0 }
+                    return true
+                }
+                os_mutex_unlock(st[0].mtx)
+            }
+        }
+    }
+
+    pub fn unregister_fd(self, fd: i64) {
+        if (self.inner as usize) == 0 or fd < 0 { return }
+        unsafe {
+            let st = self.inner as *mut EpInner
+            os_mutex_lock(st[0].mtx)
+            let idx_s = ep_find_entry(st, fd)
+            if idx_s >= 0 {
+                let idx = usize(idx_s)
+                st[0].entries[idx].r_active = 0
+                st[0].entries[idx].w_active = 0
+                ep_sync_ctl(st, idx)
+                let last = st[0].len - 1
+                st[0].entries[idx] = st[0].entries[last]
+                st[0].len = last
+            }
+            os_mutex_unlock(st[0].mtx)
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        if (self.inner as usize) == 0 { return }
+        unsafe {
+            let st = self.inner as *mut EpInner
+            if (st[0].entries as usize) != 0 and st[0].cap > 0 {
+                pill_alloc_free(st[0].entries as *mut u8, st[0].cap * @size_of(EpEntry), 8)
+            }
+            os_mutex_free(st[0].mtx)
+            let _c1 = udp_close(st[0].wake_fd)
+            let _c2 = close(st[0].epfd)
+            pill_alloc_free(self.inner, 64, 8)
+        }
+        self.inner = unsafe { 0 as *mut u8 }
+    }
+}

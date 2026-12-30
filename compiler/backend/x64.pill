@@ -2,6 +2,10 @@
 // Direct byte emission with label fixups and RIP-relative relocations (.rdata & .idata IAT).
 
 // Register encoding constants
+
+import frontend.token { * }
+import support.core { * }
+
 pub fn REG_RAX() -> i32 { return 0 }
 pub fn REG_RCX() -> i32 { return 1 }
 pub fn REG_RDX() -> i32 { return 2 }
@@ -44,19 +48,19 @@ pub fn RELOC_IAT() -> i32   { return 2 }
 
 // sizeof(X64Reloc) = 20 -> 20 bytes (5 * i32)
 pub struct X64Reloc {
-    patch_off: i32,
-    next_off: i32,
-    kind: i32,
-    label: i32,
-    target: i32,
+    pub patch_off: i32,
+    pub next_off: i32,
+    pub kind: i32,
+    pub label: i32,
+    pub target: i32,
 }
 
 pub struct CodeBuf {
-    bytes: ByteBuf,
-    labels: IntPool,
-    relocs: *mut X64Reloc,
-    relocs_len: usize,
-    relocs_cap: usize,
+    pub bytes: ByteBuf,
+    pub labels: IntPool,
+    pub relocs: *mut X64Reloc,
+    pub relocs_len: usize,
+    pub relocs_cap: usize,
 }
 
 pub fn cb_new() -> CodeBuf {
@@ -180,6 +184,53 @@ pub fn cb_pop(cb: inout CodeBuf, r: i32) {
 
 pub fn cb_ret(cb: inout CodeBuf) {
     cb_emit(inout cb, 0xC3)
+}
+
+pub fn cb_mfence(cb: inout CodeBuf) {
+    cb_emit3(inout cb, 0x0F, 0xAE, 0xF0)
+}
+
+pub fn cb_pause(cb: inout CodeBuf) {
+    cb_emit2(inout cb, 0xF3, 0x90)
+}
+
+pub fn cb_movsxd_rr(cb: inout CodeBuf, dst: i32, src: i32) {
+    cb_emit3(inout cb, x64_rex(1, (dst >> 3) & 1, 0, (src >> 3) & 1), 0x63, x64_modrm(3, dst, src))
+}
+
+// XCHG [base], reg (implicitly locked by x86-64 hardware)
+pub fn cb_xchg_mr(cb: inout CodeBuf, base: i32, reg: i32, size: i32) {
+    if size == 4 {
+        cb_emit_rex(inout cb, 0, reg, base)
+    } else {
+        cb_emit(inout cb, x64_rex(1, (reg >> 3) & 1, 0, (base >> 3) & 1))
+    }
+    cb_emit(inout cb, 0x87)
+    cb_emit_mem_disp(inout cb, reg, base, 0)
+}
+
+// LOCK XADD [base], reg (returns old [base] value in reg)
+pub fn cb_lock_xadd_mr(cb: inout CodeBuf, base: i32, reg: i32, size: i32) {
+    cb_emit(inout cb, 0xF0)
+    if size == 4 {
+        cb_emit_rex(inout cb, 0, reg, base)
+    } else {
+        cb_emit(inout cb, x64_rex(1, (reg >> 3) & 1, 0, (base >> 3) & 1))
+    }
+    cb_emit2(inout cb, 0x0F, 0xC1)
+    cb_emit_mem_disp(inout cb, reg, base, 0)
+}
+
+// LOCK CMPXCHG [base], desired_reg (compares [base] against RAX/EAX; returns actual old value in RAX/EAX)
+pub fn cb_lock_cmpxchg_mr(cb: inout CodeBuf, base: i32, desired_reg: i32, size: i32) {
+    cb_emit(inout cb, 0xF0)
+    if size == 4 {
+        cb_emit_rex(inout cb, 0, desired_reg, base)
+    } else {
+        cb_emit(inout cb, x64_rex(1, (desired_reg >> 3) & 1, 0, (base >> 3) & 1))
+    }
+    cb_emit2(inout cb, 0x0F, 0xB1)
+    cb_emit_mem_disp(inout cb, desired_reg, base, 0)
 }
 
 pub fn cb_sub_rsp_imm(cb: inout CodeBuf, imm: i32) {
@@ -441,6 +492,28 @@ pub fn cb_lea_mul_pow2_plus1(cb: inout CodeBuf, dst: i32, base: i32, scale: i32)
     cb_emit2(inout cb, x64_modrm(m, dst, 4), x64_sib(scale, base, base))
     if m == 1 {
         cb_emit(inout cb, 0)
+    }
+}
+
+// LEA dst, [base + index * (1 << scale) + disp]. Caller must never pass index == REG_RSP().
+pub fn cb_lea_sib(cb: inout CodeBuf, dst: i32, base: i32, index: i32, scale: i32, disp: i32) {
+    let rx = (index >> 3) & 1
+    let rb = (base >> 3) & 1
+    let rr = (dst >> 3) & 1
+    var m: i32 = 0
+    if disp == 0 and (base & 7) != 5 {
+        m = 0
+    } else if disp >= -128 and disp <= 127 {
+        m = 1
+    } else {
+        m = 2
+    }
+    cb_emit2(inout cb, x64_rex(1, rr, rx, rb), 0x8D)
+    cb_emit2(inout cb, x64_modrm(m, dst, 4), x64_sib(scale, index, base))
+    if m == 1 {
+        cb_emit(inout cb, u8(i64(disp) & 0xFF))
+    } else if m == 2 {
+        cb_emit32(inout cb, u32(i64(disp) & 0xFFFFFFFF))
     }
 }
 
@@ -1261,6 +1334,30 @@ pub fn cb_tzcnt_rr(cb: inout CodeBuf, dst: i32, src: i32) {
     cb_emit(inout cb, 0xF3)
     cb_emit3(inout cb, x64_rex(1, (dst >> 3) & 1, 0, (src >> 3) & 1), 0x0F, 0xBC)
     cb_emit(inout cb, x64_modrm(3, dst, src))
+}
+
+// bt r64, r64 (REX.W 0F A3 /r): CF = (base_r >> (bit_r & 63)) & 1
+pub fn cb_bt_rr(cb: inout CodeBuf, base_r: i32, bit_r: i32) {
+    cb_emit3(inout cb, x64_rex(1, (bit_r >> 3) & 1, 0, (base_r >> 3) & 1), 0x0F, 0xA3)
+    cb_emit(inout cb, x64_modrm(3, bit_r, base_r))
+}
+
+// BMI1 andn r64, r64, r64 (VEX.LZ.0F38.W1 F2 /r): dst = (~src1) & src2
+pub fn cb_andn_rrr(cb: inout CodeBuf, dst: i32, src1: i32, src2: i32) {
+    cb_vex3(inout cb, 2, 0, 1, 0, src1, (dst >> 3) & 1, 0, (src2 >> 3) & 1)
+    cb_emit2(inout cb, 0xF2, x64_modrm(3, dst, src2))
+}
+
+// BMI1 blsr r64, r64 (VEX.LZ.0F38.W1 F3 /1): dst = src & (src - 1)
+pub fn cb_blsr_rr(cb: inout CodeBuf, dst: i32, src: i32) {
+    cb_vex3(inout cb, 2, 0, 1, 0, dst, 0, 0, (src >> 3) & 1)
+    cb_emit2(inout cb, 0xF3, x64_modrm(3, 1, src))
+}
+
+// BMI1 blsi r64, r64 (VEX.LZ.0F38.W1 F3 /3): dst = src & (-src)
+pub fn cb_blsi_rr(cb: inout CodeBuf, dst: i32, src: i32) {
+    cb_vex3(inout cb, 2, 0, 1, 0, dst, 0, 0, (src >> 3) & 1)
+    cb_emit2(inout cb, 0xF3, x64_modrm(3, 3, src))
 }
 
 // vpbroadcastb ymm[dst], xmm[src_x] (VEX3 map=2 0F38, pp=1 66, W=0, L=1, op=0x78)

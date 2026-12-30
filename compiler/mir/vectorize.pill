@@ -3,6 +3,12 @@
 // reports decisions via `pillc mir --explain-vec`, and transforms eligible
 // loops into unrolled 256-bit vector MIR (MOP_V*) with a scalar tail epilogue.
 
+
+import mir.ir { * }
+import mir.loops { * }
+import sema.types { * }
+import support.core { * }
+
 fn vec_elem_size(tid: i32) -> i32 {
     if tid == TID_I8() or tid == TID_U8() or tid == TID_BOOL() { return 1 }
     if tid == TID_I16() or tid == TID_U16() { return 2 }
@@ -1023,7 +1029,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
             if ins.dead != 0 { continue }
             body_live += 1
             let op = ins.op
-            if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_AVX2() {
+            if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_AVX2() or mir_is_atomic_op(op) {
                 ok = false; skip_reason = "contains call"
             } else if op == MOP_ALLOCA() or op == MOP_MEMCOPY() or op == MOP_MEMZERO() or mir_is_vec_op(op) {
                 ok = false; skip_reason = "unsupported op in body"

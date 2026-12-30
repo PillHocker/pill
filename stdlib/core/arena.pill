@@ -1,7 +1,7 @@
 // stdlib/core/arena.pill — Zero-GC bump Arena & generational Handle[T]
 // Private backing fields, overflow-checked alignment/allocation, and affine destruction.
 
-import std.core.alloc
+import std.core.alloc { * }
 
 extern "C" fn GetStdHandle(nStdHandle: i32) -> i64
 extern "C" fn WriteFile(hFile: i64, lpBuffer: *u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *mut u32, lpOverlapped: *mut u8) -> i32
@@ -85,15 +85,15 @@ pub fn arena_destroy(a: sink Arena) {
 
 // Generational handle (64-bit value: 32-bit slot index + 32-bit generation)
 pub struct Handle {
-    idx: u32,
-    gen: u32,
+    pub idx: u32,
+    pub gen: u32,
 }
 
 // Slot pool for generational i64 nodes (zero GC, zero lifetimes, O(1) validation)
 pub struct SlotEntryI64 {
-    val: i64,
-    gen: u32,
-    alive: u32,
+    pub val: i64,
+    pub gen: u32,
+    pub alive: u32,
 }
 
 pub struct HandlePoolI64 {

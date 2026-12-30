@@ -233,9 +233,9 @@ pub fn err_i64(val: i64) {
 // ---------- Growable byte buffer ----------
 
 pub struct ByteBuf {
-    ptr: *mut u8,
-    len: usize,
-    cap: usize,
+    pub ptr: *mut u8,
+    pub len: usize,
+    pub cap: usize,
 }
 
 pub fn bytebuf_new(init_cap: usize) -> ByteBuf {
@@ -367,9 +367,9 @@ pub fn write_file_all(path: [u8], ptr: *u8, len: usize) -> bool {
 // ---------- Growable i32 pool ----------
 
 pub struct IntPool {
-    ptr: *mut i32,
-    len: usize,
-    cap: usize,
+    pub ptr: *mut i32,
+    pub len: usize,
+    pub cap: usize,
 }
 
 pub fn intpool_new(init_cap: usize) -> IntPool {
@@ -406,8 +406,8 @@ pub fn intpool_push(p: inout IntPool, val: i32) -> i32 {
 // ---------- File I/O ----------
 
 pub struct FileData {
-    ok: bool,
-    data: [u8],
+    pub ok: bool,
+    pub data: [u8],
 }
 
 pub fn make_cstr(s: [u8]) -> *mut u8 {
@@ -485,12 +485,156 @@ pub fn join_import_path(dir: [u8], mod_name: [u8]) -> [u8] {
     }
 }
 
+pub fn path_parent_dir(path: [u8]) -> [u8] {
+    var end = path.len
+    while end > 1 and (path[end - 1] == b'/' or path[end - 1] == b'\\') {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    if end == 1 and (path[0] == b'/' or path[0] == b'\\' or path[0] == b'.') {
+        return ""
+    }
+    if end == 2 and path[1] == b':' {
+        return ""
+    }
+    var last_sep: isize = -1
+    var i: usize = 0
+    while i < end {
+        let ch = path[i]
+        if ch == b'/' or ch == b'\\' {
+            last_sep = isize(i)
+        }
+        i += 1
+    }
+    if last_sep < 0 {
+        return "."
+    }
+    if last_sep == 0 {
+        return path[0..1]
+    }
+    if last_sep == 2 and path[1] == b':' {
+        return path[0..3]
+    }
+    return path[0..usize(last_sep)]
+}
+
+pub fn path_join2(dir: [u8], rel: [u8]) -> [u8] {
+    unsafe {
+        if dir.len == 0 or (dir.len == 1 and dir[0] == b'.') {
+            var b = bytebuf_new(rel.len + 2)
+            bytebuf_append(inout b, rel)
+            bytebuf_push(inout b, 0)
+            return make_slice(b.ptr, b.len - 1)
+        }
+        var b = bytebuf_new(dir.len + rel.len + 4)
+        bytebuf_append(inout b, dir)
+        let last = dir[dir.len - 1]
+        if last != b'/' and last != b'\\' {
+            bytebuf_push(inout b, b'/')
+        }
+        bytebuf_append(inout b, rel)
+        bytebuf_push(inout b, 0)
+        return make_slice(b.ptr, b.len - 1)
+    }
+}
+
+pub fn path_normalize(path: [u8]) -> [u8] {
+    unsafe {
+        var prefix_len: usize = 0
+        var is_abs = false
+        if path.len >= 2 and path[1] == b':' {
+            prefix_len = 2
+            if path.len >= 3 and (path[2] == b'/' or path[2] == b'\\') {
+                prefix_len = 3
+                is_abs = true
+            }
+        } else if path.len >= 1 and (path[0] == b'/' or path[0] == b'\\') {
+            prefix_len = 1
+            is_abs = true
+        }
+        var seg_starts = intpool_new(16)
+        var seg_lens = intpool_new(16)
+        var i = prefix_len
+        while i < path.len {
+            while i < path.len and (path[i] == b'/' or path[i] == b'\\') {
+                i += 1
+            }
+            if i >= path.len {
+                break
+            }
+            let s = i
+            while i < path.len and path[i] != b'/' and path[i] != b'\\' {
+                i += 1
+            }
+            let sl = i - s
+            if sl == 1 and path[s] == b'.' {
+                continue
+            }
+            if sl == 2 and path[s] == b'.' and path[s + 1] == b'.' {
+                if seg_starts.len > 0 {
+                    let prev_s = usize(seg_starts.ptr[seg_starts.len - 1])
+                    let prev_l = usize(seg_lens.ptr[seg_lens.len - 1])
+                    if not (prev_l == 2 and path[prev_s] == b'.' and path[prev_s + 1] == b'.') {
+                        seg_starts.len -= 1
+                        seg_lens.len -= 1
+                        continue
+                    }
+                } else if is_abs {
+                    continue
+                }
+            }
+            intpool_push(inout seg_starts, i32(s))
+            intpool_push(inout seg_lens, i32(sl))
+        }
+        var b = bytebuf_new(path.len + 4)
+        var pi: usize = 0
+        while pi < prefix_len {
+            var ch = path[pi]
+            if ch == b'\\' { ch = b'/' }
+            bytebuf_push(inout b, ch)
+            pi += 1
+        }
+        var si: usize = 0
+        while si < seg_starts.len {
+            if si > 0 {
+                bytebuf_push(inout b, b'/')
+            }
+            let ss = usize(seg_starts.ptr[si])
+            let sl = usize(seg_lens.ptr[si])
+            var k: usize = 0
+            while k < sl {
+                bytebuf_push(inout b, path[ss + k])
+                k += 1
+            }
+            si += 1
+        }
+        mem_free(seg_starts.ptr as *mut u8)
+        mem_free(seg_lens.ptr as *mut u8)
+        if b.len == 0 {
+            bytebuf_push(inout b, b'.')
+        }
+        bytebuf_push(inout b, 0)
+        return make_slice(b.ptr, b.len - 1)
+    }
+}
+
+pub fn file_exists(path: [u8]) -> bool {
+    let fd = read_file_all(path)
+    if fd.ok {
+        unsafe { mem_free(fd.data.ptr) }
+        return true
+    }
+    return false
+}
+
 // ---------- Windows Command Line Parsing ----------
 
 pub struct ArgList {
-    ptr: *mut [u8],
-    len: usize,
-    cap: usize,
+    pub ptr: *mut [u8],
+    pub len: usize,
+    pub cap: usize,
 }
 
 pub fn arglist_push(al: inout ArgList, s: [u8]) {
@@ -549,13 +693,13 @@ pub fn get_cli_args() -> ArgList {
 // ---------- Diagnostic list ----------
 
 pub struct DiagBuf {
-    err_count: i32,
-    first_msg: ByteBuf,
-    has_first: bool,
-    quiet: bool,
-    json: bool,
-    lsp: bool,
-    lsp_buf: ByteBuf,
+    pub err_count: i32,
+    pub first_msg: ByteBuf,
+    pub has_first: bool,
+    pub quiet: bool,
+    pub json: bool,
+    pub lsp: bool,
+    pub lsp_buf: ByteBuf,
 }
 
 pub fn diag_new(quiet: bool) -> DiagBuf {

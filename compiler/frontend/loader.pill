@@ -1,0 +1,379 @@
+// compiler/frontend/loader.pill — Recursive module loader with project-relative resolution & cycle detection
+
+
+import frontend.ast { * }
+import frontend.lexer { * }
+import frontend.parser { * }
+import frontend.token { * }
+import interop.c_import { * }
+import support.core { * }
+
+pub struct LoadCtx {
+    pub entry_dir: [u8],
+    pub proj_root: [u8],
+    pub stdlib_root: [u8],
+    pub visited_paths: ArgList,
+    pub visited_fids: IntPool,
+    pub load_stack: ArgList,
+    pub target_linux: bool,
+    pub check_memory: bool,
+}
+
+pub fn has_visited(visited: let ArgList, path: [u8]) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < visited.len {
+            if bytes_eq(visited.ptr[i], path) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+}
+
+fn find_visited_idx(visited: let ArgList, path: [u8]) -> isize {
+    unsafe {
+        var i: usize = 0
+        while i < visited.len {
+            if bytes_eq(visited.ptr[i], path) {
+                return isize(i)
+            }
+            i += 1
+        }
+        return -1
+    }
+}
+
+fn walk_up_for_marker(start_dir: [u8], marker_rel: [u8]) -> [u8] {
+    unsafe {
+        var cur = path_normalize(start_dir)
+        var step: i32 = 0
+        while step < 16 {
+            let probe = path_join2(cur, marker_rel)
+            let ok = file_exists(probe)
+            mem_free(probe.ptr)
+            if ok {
+                return cur
+            }
+            let parent = path_parent_dir(cur)
+            if parent.len == 0 or bytes_eq(parent, cur) {
+                break
+            }
+            cur = path_normalize(parent)
+            step += 1
+        }
+        // Also walk relative parent dirs ("..", "../..", ...) when start_dir is relative like "." or "src"
+        var rel_cur = path_normalize(start_dir)
+        step = 0
+        while step < 6 {
+            let next_rel = path_join2(rel_cur, "..")
+            let next_norm = path_normalize(next_rel)
+            if bytes_eq(next_norm, rel_cur) {
+                break
+            }
+            rel_cur = next_norm
+            let probe = path_join2(rel_cur, marker_rel)
+            let ok = file_exists(probe)
+            mem_free(probe.ptr)
+            if ok {
+                return rel_cur
+            }
+            step += 1
+        }
+        return ""
+    }
+}
+
+pub fn find_project_root(entry_path: [u8]) -> [u8] {
+    return walk_up_for_marker(path_dirname(entry_path), "pill.toml")
+}
+
+pub fn find_stdlib_root(entry_path: [u8], exe_path: [u8]) -> [u8] {
+    let from_entry = walk_up_for_marker(path_dirname(entry_path), "stdlib/core/io.pill")
+    if from_entry.len > 0 {
+        return from_entry
+    }
+    if exe_path.len > 0 {
+        let from_exe = walk_up_for_marker(path_dirname(exe_path), "stdlib/core/io.pill")
+        if from_exe.len > 0 {
+            return from_exe
+        }
+    }
+    if file_exists("stdlib/core/io.pill") {
+        return "."
+    }
+    return ""
+}
+
+fn apply_target_suffix(imp_path: [u8], target_linux: bool, check_memory: bool) -> [u8] {
+    unsafe {
+        if imp_path.len <= 5 or not bytes_eq(imp_path[(imp_path.len - 5)..imp_path.len], ".pill") {
+            return imp_path
+        }
+        let stem = imp_path[0..(imp_path.len - 5)]
+        var picked = false
+        var out = imp_path
+        if check_memory and target_linux {
+            var cbuf = bytebuf_new(imp_path.len + 16)
+            bytebuf_append(inout cbuf, stem)
+            bytebuf_append(inout cbuf, "_check_linux.pill")
+            bytebuf_push(inout cbuf, 0)
+            let cpath = make_slice(cbuf.ptr, cbuf.len - 1)
+            if file_exists(cpath) {
+                out = cpath
+                picked = true
+            } else {
+                mem_free(cbuf.ptr)
+            }
+        } else if check_memory {
+            var cbuf = bytebuf_new(imp_path.len + 12)
+            bytebuf_append(inout cbuf, stem)
+            bytebuf_append(inout cbuf, "_check.pill")
+            bytebuf_push(inout cbuf, 0)
+            let cpath = make_slice(cbuf.ptr, cbuf.len - 1)
+            if file_exists(cpath) {
+                out = cpath
+                picked = true
+            } else {
+                mem_free(cbuf.ptr)
+            }
+        }
+        if not picked and target_linux {
+            var lbuf = bytebuf_new(imp_path.len + 8)
+            bytebuf_append(inout lbuf, stem)
+            bytebuf_append(inout lbuf, "_linux.pill")
+            bytebuf_push(inout lbuf, 0)
+            let lpath = make_slice(lbuf.ptr, lbuf.len - 1)
+            if file_exists(lpath) {
+                out = lpath
+            } else {
+                mem_free(lbuf.ptr)
+            }
+        }
+        return out
+    }
+}
+
+pub fn resolve_pill_import(ctx: let LoadCtx, cur_dir: [u8], mod_name: [u8]) -> [u8] {
+    var chosen = join_import_path(cur_dir, mod_name)
+    if mod_name.len > 4 and bytes_eq(mod_name[0..4], "std.") {
+        let rest = mod_name[4..mod_name.len]
+        if not file_exists(chosen) {
+            var found = false
+            if ctx.proj_root.len > 0 {
+                let sdir = path_join2(ctx.proj_root, "stdlib")
+                let cand = join_import_path(sdir, rest)
+                if file_exists(cand) {
+                    chosen = cand
+                    found = true
+                }
+            }
+            if not found and ctx.stdlib_root.len > 0 {
+                let sdir = path_join2(ctx.stdlib_root, "stdlib")
+                let cand = join_import_path(sdir, rest)
+                if file_exists(cand) {
+                    chosen = cand
+                    found = true
+                }
+            }
+            if not found {
+                chosen = join_import_path("stdlib", rest)
+            }
+        }
+    } else if not file_exists(chosen) {
+        var found = false
+        if ctx.proj_root.len > 0 {
+            let cand1 = join_import_path(ctx.proj_root, mod_name)
+            if file_exists(cand1) {
+                chosen = cand1
+                found = true
+            } else {
+                let src_dir = path_join2(ctx.proj_root, "src")
+                let cand2 = join_import_path(src_dir, mod_name)
+                if file_exists(cand2) {
+                    chosen = cand2
+                    found = true
+                }
+            }
+        }
+        if not found and ctx.entry_dir.len > 0 {
+            let cand3 = join_import_path(ctx.entry_dir, mod_name)
+            if file_exists(cand3) {
+                chosen = cand3
+            }
+        }
+    }
+    let with_suf = apply_target_suffix(chosen, ctx.target_linux, ctx.check_memory)
+    return path_normalize(with_suf)
+}
+
+pub fn emit_cycle_error(ar: let AstArena, imp_id: i32, stack: let ArgList, target_norm: [u8], diag: inout DiagBuf) {
+    unsafe {
+        var b = bytebuf_new(128)
+        bytebuf_append(inout b, "import cycle detected: ")
+        if stack.len > 0 {
+            bytebuf_append(inout b, stack.ptr[stack.len - 1])
+            bytebuf_append(inout b, " -> ")
+        }
+        bytebuf_append(inout b, target_norm)
+        let n = ar.ptr[usize(imp_id)]
+        diag_error(inout diag, ast_file(ar, imp_id), n.line, n.col, bytebuf_slice(b))
+        mem_free(b.ptr)
+    }
+}
+
+pub fn load_and_parse_ctx(
+    path: [u8],
+    ctx: inout LoadCtx,
+    ar: inout AstArena,
+    decls: inout IntPool,
+    total_toks: inout i64,
+    diag: inout DiagBuf,
+) -> i32 {
+    unsafe {
+        let norm = path_normalize(path)
+        let existing_idx = find_visited_idx(ctx.visited_paths, norm)
+        if existing_idx >= 0 {
+            return ctx.visited_fids.ptr[usize(existing_idx)]
+        }
+
+        let fd = read_file_all(norm)
+        if not fd.ok {
+            diag_error(inout diag, norm, 1, 1, "failed to read source file")
+            return -1
+        }
+
+        let file_id = srctab_add(inout ar.sources, norm, fd.data)
+        arglist_push(inout ctx.visited_paths, norm)
+        intpool_push(inout ctx.visited_fids, file_id)
+        arglist_push(inout ctx.load_stack, norm)
+
+        var toks = tokvec_new(256)
+        lex_source(norm, file_id, fd.data, inout toks, inout diag)
+        total_toks += i64(toks.len)
+
+        var imports = intpool_new(8)
+        var p = parser_new(toks, file_id, norm)
+        parse_file(inout p, inout ar, inout decls, inout imports, inout diag)
+
+        let dir = path_dirname(norm)
+        var i: usize = 0
+        while i < imports.len {
+            let imp_id = imports.ptr[i]
+            let imp_n = ar.ptr[usize(imp_id)]
+            if imp_n.c == 1 {
+                // C header import: `import c "header.h" [from "lib.dll"]`
+                let hrel = ast_name(ar, imp_id)
+                let hpath = path_normalize(path_join2(dir, hrel))
+                let h_existing = find_visited_idx(ctx.visited_paths, hpath)
+                if h_existing >= 0 {
+                    ar.ptr[usize(imp_id)].d = ctx.visited_fids.ptr[usize(h_existing)]
+                    intpool_push(inout decls, imp_id)
+                } else {
+                    let hfd = read_file_all(hpath)
+                    if not hfd.ok {
+                        diag_error(inout diag, hpath, 1, 1, "failed to read C header file")
+                    } else {
+                        var dll_name: [u8] = make_slice(0 as *mut u8, 0)
+                        if imp_n.b > 0 {
+                            let fsrc = ar.sources.ptr[usize(imp_n.file_id)].src
+                            dll_name = fsrc[usize(imp_n.a)..usize(imp_n.a + imp_n.b)]
+                        }
+                        let gen = c_header_to_pill(hfd.data, dll_name)
+                        let gen_src = bytebuf_slice(gen)
+                        let cfid = srctab_add(inout ar.sources, hpath, gen_src)
+                        arglist_push(inout ctx.visited_paths, hpath)
+                        intpool_push(inout ctx.visited_fids, cfid)
+                        ar.ptr[usize(imp_id)].d = cfid
+                        intpool_push(inout decls, imp_id)
+                        var ctoks = tokvec_new(128)
+                        lex_source(hpath, cfid, gen_src, inout ctoks, inout diag)
+                        total_toks += i64(ctoks.len)
+                        var cimps = intpool_new(4)
+                        var cp = parser_new(ctoks, cfid, hpath)
+                        parse_file(inout cp, inout ar, inout decls, inout cimps, inout diag)
+                        mem_free(cimps.ptr as *mut u8)
+                        mem_free(ctoks.ptr as *mut u8)
+                        mem_free(hfd.data.ptr)
+                    }
+                }
+                i += 1
+                continue
+            }
+            let mod_name = ast_name(ar, imp_id)
+            let imp_path = resolve_pill_import(ctx, dir, mod_name)
+            if has_visited(ctx.load_stack, imp_path) {
+                emit_cycle_error(ar, imp_id, ctx.load_stack, imp_path, inout diag)
+                ar.ptr[usize(imp_id)].d = -1
+            } else {
+                let target_fid = load_and_parse_ctx(imp_path, inout ctx, inout ar, inout decls, inout total_toks, inout diag)
+                ar.ptr[usize(imp_id)].d = target_fid
+                if target_fid >= 0 {
+                    intpool_push(inout decls, imp_id)
+                }
+            }
+            i += 1
+        }
+        if ctx.load_stack.len > 0 {
+            ctx.load_stack.len -= 1
+        }
+        mem_free(imports.ptr as *mut u8)
+        mem_free(toks.ptr as *mut u8)
+        return file_id
+    }
+}
+
+pub fn load_and_parse_entry(
+    path: [u8],
+    exe_path: [u8],
+    ar: inout AstArena,
+    decls: inout IntPool,
+    total_toks: inout i64,
+    diag: inout DiagBuf,
+    target_linux: bool,
+    check_memory: bool,
+) {
+    unsafe {
+        let norm_entry = path_normalize(path)
+        var ctx = LoadCtx {
+            entry_dir: path_dirname(norm_entry),
+            proj_root: find_project_root(norm_entry),
+            stdlib_root: find_stdlib_root(norm_entry, exe_path),
+            visited_paths: ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 },
+            visited_fids: intpool_new(16),
+            load_stack: ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 },
+            target_linux: target_linux,
+            check_memory: check_memory,
+        }
+        let _fid = load_and_parse_ctx(norm_entry, inout ctx, inout ar, inout decls, inout total_toks, inout diag)
+        if ctx.visited_paths.cap > 0 { mem_free(ctx.visited_paths.ptr as *mut u8) }
+        mem_free(ctx.visited_fids.ptr as *mut u8)
+        if ctx.load_stack.cap > 0 { mem_free(ctx.load_stack.ptr as *mut u8) }
+    }
+}
+
+pub fn load_and_parse_target(
+    path: [u8],
+    ar: inout AstArena,
+    decls: inout IntPool,
+    visited: inout ArgList,
+    total_toks: inout i64,
+    diag: inout DiagBuf,
+    target_linux: bool,
+    check_memory: bool,
+) {
+    let _v = visited.len
+    load_and_parse_entry(path, "", inout ar, inout decls, inout total_toks, inout diag, target_linux, check_memory)
+}
+
+pub fn load_and_parse(
+    path: [u8],
+    ar: inout AstArena,
+    decls: inout IntPool,
+    visited: inout ArgList,
+    total_toks: inout i64,
+    diag: inout DiagBuf,
+) {
+    load_and_parse_target(path, inout ar, inout decls, inout visited, inout total_toks, inout diag, false, false)
+}

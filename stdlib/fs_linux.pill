@@ -1,0 +1,284 @@
+// stdlib/fs_linux.pill — Cross-platform filesystem API (Linux x86-64 implementation)
+// Automatically selected for `import std.fs` when building with --target=linux.
+
+import std.core.alloc { * }
+import std.string { String }
+import std.vec { Vec }
+
+extern "C" fn open(path: *u8, flags: i32, mode: i32) -> i32
+extern "C" fn read(fd: i32, buf: *mut u8, len: usize) -> i64
+extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
+extern "C" fn close(fd: i32) -> i32
+extern "C" fn stat(path: *u8, statbuf: *mut u8) -> i32
+extern "C" fn mkdir(path: *u8, mode: i32) -> i32
+extern "C" fn unlink(path: *u8) -> i32
+extern "C" fn rmdir(path: *u8) -> i32
+extern "C" fn rename(oldp: *u8, newp: *u8) -> i32
+extern "C" fn getdents64(fd: i32, dirp: *mut u8, count: usize) -> i64
+
+pub struct FsError {
+    pub code: i32,
+    pub msg: [u8],
+    pub path: String,
+}
+
+fn fs_err(code: i32, msg: [u8], path: [u8]) -> FsError {
+    return FsError { code: code, msg: msg, path: String.from_bytes(path) }
+}
+
+fn fs_cstr(s: [u8]) -> *mut u8 {
+    unsafe {
+        let p = pill_alloc_zeroed(s.len + 1, 1)
+        if (p as usize) == 0 { return p }
+        var i: usize = 0
+        while i < s.len {
+            p[i] = s[i]
+            i += 1
+        }
+        p[s.len] = 0
+        return p
+    }
+}
+
+// Verified Linux x86-64 struct stat: size=144, st_mode(u32)@24, st_size(i64)@48.
+fn fs_stat_raw(path: [u8], out_mode: inout u32, out_size: inout i64) -> i32 {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return -12 }
+    var sb: [u8; 144] = [0; 144]
+    unsafe {
+        let rc = stat(cp as *u8, &sb[0])
+        pill_alloc_free(cp, path.len + 1, 1)
+        if rc < 0 { return 0 - rc }
+        let mp = ((&sb[0] as usize) + 24) as *u32
+        let sp = ((&sb[0] as usize) + 48) as *i64
+        out_mode = mp[0]
+        out_size = sp[0]
+    }
+    return 0
+}
+
+pub fn fs_exists(path: [u8]) -> bool {
+    var mode: u32 = 0
+    var sz: i64 = 0
+    return fs_stat_raw(path, inout mode, inout sz) == 0
+}
+
+pub fn fs_is_dir(path: [u8]) -> bool {
+    var mode: u32 = 0
+    var sz: i64 = 0
+    if fs_stat_raw(path, inout mode, inout sz) != 0 { return false }
+    return (mode & 0xF000) == 0x4000
+}
+
+pub fn fs_is_file(path: [u8]) -> bool {
+    var mode: u32 = 0
+    var sz: i64 = 0
+    if fs_stat_raw(path, inout mode, inout sz) != 0 { return false }
+    return (mode & 0xF000) == 0x8000
+}
+
+pub fn fs_file_size(path: [u8]) -> Result[u64, FsError] {
+    var mode: u32 = 0
+    var sz: i64 = 0
+    let ec = fs_stat_raw(path, inout mode, inout sz)
+    if ec != 0 or sz < 0 {
+        return Err(fs_err(ec, "failed to stat file", path))
+    }
+    return Ok(u64(sz))
+}
+
+pub fn fs_read_file(path: [u8]) -> Result[Vec[u8], FsError] {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return Err(fs_err(-1, "out of memory", path)) }
+    unsafe {
+        let fd = open(cp as *u8, 0, 0)
+        pill_alloc_free(cp, path.len + 1, 1)
+        if fd < 0 {
+            return Err(fs_err(0 - fd, "failed to open file for reading", path))
+        }
+        let tmp = pill_alloc_zeroed(4096, 1)
+        if (tmp as usize) == 0 {
+            close(fd)
+            return Err(fs_err(-1, "out of memory", path))
+        }
+        var out = Vec[u8].new()
+        while true {
+            let n = read(fd, tmp, 4096)
+            if n == -4 { continue } // -EINTR
+            if n < 0 {
+                let ec = i32(0 - n)
+                pill_alloc_free(tmp, 4096, 1)
+                close(fd)
+                return Err(fs_err(ec, "read failed", path))
+            }
+            if n == 0 { break }
+            var i: usize = 0
+            while i < usize(n) {
+                out.push(tmp[i])
+                i += 1
+            }
+        }
+        pill_alloc_free(tmp, 4096, 1)
+        close(fd)
+        return Ok(out)
+    }
+}
+
+pub fn fs_write_file(path: [u8], data: [u8]) -> Result[i32, FsError] {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return Err(fs_err(-1, "out of memory", path)) }
+    unsafe {
+        // O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512) = 577; mode 0644 = 420
+        let fd = open(cp as *u8, 577, 420)
+        pill_alloc_free(cp, path.len + 1, 1)
+        if fd < 0 {
+            return Err(fs_err(0 - fd, "failed to open file for writing", path))
+        }
+        var off: usize = 0
+        while off < data.len {
+            let src = ((data.ptr as usize) + off) as *u8
+            let n = write(fd, src, data.len - off)
+            if n == -4 { continue }
+            if n <= 0 {
+                let ec = i32(0 - n)
+                close(fd)
+                return Err(fs_err(ec, "write failed", path))
+            }
+            off += usize(n)
+        }
+        close(fd)
+        return Ok(0)
+    }
+}
+
+pub fn fs_create_dir(path: [u8]) -> Result[i32, FsError] {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return Err(fs_err(-1, "out of memory", path)) }
+    // mode 0755 = 493
+    let rc = unsafe { mkdir(cp as *u8, 493) }
+    pill_alloc_free(cp, path.len + 1, 1)
+    if rc < 0 { return Err(fs_err(0 - rc, "failed to create directory", path)) }
+    return Ok(0)
+}
+
+pub fn fs_remove_file(path: [u8]) -> Result[i32, FsError] {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return Err(fs_err(-1, "out of memory", path)) }
+    let rc = unsafe { unlink(cp as *u8) }
+    pill_alloc_free(cp, path.len + 1, 1)
+    if rc < 0 { return Err(fs_err(0 - rc, "failed to remove file", path)) }
+    return Ok(0)
+}
+
+pub fn fs_remove_dir(path: [u8]) -> Result[i32, FsError] {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return Err(fs_err(-1, "out of memory", path)) }
+    let rc = unsafe { rmdir(cp as *u8) }
+    pill_alloc_free(cp, path.len + 1, 1)
+    if rc < 0 { return Err(fs_err(0 - rc, "failed to remove directory", path)) }
+    return Ok(0)
+}
+
+pub fn fs_rename(old_p: [u8], new_p: [u8]) -> Result[i32, FsError] {
+    let co = fs_cstr(old_p)
+    let cn = fs_cstr(new_p)
+    if (co as usize) == 0 or (cn as usize) == 0 {
+        if (co as usize) != 0 { pill_alloc_free(co, old_p.len + 1, 1) }
+        if (cn as usize) != 0 { pill_alloc_free(cn, new_p.len + 1, 1) }
+        return Err(fs_err(-1, "out of memory", old_p))
+    }
+    let rc = unsafe { rename(co as *u8, cn as *u8) }
+    pill_alloc_free(co, old_p.len + 1, 1)
+    pill_alloc_free(cn, new_p.len + 1, 1)
+    if rc < 0 { return Err(fs_err(0 - rc, "failed to rename path", old_p)) }
+    return Ok(0)
+}
+
+pub fn fs_read_dir(path: [u8]) -> Result[Vec[String], FsError] {
+    let cp = fs_cstr(path)
+    if (cp as usize) == 0 { return Err(fs_err(-1, "out of memory", path)) }
+    let buf = pill_alloc_zeroed(4096, 8)
+    if (buf as usize) == 0 {
+        pill_alloc_free(cp, path.len + 1, 1)
+        return Err(fs_err(-1, "out of memory", path))
+    }
+    var entries = Vec[String].new()
+    // O_RDONLY | O_DIRECTORY = 65536
+    unsafe {
+        let fd = open(cp as *u8, 65536, 0)
+        pill_alloc_free(cp, path.len + 1, 1)
+        if fd < 0 {
+            pill_alloc_free(buf, 4096, 8)
+            return Err(fs_err(0 - fd, "failed to open directory", path))
+        }
+        while true {
+            let nread = getdents64(fd, buf, 4096)
+            if nread < 0 {
+                let ec = i32(0 - nread)
+                pill_alloc_free(buf, 4096, 8)
+                close(fd)
+                return Err(fs_err(ec, "getdents64 failed", path))
+            }
+            if nread == 0 { break }
+            var pos: usize = 0
+            while pos + 19 < usize(nread) {
+                let reclen = usize(u16(buf[pos + 16]) | (u16(buf[pos + 17]) << 8))
+                if reclen == 0 or pos + reclen > usize(nread) { break }
+                let name_off = pos + 19
+                var nlen: usize = 0
+                while name_off + nlen < pos + reclen and buf[name_off + nlen] != 0 {
+                    nlen += 1
+                }
+                let name_ptr = ((buf as usize) + name_off) as *u8
+                let name_sl = make_slice(name_ptr, nlen)
+                if name_sl != "." and name_sl != ".." {
+                    entries.push(String.from_bytes(name_sl))
+                }
+                pos += reclen
+            }
+        }
+        close(fd)
+        pill_alloc_free(buf, 4096, 8)
+    }
+    return Ok(entries)
+}
+
+pub fn fs_temp_dir() -> String {
+    let cpath = fs_cstr("/proc/self/environ")
+    if (cpath as usize) != 0 {
+        unsafe {
+            let fd = open(cpath as *u8, 0, 0)
+            pill_alloc_free(cpath, 19, 1)
+            if fd >= 0 {
+                let tmp = pill_alloc_zeroed(4096, 1)
+                if (tmp as usize) != 0 {
+                    var raw = Vec[u8].new()
+                    while true {
+                        let n = read(fd, tmp, 4096)
+                        if n <= 0 { break }
+                        var i: usize = 0
+                        while i < usize(n) { raw.push(tmp[i]); i += 1 }
+                    }
+                    pill_alloc_free(tmp, 4096, 1)
+                    close(fd)
+                    let sl = raw.as_slice()
+                    var start: usize = 0
+                    var i: usize = 0
+                    while i <= sl.len {
+                        if i == sl.len or sl[i] == 0 {
+                            if i - start > 7 and sl[start..(start + 7)] == "TMPDIR=" {
+                                let v = sl[(start + 7)..i]
+                                if v.len > 0 { return String.from_bytes(v) }
+                            }
+                            start = i + 1
+                        }
+                        i += 1
+                    }
+                } else {
+                    close(fd)
+                }
+            }
+        }
+    }
+    return String.from_bytes("/tmp")
+}

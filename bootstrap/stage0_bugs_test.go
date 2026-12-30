@@ -103,7 +103,7 @@ func TestStage0VecOnLinux(t *testing.T) {
 	root := filepath.Dir(mustGetwd(t))
 	dir := t.TempDir()
 
-	src := `import std.alloc.vec
+	src := `import std.alloc.vec { * }
 
 fn main() -> i32 {
     var v = vec_i64_new(8)

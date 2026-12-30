@@ -1,6 +1,11 @@
 // compiler/backend/wasm32.pill — Pure-Pill WebAssembly 1.0 binary emitter (`--target=wasm32`)
 // Zero external dependencies; encodes Type, Function, Memory, Export, and Code sections directly.
 
+
+import mir.ir { * }
+import sema.types { * }
+import support.core { * }
+
 fn wasm_put_uleb(b: inout ByteBuf, val: u64) {
     var v = val
     while true {

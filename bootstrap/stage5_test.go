@@ -15,7 +15,7 @@ func TestStage5ChaCha20RFC8439AndGpuDevice(t *testing.T) {
 	// Official RFC 8439 Section 2.3.2 test vector:
 	// key = 00:01:02:...:1f, counter = 1, nonce = 00:00:00:09:00:00:00:4a:00:00:00:00
 	// Expected first 8 bytes of keystream: 10 f1 e7 e4 d1 3b 59 15
-	src := `import std.crypto.chacha20
+	src := `import std.crypto.chacha20 { * }
 
 extern "C" fn GetProcessHeap() -> i64
 extern "C" fn HeapAlloc(h: i64, flags: u32, bytes: u64) -> *mut u8

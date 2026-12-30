@@ -1,6 +1,6 @@
 // stdlib/alloc/hashmap.pill — Open-addressing hash map (i64 -> i64) with private fields, overflow checks, and affine free
 
-import std.core.alloc
+import std.core.alloc { * }
 
 extern "C" fn GetStdHandle(nStdHandle: i32) -> i64
 extern "C" fn WriteFile(hFile: i64, lpBuffer: *u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *mut u32, lpOverlapped: *mut u8) -> i32
@@ -18,9 +18,9 @@ fn map_panic(msg: [u8]) {
 
 // state: 0 = empty, 1 = occupied, 2 = tombstone
 pub struct MapEntryI64 {
-    key: i64,
-    val: i64,
-    state: i64,
+    pub key: i64,
+    pub val: i64,
+    pub state: i64,
 }
 
 pub struct HashMapI64 {

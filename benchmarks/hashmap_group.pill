@@ -1,10 +1,13 @@
 // benchmarks/hashmap_group.pill — Group & count (2,000,000 updates across 16,384 buckets)
-import std.alloc.hashmap
+import std.alloc.hashmap { * }
 
 extern "C" fn GetStdHandle(nStdHandle: i32) -> i64
 extern "C" fn WriteFile(h: i64, buf: *u8, n: u32, written: *mut u32, ov: *mut u8) -> i32
 extern "C" fn QueryPerformanceCounter(lp: *mut i64) -> i32
 extern "C" fn QueryPerformanceFrequency(lp: *mut i64) -> i32
+extern "C" fn GetProcessHeap() -> i64
+extern "C" fn HeapAlloc(hHeap: i64, dwFlags: u32, dwBytes: u64) -> *mut u8
+extern "C" fn HeapFree(hHeap: i64, dwFlags: u32, lpMem: *mut u8) -> i32
 
 fn print_i64(val: i64) {
     unsafe {

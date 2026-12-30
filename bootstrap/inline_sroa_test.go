@@ -402,3 +402,170 @@ fn main() -> i32 {
 		t.Fatalf("deep recursion test failed: %v\n%s", err, string(out))
 	}
 }
+
+// TestPhase2SROAMixedAndFloatStructs verifies SROA eliminates aggregate allocas and memcopy
+// for mixed-width structs copied from pointers, float structs, sub-word structs, and local slices.
+func TestPhase2SROAMixedAndFloatStructs(t *testing.T) {
+	pillc := buildCompilerBinary(t)
+	dir := t.TempDir()
+
+	src := `struct TreeNode {
+    key: i64,
+    left: i32,
+    right: i32,
+}
+
+struct Vec3F {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+struct Pack {
+    a: u8,
+    b: u16,
+    c: i32,
+    d: i64,
+}
+
+@noinline
+fn read_tree_ptr(nodes: *TreeNode, idx: usize) -> i64 {
+    unsafe {
+        let nd = nodes[idx]
+        return nd.key * 3 + i64(nd.left) * 5 + i64(nd.right) * 7
+    }
+}
+
+@noinline
+fn vec3_eval(a: Vec3F) -> f64 {
+    let b = a
+    return b.x * 2.0 + b.y * 3.0 + b.z * 4.0
+}
+
+@noinline
+fn pack_eval(p: *Pack) -> i64 {
+    unsafe {
+        let q = p[0]
+        return i64(q.a) + i64(q.b) * 2 + i64(q.c) * 3 + q.d * 4
+    }
+}
+
+@noinline
+fn pack_local(a: u8, b: u16, c: i32, d: i64) -> i64 {
+    let p = Pack { a: a, b: b, c: c, d: d }
+    let q = p
+    return i64(q.a) + i64(q.b) * 2 + i64(q.c) * 3 + q.d * 4
+}
+
+@noinline
+fn pack_reg_abi(p: Pack) -> i64 {
+    let q = p
+    return i64(q.a) + i64(q.b) * 2 + i64(q.c) * 3 + q.d * 4
+}
+
+@noinline
+fn slice_copy_sum(s: [u8]) -> i64 {
+    let sub = s[1..s.len]
+    let sub2 = sub
+    var acc: i64 = 0
+    var i: usize = 0
+    while i < sub2.len {
+        acc += i64(sub2[i])
+        i += 1
+    }
+    return acc
+}
+
+fn main() -> i32 {
+    let nodes = [
+        TreeNode { key: 100, left: 2, right: 3 },
+        TreeNode { key: 50, left: -1, right: 4 },
+    ]
+    let sl = nodes[0..2]
+    if read_tree_ptr(sl.ptr, 0) != 331 { return 1 }
+    if read_tree_ptr(sl.ptr, 1) != 173 { return 2 }
+
+    let fv = vec3_eval(Vec3F { x: 1.5, y: 2.5, z: 3.5 })
+    if fv != 24.5 { return 3 }
+
+    let pa = [Pack { a: 7, b: 11, c: -3, d: 13 }]
+    let psl = pa[0..1]
+    if pack_eval(psl.ptr) != 72 { return 4 }
+    if slice_copy_sum("abcd") != 297 { return 5 }
+    if pack_local(7, 11, -3, 13) != 72 { return 6 }
+    if pack_reg_abi(Pack { a: 7, b: 11, c: -3, d: 13 }) != 72 { return 7 }
+    return 0
+}
+`
+	srcPath := filepath.Join(dir, "sroa_phase2.pill")
+	if err := os.WriteFile(srcPath, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	mirOut, err := exec.Command(pillc, "mir", srcPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("mir dump failed: %v\n%s", err, string(mirOut))
+	}
+	mirText := string(mirOut)
+
+	extractFn := func(name string) string {
+		marker := "fn @" + name
+		idx := strings.Index(mirText, marker)
+		if idx < 0 {
+			t.Fatalf("%s missing in MIR dump:\n%s", marker, mirText)
+		}
+		body := mirText[idx:]
+		if nextFn := strings.Index(body[1:], "\nfn @"); nextFn >= 0 {
+			body = body[:nextFn+1]
+		}
+		return body
+	}
+
+	for _, tc := range []struct {
+		fn   string
+		bans []string
+	}{
+		{"read_tree_ptr", []string{"memcopy", "alloca 16"}},
+		{"vec3_eval", []string{"memcopy", "alloca 24"}},
+		{"pack_eval", []string{"memcopy", "alloca 16"}},
+		{"pack_local", []string{"memcopy", "alloca 16"}},
+		{"slice_copy_sum", []string{"memcopy", "alloca 16"}},
+	} {
+		body := extractFn(tc.fn)
+		for _, ban := range tc.bans {
+			if strings.Contains(body, ban) {
+				t.Fatalf("SROA failed in %s: unexpected %q in MIR:\n%s", tc.fn, ban, body)
+			}
+		}
+	}
+
+	for _, flags := range [][]string{{}, {"--no-pass=sroa"}} {
+		exeWin := filepath.Join(dir, "sroa_phase2_win.exe")
+		args := append([]string{"build"}, flags...)
+		args = append(args, srcPath, "-o", exeWin)
+		if out, err := exec.Command(pillc, args...).CombinedOutput(); err != nil {
+			t.Fatalf("Windows compile (%v) failed: %v\n%s", flags, err, string(out))
+		}
+		if out, err := exec.Command(exeWin).CombinedOutput(); err != nil {
+			t.Fatalf("Windows run (%v) failed: %v\n%s", flags, err, string(out))
+		}
+		if _, err := exec.LookPath("wsl"); err == nil {
+			exeLin := filepath.Join(dir, "sroa_phase2_lin")
+			largs := append([]string{"build", "--target=linux"}, flags...)
+			largs = append(largs, srcPath, "-o", exeLin)
+			if out, err := exec.Command(pillc, largs...).CombinedOutput(); err != nil {
+				t.Fatalf("Linux compile (%v) failed: %v\n%s", flags, err, string(out))
+			}
+			wslBinBytes, err := exec.Command("wsl", "wslpath", "-a", strings.ReplaceAll(exeLin, "\\", "/")).Output()
+			if err == nil {
+				wslBin := strings.TrimSpace(string(wslBinBytes))
+				script := "f=$(mktemp)\ncp '" + wslBin + "' \"$f\"\nchmod +x \"$f\"\nset +e\n\"$f\"\nrc=$?\nrm -f \"$f\"\nexit $rc\n"
+				cmd := exec.Command("wsl", "bash", "-s")
+				cmd.Stdin = strings.NewReader(script)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("Linux run (%v) failed: %v\n%s", flags, err, string(out))
+				}
+			}
+		}
+	}
+}

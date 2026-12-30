@@ -3,14 +3,14 @@
 // SplitMix64 PRNG, virtual clock, network partition bitmask, packet drops, and trace hashing.
 
 pub struct SimEngine {
-    rng_state: u64,
-    now_ms: u64,
-    drop_permille: u32,
-    partition_mask: u64,
-    sent_count: u64,
-    dropped_count: u64,
-    delivered_count: u64,
-    trace_hash: u64,
+    pub rng_state: u64,
+    pub now_ms: u64,
+    pub drop_permille: u32,
+    pub partition_mask: u64,
+    pub sent_count: u64,
+    pub dropped_count: u64,
+    pub delivered_count: u64,
+    pub trace_hash: u64,
 }
 
 pub fn sim_new(seed: u64, drop_permille: u32) -> SimEngine / no_alloc {

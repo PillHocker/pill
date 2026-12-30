@@ -1,0 +1,118 @@
+// stdlib/process.pill — Direct child process execution without a shell (Windows)
+// Automatically swapped for stdlib/process_linux.pill when building with --target=linux.
+
+import std.core.alloc { * }
+import std.string { String }
+
+extern "C" fn CreateProcessA(
+    lpApplicationName: *u8,
+    lpCommandLine: *mut u8,
+    lpProcessAttributes: *mut u8,
+    lpThreadAttributes: *mut u8,
+    bInheritHandles: i32,
+    dwCreationFlags: u32,
+    lpEnvironment: *mut u8,
+    lpCurrentDirectory: *u8,
+    lpStartupInfo: *mut u8,
+    lpProcessInformation: *mut u8,
+) -> i32
+extern "C" fn WaitForSingleObject(hHandle: i64, dwMilliseconds: u32) -> u32
+extern "C" fn GetExitCodeProcess(hProcess: i64, lpExitCode: *mut u32) -> i32
+extern "C" fn CloseHandle(hObject: i64) -> i32
+extern "C" fn GetLastError() -> u32
+
+fn proc_cstr(s: [u8]) -> *mut u8 {
+    unsafe {
+        let p = pill_alloc_zeroed(s.len + 1, 1)
+        if (p as usize) == 0 { return p }
+        var i: usize = 0
+        while i < s.len { p[i] = s[i]; i += 1 }
+        p[s.len] = 0
+        return p
+    }
+}
+
+fn proc_append_quoted(out: inout String, arg: [u8]) {
+    out.push_byte(b'"')
+    var backslashes: usize = 0
+    var i: usize = 0
+    while i < arg.len {
+        let ch = arg[i]
+        if ch == b'\\' {
+            backslashes += 1
+        } else if ch == b'"' {
+            var k: usize = 0
+            while k < backslashes * 2 + 1 { out.push_byte(b'\\'); k += 1 }
+            out.push_byte(b'"')
+            backslashes = 0
+        } else {
+            var k: usize = 0
+            while k < backslashes { out.push_byte(b'\\'); k += 1 }
+            backslashes = 0
+            out.push_byte(ch)
+        }
+        i += 1
+    }
+    var k: usize = 0
+    while k < backslashes * 2 { out.push_byte(b'\\'); k += 1 }
+    out.push_byte(b'"')
+}
+
+// Runs `exe` directly with `args` (never invokes cmd.exe / shell) and returns its exit code.
+pub fn process_run(exe: [u8], args: [[u8]]) -> Result[i32, i32] {
+    var cmd = String.with_cap(exe.len + 32)
+    proc_append_quoted(inout cmd, exe)
+    var i: usize = 0
+    while i < args.len {
+        cmd.push_byte(b' ')
+        proc_append_quoted(inout cmd, args[i])
+        i += 1
+    }
+    let c_exe = proc_cstr(exe)
+    // Win32 CreateProcessA requires a mutable command-line buffer.
+    let c_cmd = proc_cstr(cmd.as_bytes())
+    let si = pill_alloc_zeroed(104, 8)
+    let pi = pill_alloc_zeroed(24, 8)
+    if (c_exe as usize) == 0 or (c_cmd as usize) == 0 or (si as usize) == 0 or (pi as usize) == 0 {
+        if (c_exe as usize) != 0 { pill_alloc_free(c_exe, exe.len + 1, 1) }
+        if (c_cmd as usize) != 0 { pill_alloc_free(c_cmd, cmd.len() + 1, 1) }
+        if (si as usize) != 0 { pill_alloc_free(si, 104, 8) }
+        if (pi as usize) != 0 { pill_alloc_free(pi, 24, 8) }
+        return Err(-1)
+    }
+    unsafe {
+        let si_cb = si as *mut u32
+        si_cb[0] = 104
+        let ok = CreateProcessA(
+            c_exe as *u8,
+            c_cmd,
+            0 as *mut u8,
+            0 as *mut u8,
+            1,
+            0,
+            0 as *mut u8,
+            0 as *u8,
+            si,
+            pi,
+        )
+        let ec = i32(GetLastError())
+        pill_alloc_free(c_exe, exe.len + 1, 1)
+        pill_alloc_free(c_cmd, cmd.len() + 1, 1)
+        if ok == 0 {
+            pill_alloc_free(si, 104, 8)
+            pill_alloc_free(pi, 24, 8)
+            return Err(ec)
+        }
+        let pi64 = pi as *i64
+        let hproc = pi64[0]
+        let hthread = pi64[1]
+        WaitForSingleObject(hproc, 0xFFFFFFFF)
+        var exit_code: u32 = 0
+        GetExitCodeProcess(hproc, &exit_code)
+        CloseHandle(hthread)
+        CloseHandle(hproc)
+        pill_alloc_free(si, 104, 8)
+        pill_alloc_free(pi, 24, 8)
+        return Ok(i32(exit_code))
+    }
+}

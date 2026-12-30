@@ -12,9 +12,9 @@ func TestStdlibCryptoAndTensor(t *testing.T) {
 	root := filepath.Dir(mustGetwd(t))
 	dir := t.TempDir()
 
-	src := `import std.crypto.sha256
-import std.gpu.tensor
-import std.core.str
+	src := `import std.crypto.sha256 { * }
+import std.gpu.tensor { * }
+import std.core.str { * }
 
 extern "C" fn GetProcessHeap() -> i64
 extern "C" fn HeapAlloc(h: i64, flags: u32, bytes: u64) -> *mut u8

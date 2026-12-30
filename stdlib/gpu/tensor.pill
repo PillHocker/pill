@@ -1,11 +1,11 @@
 // stdlib/gpu/tensor.pill — Zero-overhead strided 2D tensor views (CPU & GPU-compatible / no_alloc)
 
 pub struct Tensor2D {
-    ptr: *mut f64,
-    rows: usize,
-    cols: usize,
-    row_stride: usize,
-    col_stride: usize,
+    pub ptr: *mut f64,
+    pub rows: usize,
+    pub cols: usize,
+    pub row_stride: usize,
+    pub col_stride: usize,
 }
 
 pub fn tensor2d_new(ptr: *mut f64, rows: usize, cols: usize) -> Tensor2D / no_alloc {

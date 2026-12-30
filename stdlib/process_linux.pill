@@ -1,0 +1,160 @@
+// stdlib/process_linux.pill — Direct child process execution without a shell (Linux)
+// Automatically selected for `import std.process` when building with --target=linux.
+
+import std.core.alloc { * }
+import std.vec { Vec }
+
+extern "C" fn open(path: *u8, flags: i32, mode: i32) -> i32
+extern "C" fn read(fd: i32, buf: *mut u8, len: usize) -> i64
+extern "C" fn close(fd: i32) -> i32
+extern "C" fn stat(path: *u8, statbuf: *mut u8) -> i32
+extern "C" fn fork() -> i32
+extern "C" fn execve(path: *u8, argv: *u64, envp: *u64) -> i32
+extern "C" fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut u8) -> i32
+extern "C" fn exit_group(code: i32)
+
+fn proc_cstr(s: [u8]) -> *mut u8 {
+    unsafe {
+        let p = pill_alloc_zeroed(s.len + 1, 1)
+        if (p as usize) == 0 { return p }
+        var i: usize = 0
+        while i < s.len { p[i] = s[i]; i += 1 }
+        p[s.len] = 0
+        return p
+    }
+}
+
+fn proc_read_environ() -> Vec[u8] {
+    var out = Vec[u8].new()
+    let cp = proc_cstr("/proc/self/environ")
+    if (cp as usize) != 0 {
+        unsafe {
+            let fd = open(cp as *u8, 0, 0)
+            pill_alloc_free(cp, 19, 1)
+            if fd >= 0 {
+                let tmp = pill_alloc_zeroed(4096, 1)
+                if (tmp as usize) != 0 {
+                    while true {
+                        let n = read(fd, tmp, 4096)
+                        if n == -4 { continue }
+                        if n <= 0 { break }
+                        var i: usize = 0
+                        while i < usize(n) { out.push(tmp[i]); i += 1 }
+                    }
+                    pill_alloc_free(tmp, 4096, 1)
+                }
+                close(fd)
+            }
+        }
+    }
+    return out
+}
+
+// Runs `exe` directly with `args` via fork+execve+wait4 (never invokes /bin/sh).
+pub fn process_run(exe: [u8], args: [[u8]]) -> Result[i32, i32] {
+    let c_exe = proc_cstr(exe)
+    if (c_exe as usize) == 0 { return Err(-12) }
+    // Verify target exists before forking so missing executables report Err promptly.
+    var sb: [u8; 144] = [0; 144]
+    let st_rc = unsafe { stat(c_exe as *u8, &sb[0]) }
+    if st_rc < 0 {
+        pill_alloc_free(c_exe, exe.len + 1, 1)
+        return Err(0 - st_rc)
+    }
+
+    let argc = args.len + 1
+    let argv_bytes = (argc + 1) * 8
+    let argv = unsafe { pill_alloc_zeroed(argv_bytes, 8) as *mut u64 }
+    if (argv as usize) == 0 {
+        pill_alloc_free(c_exe, exe.len + 1, 1)
+        return Err(-12)
+    }
+    let arg_ptrs = unsafe { pill_alloc_zeroed(args.len * 8 + 8, 8) as *mut u64 }
+    if (arg_ptrs as usize) == 0 {
+        unsafe { pill_alloc_free(argv as *mut u8, argv_bytes, 8) }
+        pill_alloc_free(c_exe, exe.len + 1, 1)
+        return Err(-12)
+    }
+    unsafe {
+        argv[0] = u64(c_exe as usize)
+        var i: usize = 0
+        while i < args.len {
+            let ap = proc_cstr(args[i])
+            arg_ptrs[i] = u64(ap as usize)
+            argv[i + 1] = u64(ap as usize)
+            i += 1
+        }
+        argv[argc] = 0
+    }
+
+    // Inherit parent environment from /proc/self/environ (NUL-separated entries).
+    let env_raw = proc_read_environ()
+    let env_sl = env_raw.as_slice()
+    var env_count: usize = 0
+    var ei: usize = 0
+    while ei < env_sl.len {
+        if env_sl[ei] == 0 { env_count += 1 }
+        ei += 1
+    }
+    let envp_bytes = (env_count + 1) * 8
+    let envp = unsafe { pill_alloc_zeroed(envp_bytes, 8) as *mut u64 }
+    if (envp as usize) != 0 {
+        unsafe {
+            var k: usize = 0
+            var start: usize = 0
+            ei = 0
+            while ei < env_sl.len and k < env_count {
+                if env_sl[ei] == 0 {
+                    envp[k] = u64(((env_sl.ptr as usize) + start) as usize)
+                    k += 1
+                    start = ei + 1
+                }
+                ei += 1
+            }
+            envp[k] = 0
+        }
+    }
+
+    let pid = unsafe { fork() }
+    if pid < 0 {
+        unsafe {
+            var i: usize = 0
+            while i < args.len {
+                let ap = arg_ptrs[i] as *mut u8
+                if (ap as usize) != 0 { pill_alloc_free(ap, args[i].len + 1, 1) }
+                i += 1
+            }
+            if (envp as usize) != 0 { pill_alloc_free(envp as *mut u8, envp_bytes, 8) }
+            pill_alloc_free(arg_ptrs as *mut u8, args.len * 8 + 8, 8)
+            pill_alloc_free(argv as *mut u8, argv_bytes, 8)
+            pill_alloc_free(c_exe, exe.len + 1, 1)
+        }
+        return Err(0 - pid)
+    }
+    if pid == 0 {
+        unsafe {
+            var empty_e: [u64; 1] = [0]
+            var ep = envp as *u64
+            if (ep as usize) == 0 {
+                ep = &empty_e[0]
+            }
+            execve(c_exe as *u8, argv as *u64, ep)
+            exit_group(127)
+        }
+    }
+    var status: i32 = 0
+    unsafe {
+        wait4(pid, &status, 0, 0 as *mut u8)
+        var i: usize = 0
+        while i < args.len {
+            let ap = arg_ptrs[i] as *mut u8
+            if (ap as usize) != 0 { pill_alloc_free(ap, args[i].len + 1, 1) }
+            i += 1
+        }
+        if (envp as usize) != 0 { pill_alloc_free(envp as *mut u8, envp_bytes, 8) }
+        pill_alloc_free(arg_ptrs as *mut u8, args.len * 8 + 8, 8)
+        pill_alloc_free(argv as *mut u8, argv_bytes, 8)
+        pill_alloc_free(c_exe, exe.len + 1, 1)
+    }
+    return Ok((status >> 8) & 255)
+}

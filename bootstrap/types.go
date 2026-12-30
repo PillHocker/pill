@@ -301,10 +301,13 @@ func (c *Checker) resolveType(tr *TypeRef) (*Type, error) {
 
 func (c *Checker) layoutStruct(sd *StructDecl) error {
 	info := c.structs[sd.Name]
-	if info.Size > 0 || len(sd.Fields) == 0 {
+	if info.Size > 0 {
+		return nil
+	}
+	if len(sd.Fields) == 0 {
 		info.Align = 1
-		info.Type.Size = info.Size
-		info.Type.Align = info.Align
+		info.Type.Size = 0
+		info.Type.Align = 1
 		return nil
 	}
 	off := 0

@@ -1,6 +1,9 @@
 // compiler/backend/arm64.pill — Pure AArch64 (ARM64) 32-bit little-endian machine-code encoder
 // Zero external dependencies; supports AAPCS64 integer, memory, branch, syscall, and FP/NEON instructions.
 
+
+import support.core { * }
+
 pub fn A64_X0() -> i32  { return 0 }
 pub fn A64_X1() -> i32  { return 1 }
 pub fn A64_X2() -> i32  { return 2 }
@@ -33,17 +36,17 @@ pub fn A64_CC_GT() -> u32 { return 12 }
 pub fn A64_CC_LE() -> u32 { return 13 }
 
 pub struct A64Fixup {
-    off: i32,
-    lbl: i32,
-    kind: i32, // 0 = B (imm26), 1 = BL (imm26), 2 = CBZ/CBNZ (imm19)
+    pub off: i32,
+    pub lbl: i32,
+    pub kind: i32, // 0 = B (imm26), 1 = BL (imm26), 2 = CBZ/CBNZ (imm19)
 }
 
 pub struct A64Buf {
-    bytes: ByteBuf,
-    labels: IntPool,
-    fix_off: IntPool,
-    fix_lbl: IntPool,
-    fix_kind: IntPool,
+    pub bytes: ByteBuf,
+    pub labels: IntPool,
+    pub fix_off: IntPool,
+    pub fix_lbl: IntPool,
+    pub fix_kind: IntPool,
 }
 
 pub fn a64_new() -> A64Buf {

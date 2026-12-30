@@ -1,12 +1,15 @@
 // compiler/backend/rv64.pill — Pure-Pill RISC-V 64-bit (RV64IM) machine-code encoder
 // Zero external assembler/linker dependencies. Encodes R/I/S/B/U/J formats + branch/JAL patching.
 
+
+import support.core { * }
+
 pub struct RvBuf {
-    code: ByteBuf,
-    lbl_pos: IntPool,
-    fix_off: IntPool,
-    fix_lbl: IntPool,
-    fix_kind: IntPool, // 0=JAL (rd=x0), 1=JAL (rd=ra/x1), 2=BNE(t0,x0)
+    pub code: ByteBuf,
+    pub lbl_pos: IntPool,
+    pub fix_off: IntPool,
+    pub fix_lbl: IntPool,
+    pub fix_kind: IntPool, // 0=JAL (rd=x0), 1=JAL (rd=ra/x1), 2=BNE(t0,x0)
 }
 
 pub fn RV_ZERO() -> i32 { return 0 }

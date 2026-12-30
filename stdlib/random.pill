@@ -1,0 +1,88 @@
+// stdlib/random.pill — Fast Xoshiro256** PRNG + OS CSPRNG wrappers (Windows & Linux)
+// Zero global state; `Rng` is deterministic per seed, `secure_*` calls the OS CSPRNG.
+
+import std.core.os { * }
+
+pea fn splitmix64_next(state: inout u64) -> u64 {
+    state = state + 0x9E3779B97F4A7C15
+    var z = state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    return z ^ (z >> 31)
+}
+
+pea fn rng_rotl(x: u64, k: u64) -> u64 {
+    return (x << k) | (x >> (64 - k))
+}
+
+pub struct Rng {
+    priv s: [u64; 4],
+}
+
+impl Rng {
+    pub pea fn from_seed(seed: u64) -> Rng {
+        var sm = seed
+        let s0 = splitmix64_next(inout sm)
+        let s1 = splitmix64_next(inout sm)
+        let s2 = splitmix64_next(inout sm)
+        let s3 = splitmix64_next(inout sm)
+        if (s0 | s1 | s2 | s3) == 0 {
+            return Rng { s: [1, 2, 3, 4] }
+        }
+        return Rng { s: [s0, s1, s2, s3] }
+    }
+
+    pub fn from_os() -> Rng {
+        let s0 = os_random_u64()
+        let s1 = os_random_u64()
+        let s2 = os_random_u64()
+        let s3 = os_random_u64()
+        if (s0 | s1 | s2 | s3) == 0 {
+            return Self.from_seed(os_monotonic_ns() | 1)
+        }
+        return Rng { s: [s0, s1, s2, s3] }
+    }
+
+    pub pea fn next_u64(inout self) -> u64 {
+        let res = rng_rotl(self.s[1] * 5, 7) * 9
+        let t = self.s[1] << 17
+        self.s[2] = self.s[2] ^ self.s[0]
+        self.s[3] = self.s[3] ^ self.s[1]
+        self.s[1] = self.s[1] ^ self.s[2]
+        self.s[0] = self.s[0] ^ self.s[3]
+        self.s[2] = self.s[2] ^ t
+        self.s[3] = rng_rotl(self.s[3], 45)
+        return res
+    }
+
+    pub pea fn next_u32(inout self) -> u32 {
+        return u32(self.next_u64() >> 32)
+    }
+
+    pub pea fn next_f64(inout self) -> f64 {
+        let v = self.next_u64() >> 11
+        return f64(v) * (1.0 / 9007199254740992.0)
+    }
+
+    // Unbiased rejection-sampled integer in `[lo, hi)`. Panics if `hi <= lo`.
+    pub fn next_range(inout self, lo: i64, hi: i64) -> i64 {
+        if hi <= lo {
+            os_panic("panic: Rng.next_range requires hi > lo\n")
+        }
+        let span = u64(hi) - u64(lo)
+        let threshold = (u64(0) - span) % span
+        var r = self.next_u64()
+        while r < threshold {
+            r = self.next_u64()
+        }
+        return i64(u64(lo) + (r % span))
+    }
+}
+
+pub fn secure_bytes(buf: *mut u8, n: usize) -> bool {
+    return os_random_bytes(buf, n)
+}
+
+pub fn secure_u64() -> u64 {
+    return os_random_u64()
+}

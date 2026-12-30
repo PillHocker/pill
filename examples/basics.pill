@@ -1,8 +1,8 @@
 // examples/basics.pill — Basic Pill programs: loops, structs, enums, match, and stdlib
 // Run with: pillc run examples/basics.pill
 
-import std.core.io
-import std.core.math
+import std.core.io { * }
+import std.core.math { * }
 
 struct Point {
     x: i64,

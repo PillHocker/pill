@@ -1,0 +1,199 @@
+// stdlib/net/poller.pill — Real Windows I/O Completion Port (IOCP) async event loop
+// Automatically swapped for stdlib/net/poller_linux.pill (epoll) when building with --target=linux.
+
+import std.core.alloc { * }
+import std.net.tcp { * }
+
+extern "C" fn CreateIoCompletionPort(
+    fileHandle: i64,
+    existingCompletionPort: i64,
+    completionKey: u64,
+    numberOfConcurrentThreads: u32,
+) -> i64
+extern "C" fn GetQueuedCompletionStatus(
+    completionPort: i64,
+    lpNumberOfBytesTransferred: *mut u32,
+    lpCompletionKey: *mut u64,
+    lpOverlapped: *mut *mut u8,
+    dwMilliseconds: u32,
+) -> i32
+extern "C" fn PostQueuedCompletionStatus(
+    completionPort: i64,
+    dwNumberOfBytesTransferred: u32,
+    dwCompletionKey: u64,
+    lpOverlapped: *mut u8,
+) -> i32
+extern "C" fn CancelIoEx(hFile: i64, lpOverlapped: *mut u8) -> i32
+extern "C" fn CloseHandle(hObject: i64) -> i32
+
+extern "C" from "ws2_32.dll" fn WSARecv(
+    s: i64,
+    lpBuffers: *mut u8,
+    dwBufferCount: u32,
+    lpNumberOfBytesRecvd: *mut u32,
+    lpFlags: *mut u32,
+    lpOverlapped: *mut u8,
+    lpCompletionRoutine: *mut u8,
+) -> i32
+extern "C" from "ws2_32.dll" fn WSASend(
+    s: i64,
+    lpBuffers: *mut u8,
+    dwBufferCount: u32,
+    lpNumberOfBytesSent: *mut u32,
+    dwFlags: u32,
+    lpOverlapped: *mut u8,
+    lpCompletionRoutine: *mut u8,
+) -> i32
+extern "C" from "ws2_32.dll" fn WSAGetLastError() -> i32
+
+pub pea fn POLL_READ() -> i32 { return 1 }
+pub pea fn POLL_WRITE() -> i32 { return 2 }
+pub pea fn POLL_WAKE() -> i32 { return 3 }
+pub pea fn POLL_ERR() -> i32 { return 4 }
+
+pub struct NetEvent {
+    pub kind: i32,
+    pub err: i32,
+    pub token: u64,
+    pub bytes: i64,
+}
+
+// 64 bytes: OVERLAPPED (0..31), WSABUF (32..47), kind@48, flags@52, token@56.
+struct OvOp {
+    internal: u64,
+    internal_high: u64,
+    off_lo: u32,
+    off_hi: u32,
+    h_event: i64,
+    wsabuf_len: u32,
+    wsabuf_pad: u32,
+    wsabuf_ptr: *mut u8,
+    kind: i32,
+    flags: u32,
+    token: u64,
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct Poller {
+    priv iocp: i64,
+}
+
+impl Poller {
+    pub fn new() -> Poller {
+        let _init = tcp_init()
+        let h = unsafe { CreateIoCompletionPort(-1, 0, 0, 0) }
+        return Self { iocp: h }
+    }
+
+    pub fn is_valid(self) -> bool {
+        return self.iocp != 0
+    }
+
+    pub fn register_fd(self, fd: i64, token: u64) -> bool {
+        if self.iocp == 0 or fd < 0 { return false }
+        let r = unsafe { CreateIoCompletionPort(fd, self.iocp, token, 0) }
+        return r != 0
+    }
+
+    pub fn submit_read(self, fd: i64, token: u64, buf: *mut u8, cap: usize) -> bool {
+        if self.iocp == 0 or fd < 0 { return false }
+        unsafe {
+            let op = pill_alloc_zeroed(64, 8) as *mut OvOp
+            if (op as usize) == 0 { return false }
+            op[0].wsabuf_len = u32(cap)
+            op[0].wsabuf_ptr = buf
+            op[0].kind = POLL_READ()
+            op[0].flags = 0
+            op[0].token = token
+            var got: u32 = 0
+            let rc = WSARecv(fd, (&op[0].wsabuf_len) as *mut u8, 1, &got, &op[0].flags, op as *mut u8, 0 as *mut u8)
+            if rc != 0 {
+                let err = WSAGetLastError()
+                // WSA_IO_PENDING = 997; on immediate completion (rc == 0), IOCP still receives packet.
+                if err != 997 {
+                    pill_alloc_free(op as *mut u8, 64, 8)
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    pub fn submit_write(self, fd: i64, token: u64, buf: *u8, len: usize) -> bool {
+        if self.iocp == 0 or fd < 0 { return false }
+        unsafe {
+            let op = pill_alloc_zeroed(64, 8) as *mut OvOp
+            if (op as usize) == 0 { return false }
+            op[0].wsabuf_len = u32(len)
+            op[0].wsabuf_ptr = (buf as usize) as *mut u8
+            op[0].kind = POLL_WRITE()
+            op[0].flags = 0
+            op[0].token = token
+            var sent: u32 = 0
+            let rc = WSASend(fd, (&op[0].wsabuf_len) as *mut u8, 1, &sent, 0, op as *mut u8, 0 as *mut u8)
+            if rc != 0 {
+                let err = WSAGetLastError()
+                if err != 997 {
+                    pill_alloc_free(op as *mut u8, 64, 8)
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    pub fn wake(self) {
+        if self.iocp == 0 { return }
+        unsafe {
+            let _r = PostQueuedCompletionStatus(self.iocp, 0, 0, 0 as *mut u8)
+        }
+    }
+
+    pub fn wait_one(self, timeout_ms: u64, out_ev: inout NetEvent) -> bool {
+        if self.iocp == 0 { return false }
+        var dw: u32 = 0xFFFFFFFE
+        if timeout_ms < u64(0xFFFFFFFE) { dw = u32(timeout_ms) }
+        var bytes: u32 = 0
+        var key: u64 = 0
+        var ov_ptr: *mut u8 = unsafe { 0 as *mut u8 }
+        let ok = unsafe { GetQueuedCompletionStatus(self.iocp, &bytes, &key, &ov_ptr, dw) }
+        unsafe {
+            if (ov_ptr as usize) == 0 {
+                if ok != 0 {
+                    out_ev = NetEvent { kind: POLL_WAKE(), err: 0, token: key, bytes: 0 }
+                    return true
+                }
+                return false
+            }
+            let op = ov_ptr as *mut OvOp
+            let kind = op[0].kind
+            let tok = op[0].token
+            pill_alloc_free(ov_ptr, 64, 8)
+            if ok == 0 {
+                out_ev = NetEvent { kind: POLL_ERR(), err: -1, token: tok, bytes: i64(bytes) }
+                return true
+            }
+            out_ev = NetEvent { kind: kind, err: 0, token: tok, bytes: i64(bytes) }
+            return true
+        }
+    }
+
+    pub fn unregister_fd(self, fd: i64) {
+        if fd >= 0 {
+            unsafe {
+                let _r = CancelIoEx(fd, 0 as *mut u8)
+            }
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        if self.iocp != 0 {
+            unsafe {
+                CloseHandle(self.iocp)
+            }
+            self.iocp = 0
+        }
+    }
+}

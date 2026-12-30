@@ -1,0 +1,67 @@
+// stdlib/sync/tls.pill — Cross-platform thread-local storage key (`TlsKey`)
+// Refcounted handle wrapping Win32 TLS slots (Windows) or futex-locked per-tid tables (Linux).
+
+import std.core.alloc { * }
+import std.sync.atomic { * }
+import std.sync.os_sync { * }
+
+struct TlsInner {
+    refcnt: i64,
+    handle: *mut u8,
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct TlsKey {
+    priv inner: *mut u8,
+}
+
+impl TlsKey {
+    pub fn new() -> TlsKey {
+        unsafe {
+            let p = pill_alloc_zeroed(16, 8) as *mut TlsInner
+            p[0].refcnt = 1
+            p[0].handle = os_tls_new()
+            return Self { inner: p as *mut u8 }
+        }
+    }
+
+    pub fn share(self) -> TlsKey {
+        unsafe {
+            let p = self.inner as *mut TlsInner
+            if (p as usize) != 0 {
+                let _o = atomic_i64_ptr_fetch_add(&p[0].refcnt, 1, ORDER_RELAXED())
+            }
+            return Self { inner: self.inner }
+        }
+    }
+
+    pub fn get(self) -> u64 {
+        unsafe {
+            let p = self.inner as *mut TlsInner
+            if (p as usize) == 0 { return 0 }
+            return os_tls_get(p[0].handle)
+        }
+    }
+
+    pub fn set(self, val: u64) {
+        unsafe {
+            let p = self.inner as *mut TlsInner
+            if (p as usize) == 0 { return }
+            os_tls_set(p[0].handle, val)
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        unsafe {
+            let p = self.inner as *mut TlsInner
+            if (p as usize) != 0 {
+                if atomic_i64_ptr_fetch_add(&p[0].refcnt, -1, ORDER_ACQ_REL()) == 1 {
+                    os_tls_free(p[0].handle)
+                    pill_alloc_free(p as *mut u8, 16, 8)
+                }
+            }
+        }
+    }
+}

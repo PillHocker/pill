@@ -1,0 +1,164 @@
+// stdlib/net/dns_linux.pill — Zero-libc Linux DNS lookup (IP literals + /etc/hosts + /etc/resolv.conf RFC 1035 UDP)
+// Automatically selected for `import std.net.dns` when building with --target=linux.
+
+import std.core.alloc { * }
+import std.net.dns_wire { * }
+import std.net.tcp { * }
+
+extern "C" fn open(path: *u8, flags: i32, mode: i32) -> i32
+extern "C" fn read(fd: i32, buf: *mut u8, len: usize) -> i64
+extern "C" fn close(fd: i32) -> i32
+
+fn dns_read_small_file(path_nul: [u8], max_bytes: usize, out_len: inout usize) -> *mut u8 {
+    unsafe {
+        let fd = open(path_nul.ptr, 0, 0)
+        if fd < 0 {
+            out_len = 0
+            return 0 as *mut u8
+        }
+        let buf = pill_alloc_zeroed(max_bytes, 1)
+        if (buf as usize) == 0 {
+            close(fd)
+            out_len = 0
+            return 0 as *mut u8
+        }
+        var total: usize = 0
+        while total < max_bytes {
+            let n = read(fd, ((buf as usize) + total) as *mut u8, max_bytes - total)
+            if n <= 0 { break }
+            total += usize(n)
+        }
+        close(fd)
+        out_len = total
+        return buf
+    }
+}
+
+pea fn dns_is_ws(ch: u8) -> bool {
+    return ch == b' ' or ch == b'\t' or ch == b'\r'
+}
+
+pea fn dns_ascii_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        var ca = a[i]
+        var cb = b[i]
+        if ca >= b'A' and ca <= b'Z' { ca = ca + 32 }
+        if cb >= b'A' and cb <= b'Z' { cb = cb + 32 }
+        if ca != cb { return false }
+        i += 1
+    }
+    return true
+}
+
+fn dns_lookup_hosts(host: [u8]) -> DnsResult {
+    var len: usize = 0
+    let buf = dns_read_small_file("/etc/hosts\0", 32768, inout len)
+    if (buf as usize) == 0 or len == 0 {
+        if (buf as usize) != 0 { unsafe { pill_alloc_free(buf, 32768, 1) } }
+        return dns_fail()
+    }
+    var found = dns_fail()
+    unsafe {
+        let data = buf[0..len]
+        var i: usize = 0
+        while i < len {
+            var line_end = i
+            while line_end < len and data[line_end] != b'\n' {
+                line_end += 1
+            }
+            var p = i
+            while p < line_end and dns_is_ws(data[p]) { p += 1 }
+            if p < line_end and data[p] != b'#' {
+                let ip_start = p
+                while p < line_end and not dns_is_ws(data[p]) and data[p] != b'#' { p += 1 }
+                let ip_tok = data[ip_start..p]
+                var ip4: u32 = 0
+                var ip6: [u8; 16] = [0; 16]
+                let is_v4 = net_parse_ipv4(ip_tok, inout ip4)
+                var is_v6 = false
+                if not is_v4 { is_v6 = net_parse_ipv6(ip_tok, inout ip6) }
+                if is_v4 or is_v6 {
+                    while p < line_end {
+                        while p < line_end and dns_is_ws(data[p]) { p += 1 }
+                        if p >= line_end or data[p] == b'#' { break }
+                        let hs = p
+                        while p < line_end and not dns_is_ws(data[p]) and data[p] != b'#' { p += 1 }
+                        if dns_ascii_eq_ci(data[hs..p], host) {
+                            if is_v4 {
+                                found = DnsResult { ok: true, is_v6: false, ipv4_be: ip4, ipv6: [0; 16] }
+                                break
+                            }
+                            if not found.ok {
+                                found = DnsResult { ok: true, is_v6: true, ipv4_be: 0, ipv6: ip6 }
+                            }
+                        }
+                    }
+                }
+            }
+            if found.ok and not found.is_v6 { break }
+            i = line_end + 1
+        }
+        pill_alloc_free(buf, 32768, 1)
+    }
+    return found
+}
+
+fn dns_first_nameserver(out_ip: inout u32) -> bool {
+    var len: usize = 0
+    let buf = dns_read_small_file("/etc/resolv.conf\0", 8192, inout len)
+    if (buf as usize) == 0 or len == 0 {
+        if (buf as usize) != 0 { unsafe { pill_alloc_free(buf, 8192, 1) } }
+        return false
+    }
+    var ok = false
+    unsafe {
+        let data = buf[0..len]
+        var i: usize = 0
+        while i < len {
+            var line_end = i
+            while line_end < len and data[line_end] != b'\n' { line_end += 1 }
+            var p = i
+            while p < line_end and dns_is_ws(data[p]) { p += 1 }
+            if line_end - p >= 11 and data[p] == b'n' {
+                let kw = data[p..(p + 10)]
+                if dns_ascii_eq_ci(kw, "nameserver") and dns_is_ws(data[p + 10]) {
+                    p += 10
+                    while p < line_end and dns_is_ws(data[p]) { p += 1 }
+                    let ns_s = p
+                    while p < line_end and not dns_is_ws(data[p]) and data[p] != b'#' { p += 1 }
+                    if net_parse_ipv4(data[ns_s..p], inout out_ip) {
+                        ok = true
+                        break
+                    }
+                }
+            }
+            i = line_end + 1
+        }
+        pill_alloc_free(buf, 8192, 1)
+    }
+    return ok
+}
+
+pub fn dns_lookup(host: [u8]) -> DnsResult {
+    var ip4: u32 = 0
+    if net_parse_ipv4(host, inout ip4) {
+        return DnsResult { ok: true, is_v6: false, ipv4_be: ip4, ipv6: [0; 16] }
+    }
+    var ip6: [u8; 16] = [0; 16]
+    if net_parse_ipv6(host, inout ip6) {
+        return DnsResult { ok: true, is_v6: true, ipv4_be: 0, ipv6: ip6 }
+    }
+    let hosts_res = dns_lookup_hosts(host)
+    if hosts_res.ok {
+        return hosts_res
+    }
+    var ns_ip: u32 = 0
+    if dns_first_nameserver(inout ns_ip) {
+        let r4 = dns_query_udp_ipv4(ns_ip, 53, host, false, 1500)
+        if r4.ok { return r4 }
+        return dns_query_udp_ipv4(ns_ip, 53, host, true, 1500)
+    }
+    return dns_fail()
+}

@@ -12,7 +12,7 @@ func TestStage7MlKernelsAndGradF32(t *testing.T) {
 	pillc := buildCompilerBinary(t)
 	dir := t.TempDir()
 
-	src := `import std.ml.kernels
+	src := `import std.ml.kernels { * }
 
 extern "C" fn GetProcessHeap() -> i64
 extern "C" fn HeapAlloc(h: i64, flags: u32, bytes: u64) -> *mut u8

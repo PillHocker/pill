@@ -1,0 +1,179 @@
+// examples/stage4_http_service.pill — Multi-threaded HTTP/1.1 + JSON + Mutex[Map] + Logger service
+// Strictly binds 127.0.0.1:0, runs a self-contained loopback client round-trip, and shuts down cleanly.
+
+import std.core.io { * }
+import std.core.os { * }
+import std.core.str { str_eq }
+import std.http.client { * }
+import std.http.http { * }
+import std.http.server { * }
+import std.json { * }
+import std.log { * }
+import std.map { * }
+import std.net.tcp { * }
+import std.string { * }
+import std.sync.mutex { * }
+import std.thread { * }
+
+struct Store {
+    items: Map[String, i64],
+}
+
+fn main() -> i32 {
+    let logger = Logger { min_level: LOG_INFO(), include_time: false }
+    let store = Mutex[Store].new(Store { items: Map[String, i64].new() })
+    let cfg = HttpServerConfig {
+        max_header_bytes: 8192,
+        max_body_bytes: 65536,
+        max_headers: 32,
+        read_timeout_ms: 2000,
+        write_timeout_ms: 2000,
+        keepalive_timeout_ms: 2000,
+        max_requests_per_conn: 100,
+        workers: 2,
+    }
+    let srv = HttpServer.bind_loopback(0, cfg)
+    if not srv.is_valid() {
+        return 1
+    }
+    let port = srv.port()
+    var keys: [[u8]; 1] = ["service"]
+    var vals: [[u8]; 1] = ["pill-kv"]
+    logger.emit(LOG_INFO(), "starting", keys[0..1], vals[0..1])
+
+    var exit_code: i32 = 0
+    scope(|s: sink Scope| {
+        s.spawn(|| {
+            srv.serve(|req: let HttpRequestOwned| -> HttpResponseOwned {
+                let p = req.path.as_bytes()
+                let m = req.method.as_bytes()
+                if str_eq(p, "/health") {
+                    return HttpResponseOwned.new(200, "OK", "application/json", "{\"status\":\"ok\"}")
+                }
+                if str_eq(m, "POST") and str_eq(p, "/kv") {
+                    match json_parse(req.body.as_slice()) {
+                        Ok(doc) => {
+                            let r = doc.root()
+                            var k_opt = doc.object_get(r, "key")
+                            var v_opt = doc.object_get(r, "val")
+                            var ok_kv = false
+                            var k_s = String.new()
+                            var v_i: i64 = 0
+                            match k_opt {
+                                Some(kid) => {
+                                    match doc.as_str(kid) {
+                                        Some(ks) => {
+                                            k_s = String.from_bytes(ks)
+                                            match v_opt {
+                                                Some(vid) => {
+                                                    match doc.as_i64(vid) {
+                                                        Some(vi) => { v_i = vi; ok_kv = true }
+                                                        None => {}
+                                                    }
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                            if ok_kv {
+                                store.with_lock(|st: inout Store| {
+                                    st.items.insert(String.from_bytes(k_s.as_bytes()), v_i)
+                                })
+                                return HttpResponseOwned.new(200, "OK", "application/json", "{\"saved\":true}")
+                            }
+                            return HttpResponseOwned.new(400, "Bad Request", "application/json", "{\"err\":\"invalid\"}")
+                        }
+                        Err(_) => {
+                            return HttpResponseOwned.new(400, "Bad Request", "application/json", "{\"err\":\"bad_json\"}")
+                        }
+                    }
+                }
+                if str_eq(m, "GET") and str_eq(p, "/kv/hits") {
+                    let v = store.with_lock_ret(|st: inout Store| -> i64 {
+                        match st.items.get(String.from_bytes("hits")) {
+                            Some(x) => { return x }
+                            None => { return -1 }
+                        }
+                    })
+                    var out_doc = JsonDoc.new()
+                    let obj = out_doc.add_object()
+                    let kv = out_doc.add_i64(v)
+                    out_doc.object_set(obj, "hits", kv)
+                    out_doc.set_root(obj)
+                    let js = json_stringify(out_doc)
+                    return HttpResponseOwned.new(200, "OK", "application/json", js.as_bytes())
+                }
+                if str_eq(m, "POST") and str_eq(p, "/echo") {
+                    return HttpResponseOwned.new_chunked(200, "OK", "text/plain", req.body.as_slice())
+                }
+                return HttpResponseOwned.new(404, "Not Found", "text/plain", "not found")
+            })
+        })
+
+        // Give server worker threads a brief moment to enter poll/accept
+        os_sleep_ms(20)
+        var cli_opt = HttpClientConn.connect_ipv4(net_ipv4(127, 0, 0, 1), port, 2000)
+        match cli_opt {
+            Some(cli) => {
+                var c = cli
+                // 1. GET /health
+                match c.request("GET", "/health", "127.0.0.1", "", "", true, false) {
+                    Some(r) => {
+                        if r.status != 200 or not str_eq(r.body.as_slice(), "{\"status\":\"ok\"}") {
+                            exit_code = 2
+                        }
+                    }
+                    None => { exit_code = 3 }
+                }
+                // 2. POST /kv JSON (keep-alive reuse)
+                if exit_code == 0 {
+                    match c.request("POST", "/kv", "127.0.0.1", "application/json", "{\"key\":\"hits\",\"val\":42}", true, false) {
+                        Some(r) => {
+                            if r.status != 200 { exit_code = 4 }
+                        }
+                        None => { exit_code = 5 }
+                    }
+                }
+                // 3. GET /kv/hits (same keep-alive connection)
+                if exit_code == 0 {
+                    match c.request("GET", "/kv/hits", "127.0.0.1", "", "", true, false) {
+                        Some(r) => {
+                            if r.status != 200 or not str_eq(r.body.as_slice(), "{\"hits\":42}") {
+                                exit_code = 6
+                            }
+                        }
+                        None => { exit_code = 7 }
+                    }
+                }
+                // 4. Chunked POST /echo -> chunked response
+                if exit_code == 0 {
+                    match c.request("POST", "/echo", "127.0.0.1", "text/plain", "chunked-hello-pill", false, true) {
+                        Some(r) => {
+                            if r.status != 200 or not r.chunked or not str_eq(r.body.as_slice(), "chunked-hello-pill") {
+                                exit_code = 8
+                            }
+                        }
+                        None => { exit_code = 9 }
+                    }
+                }
+                c.close()
+            }
+            None => { exit_code = 10 }
+        }
+        srv.request_shutdown()
+    })
+
+    if exit_code == 0 and srv.requests_served() != 4 {
+        return 11
+    }
+    if exit_code != 0 {
+        return exit_code
+    }
+    logger.emit(LOG_INFO(), "stopped", keys[0..1], vals[0..1])
+    println("stage4_http_service ok")
+    return 0
+}

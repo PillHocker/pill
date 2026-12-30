@@ -1,0 +1,254 @@
+// stdlib/sort.pill — Cross-platform generic sorting (introsort, stable merge sort, binary search)
+// Guaranteed O(n log n) worst case for both `sort_slice` and `stable_sort_slice`.
+// Uses raw-byte element transfers internally so owned element types are never double-dropped.
+
+import std.core.alloc { * }
+import std.core.os { * }
+
+fn sort_raw_copy(dst: *mut u8, src: *u8, n: usize) {
+    // SAFETY: caller guarantees `dst` and `src` do not overlap and are valid for `n` bytes.
+    unsafe {
+        var i: usize = 0
+        while i < n {
+            dst[i] = src[i]
+            i += 1
+        }
+    }
+}
+
+fn sort_raw_swap(base: *mut u8, i: usize, j: usize, esz: usize) {
+    if i == j { return }
+    // SAFETY: caller guarantees `i` and `j` are in bounds of the slice backing buffer.
+    unsafe {
+        let a = ((base as usize) + i * esz) as *mut u8
+        let b = ((base as usize) + j * esz) as *mut u8
+        var k: usize = 0
+        while k < esz {
+            let tmp = a[k]
+            a[k] = b[k]
+            b[k] = tmp
+            k += 1
+        }
+    }
+}
+
+pub fn is_sorted[T: Ord](data: [T]) -> bool {
+    var i: usize = 1
+    while i < data.len {
+        if data[i] < data[i - 1] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn insertion_sort_raw[T: Ord](ptr: *mut T, lo: usize, hi: usize, esz: usize) {
+    let base = unsafe { ptr as *mut u8 }
+    var i = lo + 1
+    // SAFETY: caller guarantees `[lo..=hi]` lies strictly within `ptr`.
+    unsafe {
+        while i <= hi {
+            var j = i
+            while j > lo and ptr[j] < ptr[j - 1] {
+                sort_raw_swap(base, j, j - 1, esz)
+                j -= 1
+            }
+            i += 1
+        }
+    }
+}
+
+fn sift_down_raw[T: Ord](ptr: *mut T, lo: usize, root_rel: usize, count: usize, esz: usize) {
+    let base = unsafe { ptr as *mut u8 }
+    var root = root_rel
+    // SAFETY: indices `lo + child < lo + count` stay strictly within the sorted subrange.
+    unsafe {
+        while true {
+            let left = root * 2 + 1
+            if left >= count { break }
+            var largest = root
+            if ptr[lo + largest] < ptr[lo + left] {
+                largest = left
+            }
+            let right = left + 1
+            if right < count and ptr[lo + largest] < ptr[lo + right] {
+                largest = right
+            }
+            if largest == root { break }
+            sort_raw_swap(base, lo + root, lo + largest, esz)
+            root = largest
+        }
+    }
+}
+
+fn heapsort_raw[T: Ord](ptr: *mut T, lo: usize, hi: usize, esz: usize) {
+    let count = hi - lo + 1
+    if count <= 1 { return }
+    var start = count / 2
+    while start > 0 {
+        start -= 1
+        sift_down_raw(ptr, lo, start, count, esz)
+    }
+    let base = unsafe { ptr as *mut u8 }
+    var end = count - 1
+    while end > 0 {
+        sort_raw_swap(base, lo, lo + end, esz)
+        sift_down_raw(ptr, lo, 0, end, esz)
+        end -= 1
+    }
+}
+
+fn introsort_raw[T: Ord](ptr: *mut T, lo: usize, hi: usize, depth_left: i32, esz: usize) {
+    var cur_lo = lo
+    var cur_hi = hi
+    var depth = depth_left
+    let base = unsafe { ptr as *mut u8 }
+    // Tail-looping keeps recursion stack depth O(log n).
+    while cur_hi > cur_lo {
+        let len = cur_hi - cur_lo + 1
+        if len <= 16 {
+            insertion_sort_raw(ptr, cur_lo, cur_hi, esz)
+            return
+        }
+        if depth <= 0 {
+            heapsort_raw(ptr, cur_lo, cur_hi, esz)
+            return
+        }
+        depth -= 1
+
+        let mid = cur_lo + (cur_hi - cur_lo) / 2
+        // Median-of-three sorting network: ptr[lo] <= ptr[mid] <= ptr[hi]
+        unsafe {
+            if ptr[mid] < ptr[cur_lo] { sort_raw_swap(base, cur_lo, mid, esz) }
+            if ptr[cur_hi] < ptr[mid] { sort_raw_swap(base, mid, cur_hi, esz) }
+            if ptr[mid] < ptr[cur_lo] { sort_raw_swap(base, cur_lo, mid, esz) }
+        }
+        var pidx = mid
+        var i = isize(cur_lo)
+        var j = isize(cur_hi)
+        unsafe {
+            while i <= j {
+                while ptr[usize(i)] < ptr[pidx] { i += 1 }
+                while ptr[pidx] < ptr[usize(j)] { j -= 1 }
+                if i <= j {
+                    let ui = usize(i)
+                    let uj = usize(j)
+                    sort_raw_swap(base, ui, uj, esz)
+                    if ui == pidx { pidx = uj }
+                    else if uj == pidx { pidx = ui }
+                    i += 1
+                    j -= 1
+                }
+            }
+        }
+        let left_len: usize = if j > isize(cur_lo) { usize(j) - cur_lo + 1 } else { 0 }
+        let right_len: usize = if i < isize(cur_hi) { cur_hi - usize(i) + 1 } else { 0 }
+        if left_len < right_len {
+            if j > isize(cur_lo) {
+                introsort_raw(ptr, cur_lo, usize(j), depth, esz)
+            }
+            if i >= isize(cur_hi) { return }
+            cur_lo = usize(i)
+        } else {
+            if i < isize(cur_hi) {
+                introsort_raw(ptr, usize(i), cur_hi, depth, esz)
+            }
+            if j <= isize(cur_lo) { return }
+            cur_hi = usize(j)
+        }
+    }
+}
+
+// Guaranteed O(n log n) worst-case in-place sort (introsort: quicksort + heapsort fallback + insertion sort).
+pub fn sort_slice[T: Ord](data: inout [T]) {
+    let n = data.len
+    if n <= 1 { return }
+    var esz = @size_of(T)
+    if esz == 0 { esz = 1 }
+    var depth: i32 = 0
+    var tmp = n
+    while tmp > 1 {
+        tmp = tmp >> 1
+        depth += 2
+    }
+    introsort_raw(unsafe { data.ptr as *mut T }, 0, n - 1, depth, esz)
+}
+
+// Guaranteed O(n log n) worst-case stable sort (bottom-up merge sort).
+pub fn stable_sort_slice[T: Ord](data: inout [T]) {
+    let n = data.len
+    if n <= 1 { return }
+    var esz = @size_of(T)
+    if esz == 0 { esz = 1 }
+    var eal = @align_of(T)
+    if eal == 0 { eal = 1 }
+    if n > (0x7FFFFFFFFFFFFFFF / esz) {
+        os_panic("panic: stable_sort_slice buffer overflow\n")
+    }
+    let tmp_raw = pill_alloc_zeroed(n * esz, eal)
+    if (tmp_raw as usize) == 0 {
+        os_panic("panic: stable_sort_slice out of memory\n")
+    }
+    // SAFETY: `tmp_raw` holds `n * esz` bytes; raw byte copies never double-drop owned elements.
+    unsafe {
+        var src = data.ptr as *mut T
+        var dst = tmp_raw as *mut T
+        var width: usize = 1
+        var in_orig = true
+        while width < n {
+            var lo: usize = 0
+            while lo < n {
+                var mid = lo + width
+                if mid > n { mid = n }
+                var hi = lo + width * 2
+                if hi > n { hi = n }
+                var i = lo
+                var j = mid
+                var k = lo
+                while i < mid and j < hi {
+                    if src[j] < src[i] {
+                        sort_raw_copy(((dst as usize) + k * esz) as *mut u8, ((src as usize) + j * esz) as *u8, esz)
+                        j += 1
+                    } else {
+                        // Left run wins ties to preserve stability.
+                        sort_raw_copy(((dst as usize) + k * esz) as *mut u8, ((src as usize) + i * esz) as *u8, esz)
+                        i += 1
+                    }
+                    k += 1
+                }
+                if i < mid {
+                    sort_raw_copy(((dst as usize) + k * esz) as *mut u8, ((src as usize) + i * esz) as *u8, (mid - i) * esz)
+                } else if j < hi {
+                    sort_raw_copy(((dst as usize) + k * esz) as *mut u8, ((src as usize) + j * esz) as *u8, (hi - j) * esz)
+                }
+                lo = hi
+            }
+            let sw = src
+            src = dst
+            dst = sw
+            in_orig = not in_orig
+            width = width * 2
+        }
+        if not in_orig {
+            sort_raw_copy(data.ptr as *mut u8, src as *u8, n * esz)
+        }
+        pill_alloc_free(tmp_raw, n * esz, eal)
+    }
+}
+
+pub fn binary_search[T: Ord](data: [T], target: T) -> Option[usize] {
+    var lo: usize = 0
+    var hi = data.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if data[mid] < target {
+            lo = mid + 1
+        } else if target < data[mid] {
+            hi = mid
+        } else {
+            return Some(mid)
+        }
+    }
+    return None
+}

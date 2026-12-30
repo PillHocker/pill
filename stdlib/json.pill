@@ -1,0 +1,914 @@
+// stdlib/json.pill — Strict RFC 8259 JSON parser, arena DOM, builder, and serializer
+// Cross-platform (Windows & Linux); zero cyclic ownership; single RAII Drop via JsonDoc.
+
+import std.string { String, utf8_valid }
+import std.vec { Vec }
+
+pub pea fn JSON_NULL() -> i32   { return 0 }
+pub pea fn JSON_BOOL() -> i32   { return 1 }
+pub pea fn JSON_INT() -> i32    { return 2 }
+pub pea fn JSON_FLOAT() -> i32  { return 3 }
+pub pea fn JSON_STRING() -> i32 { return 4 }
+pub pea fn JSON_ARRAY() -> i32  { return 5 }
+pub pea fn JSON_OBJECT() -> i32 { return 6 }
+
+pub struct JsonError {
+    pub msg: [u8],
+    pub offset: usize,
+    pub line: usize,
+    pub col: usize,
+}
+
+struct JsonNode {
+    kind: i32,
+    bval: bool,
+    ival: i64,
+    fval: f64,
+    str_lo: usize,
+    str_hi: usize,
+    child_head: i32,
+    child_tail: i32,
+    child_count: usize,
+    next_sib: i32,
+    key_lo: usize,
+    key_hi: usize,
+}
+
+fn json_empty_node(kind: i32) -> JsonNode {
+    return JsonNode {
+        kind: kind,
+        bval: false,
+        ival: 0,
+        fval: 0.0,
+        str_lo: 0,
+        str_hi: 0,
+        child_head: -1,
+        child_tail: -1,
+        child_count: 0,
+        next_sib: -1,
+        key_lo: 0,
+        key_hi: 0,
+    }
+}
+
+pub struct JsonDoc {
+    priv nodes: Vec[JsonNode],
+    priv text: String,
+    priv root_id: i32,
+}
+
+impl JsonDoc {
+    pub fn new() -> JsonDoc {
+        return Self {
+            nodes: Vec[JsonNode].new(),
+            text: String.new(),
+            root_id: -1,
+        }
+    }
+
+    pub fn root(self) -> i32 { return self.root_id }
+    pub fn set_root(inout self, id: i32) { self.root_id = id }
+
+    pub fn kind(self, id: i32) -> i32 {
+        if id < 0 or usize(id) >= self.nodes.len() { return JSON_NULL() }
+        return self.nodes.as_slice()[usize(id)].kind
+    }
+
+    pub fn as_bool(self, id: i32) -> Option[bool] {
+        if id < 0 or usize(id) >= self.nodes.len() { return None }
+        let n = self.nodes.as_slice()[usize(id)]
+        if n.kind != JSON_BOOL() { return None }
+        return Some(n.bval)
+    }
+
+    pub fn as_i64(self, id: i32) -> Option[i64] {
+        if id < 0 or usize(id) >= self.nodes.len() { return None }
+        let n = self.nodes.as_slice()[usize(id)]
+        if n.kind != JSON_INT() { return None }
+        return Some(n.ival)
+    }
+
+    pub fn as_f64(self, id: i32) -> Option[f64] {
+        if id < 0 or usize(id) >= self.nodes.len() { return None }
+        let n = self.nodes.as_slice()[usize(id)]
+        if n.kind == JSON_FLOAT() { return Some(n.fval) }
+        if n.kind == JSON_INT() { return Some(f64(n.ival)) }
+        return None
+    }
+
+    pub fn as_str(self, id: i32) -> Option[[u8]] {
+        if id < 0 or usize(id) >= self.nodes.len() { return None }
+        let n = self.nodes.as_slice()[usize(id)]
+        if n.kind != JSON_STRING() { return None }
+        return Some(self.text.as_bytes()[n.str_lo..n.str_hi])
+    }
+
+    pub fn array_len(self, id: i32) -> usize {
+        if id < 0 or usize(id) >= self.nodes.len() { return 0 }
+        let n = self.nodes.as_slice()[usize(id)]
+        if n.kind != JSON_ARRAY() { return 0 }
+        return n.child_count
+    }
+
+    pub fn array_get(self, id: i32, idx: usize) -> Option[i32] {
+        if id < 0 or usize(id) >= self.nodes.len() { return None }
+        let ns = self.nodes.as_slice()
+        let n = ns[usize(id)]
+        if n.kind != JSON_ARRAY() or idx >= n.child_count { return None }
+        var cur = n.child_head
+        var i: usize = 0
+        while cur >= 0 and i < idx {
+            cur = ns[usize(cur)].next_sib
+            i += 1
+        }
+        if cur < 0 { return None }
+        return Some(cur)
+    }
+
+    pub fn object_len(self, id: i32) -> usize {
+        if id < 0 or usize(id) >= self.nodes.len() { return 0 }
+        let n = self.nodes.as_slice()[usize(id)]
+        if n.kind != JSON_OBJECT() { return 0 }
+        return n.child_count
+    }
+
+    // Returns the last matching value for duplicate keys (RFC 8259 / Python json.loads convention).
+    pub fn object_get(self, id: i32, key: [u8]) -> Option[i32] {
+        if id < 0 or usize(id) >= self.nodes.len() { return None }
+        let ns = self.nodes.as_slice()
+        let n = ns[usize(id)]
+        if n.kind != JSON_OBJECT() { return None }
+        let txt = self.text.as_bytes()
+        var cur = n.child_head
+        var found: i32 = -1
+        while cur >= 0 {
+            let cn = ns[usize(cur)]
+            if txt[cn.key_lo..cn.key_hi] == key {
+                found = cur
+            }
+            cur = cn.next_sib
+        }
+        if found < 0 { return None }
+        return Some(found)
+    }
+
+    pub fn add_null(inout self) -> i32 {
+        let id = i32(self.nodes.len())
+        self.nodes.push(json_empty_node(JSON_NULL()))
+        return id
+    }
+
+    pub fn add_bool(inout self, v: bool) -> i32 {
+        let id = i32(self.nodes.len())
+        var n = json_empty_node(JSON_BOOL())
+        n.bval = v
+        self.nodes.push(n)
+        return id
+    }
+
+    pub fn add_i64(inout self, v: i64) -> i32 {
+        let id = i32(self.nodes.len())
+        var n = json_empty_node(JSON_INT())
+        n.ival = v
+        self.nodes.push(n)
+        return id
+    }
+
+    pub fn add_f64(inout self, v: f64) -> i32 {
+        let id = i32(self.nodes.len())
+        var n = json_empty_node(JSON_FLOAT())
+        n.fval = v
+        self.nodes.push(n)
+        return id
+    }
+
+    fn push_text(inout self, s: [u8], out_lo: inout usize, out_hi: inout usize) {
+        let lo = self.text.len()
+        self.text.push_str(s)
+        out_lo = lo
+        out_hi = self.text.len()
+    }
+
+    pub fn add_str_range(inout self, lo: usize, hi: usize) -> i32 {
+        let id = i32(self.nodes.len())
+        var n = json_empty_node(JSON_STRING())
+        n.str_lo = lo
+        n.str_hi = hi
+        self.nodes.push(n)
+        return id
+    }
+
+    pub fn add_str(inout self, s: [u8]) -> i32 {
+        var lo: usize = 0
+        var hi: usize = 0
+        self.push_text(s, inout lo, inout hi)
+        return self.add_str_range(lo, hi)
+    }
+
+    pub fn add_array(inout self) -> i32 {
+        let id = i32(self.nodes.len())
+        self.nodes.push(json_empty_node(JSON_ARRAY()))
+        return id
+    }
+
+    pub fn add_object(inout self) -> i32 {
+        let id = i32(self.nodes.len())
+        self.nodes.push(json_empty_node(JSON_OBJECT()))
+        return id
+    }
+
+    pub fn array_push(inout self, arr_id: i32, child_id: i32) {
+        let nlen = self.nodes.len()
+        if arr_id < 0 or usize(arr_id) >= nlen or child_id < 0 or usize(child_id) >= nlen {
+            return
+        }
+        var cnode = self.nodes.as_slice()[usize(child_id)]
+        cnode.next_sib = -1
+        self.nodes.set(usize(child_id), cnode)
+
+        var anode = self.nodes.as_slice()[usize(arr_id)]
+        let prev_tail = anode.child_tail
+        if prev_tail < 0 {
+            anode.child_head = child_id
+            anode.child_tail = child_id
+        } else {
+            var tnode = self.nodes.as_slice()[usize(prev_tail)]
+            tnode.next_sib = child_id
+            self.nodes.set(usize(prev_tail), tnode)
+            anode.child_tail = child_id
+        }
+        anode.child_count = anode.child_count + 1
+        self.nodes.set(usize(arr_id), anode)
+    }
+
+    pub fn object_set_range(inout self, obj_id: i32, klo: usize, khi: usize, val_id: i32) {
+        let nlen = self.nodes.len()
+        if obj_id < 0 or usize(obj_id) >= nlen or val_id < 0 or usize(val_id) >= nlen {
+            return
+        }
+        var vnode = self.nodes.as_slice()[usize(val_id)]
+        vnode.key_lo = klo
+        vnode.key_hi = khi
+        vnode.next_sib = -1
+        self.nodes.set(usize(val_id), vnode)
+
+        var onode = self.nodes.as_slice()[usize(obj_id)]
+        let prev_tail = onode.child_tail
+        if prev_tail < 0 {
+            onode.child_head = val_id
+            onode.child_tail = val_id
+        } else {
+            var tnode = self.nodes.as_slice()[usize(prev_tail)]
+            tnode.next_sib = val_id
+            self.nodes.set(usize(prev_tail), tnode)
+            onode.child_tail = val_id
+        }
+        onode.child_count = onode.child_count + 1
+        self.nodes.set(usize(obj_id), onode)
+    }
+
+    pub fn object_set(inout self, obj_id: i32, key: [u8], val_id: i32) {
+        var klo: usize = 0
+        var khi: usize = 0
+        self.push_text(key, inout klo, inout khi)
+        self.object_set_range(obj_id, klo, khi, val_id)
+    }
+}
+
+struct JsonParser {
+    src: [u8],
+    pos: usize,
+    line: usize,
+    col: usize,
+    depth: usize,
+    has_err: bool,
+    err: JsonError,
+}
+
+fn jp_fail(p: inout JsonParser, msg: [u8]) -> i32 {
+    if not p.has_err {
+        p.has_err = true
+        p.err = JsonError { msg: msg, offset: p.pos, line: p.line, col: p.col }
+    }
+    return -1
+}
+
+fn jp_advance(p: inout JsonParser) -> u8 {
+    let ch = p.src[p.pos]
+    p.pos = p.pos + 1
+    if ch == b'\n' {
+        p.line = p.line + 1
+        p.col = 1
+    } else {
+        p.col = p.col + 1
+    }
+    return ch
+}
+
+fn jp_skip_ws(p: inout JsonParser) {
+    while p.pos < p.src.len {
+        let ch = p.src[p.pos]
+        if ch == b' ' or ch == b'\t' or ch == b'\r' or ch == b'\n' {
+            let _c = jp_advance(inout p)
+        } else {
+            break
+        }
+    }
+}
+
+pea fn jp_hex_digit(b: u8) -> i32 {
+    if b >= b'0' and b <= b'9' { return i32(b - b'0') }
+    if b >= b'a' and b <= b'f' { return i32(b - b'a') + 10 }
+    if b >= b'A' and b <= b'F' { return i32(b - b'A') + 10 }
+    return -1
+}
+
+fn jp_parse_hex4(p: inout JsonParser, out_cp: inout u32) -> bool {
+    if p.pos + 4 > p.src.len {
+        let _f = jp_fail(inout p, "truncated \\u escape")
+        return false
+    }
+    var acc: u32 = 0
+    var i: i32 = 0
+    while i < 4 {
+        let ch = jp_advance(inout p)
+        let d = jp_hex_digit(ch)
+        if d < 0 {
+            let _f = jp_fail(inout p, "invalid hex digit in \\u escape")
+            return false
+        }
+        acc = (acc << 4) | u32(d)
+        i += 1
+    }
+    out_cp = acc
+    return true
+}
+
+fn jp_push_utf8(out: inout String, cp: u32) {
+    if cp <= 0x7F {
+        out.push_byte(u8(cp))
+    } else if cp <= 0x7FF {
+        out.push_byte(u8(0xC0 | (cp >> 6)))
+        out.push_byte(u8(0x80 | (cp & 0x3F)))
+    } else if cp <= 0xFFFF {
+        out.push_byte(u8(0xE0 | (cp >> 12)))
+        out.push_byte(u8(0x80 | ((cp >> 6) & 0x3F)))
+        out.push_byte(u8(0x80 | (cp & 0x3F)))
+    } else {
+        out.push_byte(u8(0xF0 | (cp >> 18)))
+        out.push_byte(u8(0x80 | ((cp >> 12) & 0x3F)))
+        out.push_byte(u8(0x80 | ((cp >> 6) & 0x3F)))
+        out.push_byte(u8(0x80 | (cp & 0x3F)))
+    }
+}
+
+fn jp_parse_string_range(p: inout JsonParser, doc: inout JsonDoc, out_lo: inout usize, out_hi: inout usize) -> bool {
+    if p.pos >= p.src.len or p.src[p.pos] != b'"' {
+        let _f = jp_fail(inout p, "expected '\"'")
+        return false
+    }
+    let _q = jp_advance(inout p)
+    let lo = doc.text.len()
+    while p.pos < p.src.len {
+        let ch = jp_advance(inout p)
+        if ch == b'"' {
+            out_lo = lo
+            out_hi = doc.text.len()
+            return true
+        }
+        if ch < 0x20 {
+            let _f = jp_fail(inout p, "unescaped control character in string")
+            return false
+        }
+        if ch == b'\\' {
+            if p.pos >= p.src.len {
+                let _f = jp_fail(inout p, "unterminated escape sequence")
+                return false
+            }
+            let esc = jp_advance(inout p)
+            if esc == b'"' { doc.text.push_byte(b'"') }
+            else if esc == b'\\' { doc.text.push_byte(b'\\') }
+            else if esc == b'/' { doc.text.push_byte(b'/') }
+            else if esc == b'b' { doc.text.push_byte(8) }
+            else if esc == b'f' { doc.text.push_byte(12) }
+            else if esc == b'n' { doc.text.push_byte(b'\n') }
+            else if esc == b'r' { doc.text.push_byte(b'\r') }
+            else if esc == b't' { doc.text.push_byte(b'\t') }
+            else if esc == b'u' {
+                var cp1: u32 = 0
+                if not jp_parse_hex4(inout p, inout cp1) { return false }
+                if cp1 >= 0xDC00 and cp1 <= 0xDFFF {
+                    let _f = jp_fail(inout p, "unexpected low UTF-16 surrogate")
+                    return false
+                }
+                var full = cp1
+                if cp1 >= 0xD800 and cp1 <= 0xDBFF {
+                    if p.pos + 2 > p.src.len or p.src[p.pos] != b'\\' or p.src[p.pos + 1] != b'u' {
+                        let _f = jp_fail(inout p, "unpaired high UTF-16 surrogate")
+                        return false
+                    }
+                    let _b = jp_advance(inout p)
+                    let _u = jp_advance(inout p)
+                    var cp2: u32 = 0
+                    if not jp_parse_hex4(inout p, inout cp2) { return false }
+                    if cp2 < 0xDC00 or cp2 > 0xDFFF {
+                        let _f = jp_fail(inout p, "invalid low UTF-16 surrogate")
+                        return false
+                    }
+                    full = 0x10000 + ((cp1 - 0xD800) << 10) + (cp2 - 0xDC00)
+                }
+                jp_push_utf8(inout doc.text, full)
+            } else {
+                let _f = jp_fail(inout p, "invalid escape sequence")
+                return false
+            }
+        } else {
+            doc.text.push_byte(ch)
+        }
+    }
+    let _f = jp_fail(inout p, "unterminated string")
+    return false
+}
+
+fn jp_parse_f64_slice(s: [u8]) -> f64 {
+    var i: usize = 0
+    var neg = false
+    if i < s.len and s[i] == b'-' {
+        neg = true
+        i += 1
+    }
+    var val: f64 = 0.0
+    while i < s.len and s[i] >= b'0' and s[i] <= b'9' {
+        val = val * 10.0 + f64(s[i] - b'0')
+        i += 1
+    }
+    var exp_adj: i64 = 0
+    if i < s.len and s[i] == b'.' {
+        i += 1
+        while i < s.len and s[i] >= b'0' and s[i] <= b'9' {
+            val = val * 10.0 + f64(s[i] - b'0')
+            exp_adj -= 1
+            i += 1
+        }
+    }
+    if i < s.len and (s[i] == b'e' or s[i] == b'E') {
+        i += 1
+        var eneg = false
+        if i < s.len and s[i] == b'-' { eneg = true; i += 1 }
+        else if i < s.len and s[i] == b'+' { i += 1 }
+        var ev: i64 = 0
+        while i < s.len and s[i] >= b'0' and s[i] <= b'9' {
+            if ev < 10000 { ev = ev * 10 + i64(s[i] - b'0') }
+            i += 1
+        }
+        if eneg { exp_adj -= ev } else { exp_adj += ev }
+    }
+    if exp_adj > 0 {
+        var e = exp_adj
+        var base: f64 = 10.0
+        while e > 0 {
+            if (e & 1) != 0 { val = val * base }
+            base = base * base
+            e = e >> 1
+        }
+    } else if exp_adj < 0 {
+        var e = 0 - exp_adj
+        var base: f64 = 10.0
+        while e > 0 {
+            if (e & 1) != 0 { val = val / base }
+            base = base * base
+            e = e >> 1
+        }
+    }
+    if neg { val = 0.0 - val }
+    return val
+}
+
+fn jp_parse_number(p: inout JsonParser, doc: inout JsonDoc) -> i32 {
+    let start = p.pos
+    var neg = false
+    if p.pos < p.src.len and p.src[p.pos] == b'-' {
+        neg = true
+        let _c = jp_advance(inout p)
+    }
+    if p.pos >= p.src.len {
+        return jp_fail(inout p, "expected digit in number")
+    }
+    let d0 = p.src[p.pos]
+    if d0 == b'0' {
+        let _c = jp_advance(inout p)
+        if p.pos < p.src.len and p.src[p.pos] >= b'0' and p.src[p.pos] <= b'9' {
+            return jp_fail(inout p, "leading zeros are not allowed in JSON numbers")
+        }
+    } else if d0 >= b'1' and d0 <= b'9' {
+        while p.pos < p.src.len and p.src[p.pos] >= b'0' and p.src[p.pos] <= b'9' {
+            let _c = jp_advance(inout p)
+        }
+    } else {
+        return jp_fail(inout p, "invalid number")
+    }
+    let int_end = p.pos
+    var is_float = false
+    if p.pos < p.src.len and p.src[p.pos] == b'.' {
+        is_float = true
+        let _c = jp_advance(inout p)
+        if p.pos >= p.src.len or p.src[p.pos] < b'0' or p.src[p.pos] > b'9' {
+            return jp_fail(inout p, "expected digit after decimal point")
+        }
+        while p.pos < p.src.len and p.src[p.pos] >= b'0' and p.src[p.pos] <= b'9' {
+            let _c = jp_advance(inout p)
+        }
+    }
+    if p.pos < p.src.len and (p.src[p.pos] == b'e' or p.src[p.pos] == b'E') {
+        is_float = true
+        let _c = jp_advance(inout p)
+        if p.pos < p.src.len and (p.src[p.pos] == b'+' or p.src[p.pos] == b'-') {
+            let _s = jp_advance(inout p)
+        }
+        if p.pos >= p.src.len or p.src[p.pos] < b'0' or p.src[p.pos] > b'9' {
+            return jp_fail(inout p, "expected digit in exponent")
+        }
+        while p.pos < p.src.len and p.src[p.pos] >= b'0' and p.src[p.pos] <= b'9' {
+            let _c = jp_advance(inout p)
+        }
+    }
+
+    if not is_float {
+        var idx = start
+        if neg { idx += 1 }
+        var acc: u64 = 0
+        var fits = true
+        let lim: u64 = if neg { 0x8000000000000000 } else { 0x7FFFFFFFFFFFFFFF }
+        while idx < int_end {
+            let d = u64(p.src[idx] - b'0')
+            if acc > (lim - d) / 10 {
+                fits = false
+                break
+            }
+            acc = acc * 10 + d
+            idx += 1
+        }
+        if fits {
+            let iv: i64 = if neg { i64(u64(0) - acc) } else { i64(acc) }
+            return doc.add_i64(iv)
+        }
+    }
+    let fv = jp_parse_f64_slice(p.src[start..p.pos])
+    return doc.add_f64(fv)
+}
+
+fn jp_match_lit(p: inout JsonParser, lit: [u8]) -> bool {
+    if p.pos + lit.len > p.src.len {
+        return false
+    }
+    var i: usize = 0
+    while i < lit.len {
+        if p.src[p.pos + i] != lit[i] { return false }
+        i += 1
+    }
+    i = 0
+    while i < lit.len {
+        let _c = jp_advance(inout p)
+        i += 1
+    }
+    return true
+}
+
+fn jp_parse_value(p: inout JsonParser, doc: inout JsonDoc) -> i32 {
+    jp_skip_ws(inout p)
+    if p.pos >= p.src.len {
+        return jp_fail(inout p, "unexpected end of JSON input")
+    }
+    let ch = p.src[p.pos]
+    if ch == b'n' {
+        if jp_match_lit(inout p, "null") { return doc.add_null() }
+        return jp_fail(inout p, "invalid literal")
+    }
+    if ch == b't' {
+        if jp_match_lit(inout p, "true") { return doc.add_bool(true) }
+        return jp_fail(inout p, "invalid literal")
+    }
+    if ch == b'f' {
+        if jp_match_lit(inout p, "false") { return doc.add_bool(false) }
+        return jp_fail(inout p, "invalid literal")
+    }
+    if ch == b'"' {
+        var lo: usize = 0
+        var hi: usize = 0
+        if not jp_parse_string_range(inout p, inout doc, inout lo, inout hi) { return -1 }
+        return doc.add_str_range(lo, hi)
+    }
+    if ch == b'[' {
+        if p.depth >= 128 {
+            return jp_fail(inout p, "maximum JSON nesting depth (128) exceeded")
+        }
+        p.depth = p.depth + 1
+        let _lb = jp_advance(inout p)
+        let arr_id = doc.add_array()
+        jp_skip_ws(inout p)
+        if p.pos < p.src.len and p.src[p.pos] == b']' {
+            let _rb = jp_advance(inout p)
+            p.depth = p.depth - 1
+            return arr_id
+        }
+        while true {
+            let child = jp_parse_value(inout p, inout doc)
+            if child < 0 { return -1 }
+            doc.array_push(arr_id, child)
+            jp_skip_ws(inout p)
+            if p.pos >= p.src.len {
+                return jp_fail(inout p, "unterminated JSON array")
+            }
+            let sep = p.src[p.pos]
+            if sep == b',' {
+                let _c = jp_advance(inout p)
+                continue
+            }
+            if sep == b']' {
+                let _rb = jp_advance(inout p)
+                p.depth = p.depth - 1
+                return arr_id
+            }
+            return jp_fail(inout p, "expected ',' or ']' in array")
+        }
+        return -1
+    }
+    if ch == b'{' {
+        if p.depth >= 128 {
+            return jp_fail(inout p, "maximum JSON nesting depth (128) exceeded")
+        }
+        p.depth = p.depth + 1
+        let _lb = jp_advance(inout p)
+        let obj_id = doc.add_object()
+        jp_skip_ws(inout p)
+        if p.pos < p.src.len and p.src[p.pos] == b'}' {
+            let _rb = jp_advance(inout p)
+            p.depth = p.depth - 1
+            return obj_id
+        }
+        while true {
+            jp_skip_ws(inout p)
+            var klo: usize = 0
+            var khi: usize = 0
+            if not jp_parse_string_range(inout p, inout doc, inout klo, inout khi) { return -1 }
+            jp_skip_ws(inout p)
+            if p.pos >= p.src.len or p.src[p.pos] != b':' {
+                return jp_fail(inout p, "expected ':' after object key")
+            }
+            let _co = jp_advance(inout p)
+            let val_id = jp_parse_value(inout p, inout doc)
+            if val_id < 0 { return -1 }
+            doc.object_set_range(obj_id, klo, khi, val_id)
+            jp_skip_ws(inout p)
+            if p.pos >= p.src.len {
+                return jp_fail(inout p, "unterminated JSON object")
+            }
+            let sep = p.src[p.pos]
+            if sep == b',' {
+                let _c = jp_advance(inout p)
+                continue
+            }
+            if sep == b'}' {
+                let _rb = jp_advance(inout p)
+                p.depth = p.depth - 1
+                return obj_id
+            }
+            return jp_fail(inout p, "expected ',' or '}' in object")
+        }
+        return -1
+    }
+    if ch == b'-' or (ch >= b'0' and ch <= b'9') {
+        return jp_parse_number(inout p, inout doc)
+    }
+    return jp_fail(inout p, "unexpected character in JSON input")
+}
+
+pub fn json_parse(src: [u8]) -> Result[JsonDoc, JsonError] {
+    if not utf8_valid(src) {
+        return Err(JsonError { msg: "invalid UTF-8 input", offset: 0, line: 1, col: 1 })
+    }
+    var doc = JsonDoc.new()
+    var p = JsonParser {
+        src: src,
+        pos: 0,
+        line: 1,
+        col: 1,
+        depth: 0,
+        has_err: false,
+        err: JsonError { msg: "", offset: 0, line: 1, col: 1 },
+    }
+    let root = jp_parse_value(inout p, inout doc)
+    if root < 0 or p.has_err {
+        return Err(p.err)
+    }
+    jp_skip_ws(inout p)
+    if p.pos < p.src.len {
+        let _f = jp_fail(inout p, "unexpected trailing content after JSON root")
+        return Err(p.err)
+    }
+    doc.set_root(root)
+    return Ok(doc)
+}
+
+pea fn js_hex_lower(v: u8) -> u8 {
+    if v < 10 { return b'0' + v }
+    return b'a' + (v - 10)
+}
+
+fn js_write_escaped_str(out: inout String, s: [u8]) {
+    out.push_byte(b'"')
+    var i: usize = 0
+    while i < s.len {
+        let b = s[i]
+        if b == b'"' { out.push_str("\\\"") }
+        else if b == b'\\' { out.push_str("\\\\") }
+        else if b == 8 { out.push_str("\\b") }
+        else if b == 12 { out.push_str("\\f") }
+        else if b == b'\n' { out.push_str("\\n") }
+        else if b == b'\r' { out.push_str("\\r") }
+        else if b == b'\t' { out.push_str("\\t") }
+        else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_byte(js_hex_lower((b >> 4) & 0x0F))
+            out.push_byte(js_hex_lower(b & 0x0F))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(b'"')
+}
+
+fn js_write_u64(out: inout String, v: u64) {
+    var buf: [u8; 20] = [0; 20]
+    var n: usize = 0
+    var x = v
+    if x == 0 {
+        out.push_byte(b'0')
+        return
+    }
+    while x > 0 {
+        buf[n] = b'0' + u8(x % 10)
+        x /= 10
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        out.push_byte(buf[n])
+    }
+}
+
+fn js_write_i64(out: inout String, n: i64) {
+    if n < 0 {
+        out.push_byte(b'-')
+        js_write_u64(inout out, u64(0) - u64(n))
+    } else {
+        js_write_u64(inout out, u64(n))
+    }
+}
+
+fn js_write_f64(out: inout String, x: f64) {
+    if x != x or x > 1.0e308 or x < -1.0e308 {
+        out.push_str("null")
+        return
+    }
+    var v = x
+    if v < 0.0 {
+        out.push_byte(b'-')
+        v = 0.0 - v
+    }
+    if v == 0.0 {
+        out.push_str("0.0")
+        return
+    }
+    var exp: i32 = 0
+    if v >= 1.0e15 {
+        while v >= 10.0 and exp < 400 {
+            v = v / 10.0
+            exp += 1
+        }
+    } else if v < 1.0e-4 {
+        while v < 1.0 and exp > -400 {
+            v = v * 10.0
+            exp -= 1
+        }
+    }
+    let scale: f64 = 1000000.0
+    let scaled = u64(v * scale + 0.5)
+    let whole = scaled / 1000000
+    var frac = scaled % 1000000
+    js_write_u64(inout out, whole)
+    if frac == 0 {
+        out.push_str(".0")
+    } else {
+        out.push_byte(b'.')
+        var digits: [u8; 6] = [0; 6]
+        var k: i32 = 5
+        while k >= 0 {
+            digits[usize(k)] = b'0' + u8(frac % 10)
+            frac /= 10
+            k -= 1
+        }
+        var end: usize = 6
+        while end > 1 and digits[end - 1] == b'0' {
+            end -= 1
+        }
+        out.push_str(digits[0..end])
+    }
+    if exp != 0 {
+        out.push_byte(b'e')
+        js_write_i64(inout out, i64(exp))
+    }
+}
+
+fn js_write_indent(out: inout String, depth: usize, indent: usize) {
+    let n = depth * indent
+    var i: usize = 0
+    while i < n {
+        out.push_byte(b' ')
+        i += 1
+    }
+}
+
+fn js_write_node(doc: let JsonDoc, id: i32, out: inout String, indent: usize, depth: usize) {
+    if id < 0 or usize(id) >= doc.nodes.len() {
+        out.push_str("null")
+        return
+    }
+    let ns = doc.nodes.as_slice()
+    let txt = doc.text.as_bytes()
+    let n = ns[usize(id)]
+    if n.kind == JSON_NULL() {
+        out.push_str("null")
+    } else if n.kind == JSON_BOOL() {
+        if n.bval { out.push_str("true") } else { out.push_str("false") }
+    } else if n.kind == JSON_INT() {
+        js_write_i64(inout out, n.ival)
+    } else if n.kind == JSON_FLOAT() {
+        js_write_f64(inout out, n.fval)
+    } else if n.kind == JSON_STRING() {
+        js_write_escaped_str(inout out, txt[n.str_lo..n.str_hi])
+    } else if n.kind == JSON_ARRAY() {
+        out.push_byte(b'[')
+        if n.child_head >= 0 {
+            if indent > 0 { out.push_byte(b'\n') }
+            var cur = n.child_head
+            var first = true
+            while cur >= 0 {
+                if not first {
+                    out.push_byte(b',')
+                    if indent > 0 { out.push_byte(b'\n') }
+                }
+                first = false
+                if indent > 0 { js_write_indent(inout out, depth + 1, indent) }
+                js_write_node(doc, cur, inout out, indent, depth + 1)
+                cur = ns[usize(cur)].next_sib
+            }
+            if indent > 0 {
+                out.push_byte(b'\n')
+                js_write_indent(inout out, depth, indent)
+            }
+        }
+        out.push_byte(b']')
+    } else if n.kind == JSON_OBJECT() {
+        out.push_byte(b'{')
+        if n.child_head >= 0 {
+            if indent > 0 { out.push_byte(b'\n') }
+            var cur = n.child_head
+            var first = true
+            while cur >= 0 {
+                if not first {
+                    out.push_byte(b',')
+                    if indent > 0 { out.push_byte(b'\n') }
+                }
+                first = false
+                if indent > 0 { js_write_indent(inout out, depth + 1, indent) }
+                let cn = ns[usize(cur)]
+                js_write_escaped_str(inout out, txt[cn.key_lo..cn.key_hi])
+                out.push_byte(b':')
+                if indent > 0 { out.push_byte(b' ') }
+                js_write_node(doc, cur, inout out, indent, depth + 1)
+                cur = cn.next_sib
+            }
+            if indent > 0 {
+                out.push_byte(b'\n')
+                js_write_indent(inout out, depth, indent)
+            }
+        }
+        out.push_byte(b'}')
+    }
+}
+
+pub fn json_stringify(doc: let JsonDoc) -> String {
+    var out = String.with_cap(64)
+    js_write_node(doc, doc.root_id, inout out, 0, 0)
+    return out
+}
+
+pub fn json_stringify_pretty(doc: let JsonDoc, indent: usize) -> String {
+    var out = String.with_cap(128)
+    var ind = indent
+    if ind == 0 { ind = 2 }
+    js_write_node(doc, doc.root_id, inout out, ind, 0)
+    return out
+}

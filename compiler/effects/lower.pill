@@ -2,6 +2,11 @@
 // / no_alloc static verification, and scoped `yield` subscript projection inlining.
 
 // Effect bitflags
+
+import mir.ir { * }
+import sema.types { * }
+import support.core { * }
+
 pub fn EFF_ALLOC() -> i32 { return 1 }
 pub fn EFF_FS() -> i32    { return 2 }
 pub fn EFF_ASYNC() -> i32 { return 4 }
@@ -10,10 +15,10 @@ pub fn EFF_YIELD() -> i32 { return 8 }
 // Evidence vtable descriptor for an effect handler
 // e.g., Allocator { slot 0 = alloc(size, align) -> *mut u8, slot 1 = reset() }
 pub struct EffectHandler {
-    effect_kind: i32,
-    name: [u8],
-    op_count: i32,
-    vtable_size: i32,
+    pub effect_kind: i32,
+    pub name: [u8],
+    pub op_count: i32,
+    pub vtable_size: i32,
 }
 
 // Lower a generic `Allocator` arena push function into SSA MIR using evidence passing:

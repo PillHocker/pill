@@ -1,0 +1,162 @@
+// stdlib/time.pill — Cross-platform monotonic clocks, durations, UTC dates, and sleep
+// Civil calendar conversion uses Howard Hinnant's exact civil_from_days algorithm.
+
+import std.core.os { * }
+import std.string { String }
+
+pub struct Duration {
+    pub nanos: u64,
+}
+
+impl Duration {
+    pub pea fn from_nanos(ns: u64) -> Duration { return Duration { nanos: ns } }
+    pub pea fn from_micros(us: u64) -> Duration { return Duration { nanos: us * 1000 } }
+    pub pea fn from_millis(ms: u64) -> Duration { return Duration { nanos: ms * 1000000 } }
+    pub pea fn from_secs(s: u64) -> Duration { return Duration { nanos: s * 1000000000 } }
+    pub pea fn as_millis(self) -> u64 { return self.nanos / 1000000 }
+    pub pea fn as_secs(self) -> u64 { return self.nanos / 1000000000 }
+}
+
+pub struct Instant {
+    priv ns: u64,
+}
+
+impl Instant {
+    pub fn now() -> Instant {
+        return Instant { ns: os_monotonic_ns() }
+    }
+
+    pub fn elapsed(self) -> Duration {
+        let cur = os_monotonic_ns()
+        if cur >= self.ns {
+            return Duration { nanos: cur - self.ns }
+        }
+        return Duration { nanos: 0 }
+    }
+
+    pub pea fn duration_since(self, earlier: Instant) -> Duration {
+        if self.ns >= earlier.ns {
+            return Duration { nanos: self.ns - earlier.ns }
+        }
+        return Duration { nanos: 0 }
+    }
+}
+
+pub struct UtcDateTime {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub nanos: u32,
+}
+
+fn push_dec_pad(out: inout String, val: i64, width: i32) {
+    var v = val
+    if v < 0 {
+        out.push_byte(b'-')
+        v = 0 - v
+    }
+    var buf: [u8; 20] = [0; 20]
+    var n: i32 = 0
+    if v == 0 {
+        buf[0] = b'0'
+        n = 1
+    } else {
+        while v > 0 and n < 20 {
+            buf[usize(n)] = b'0' + u8(v % 10)
+            v /= 10
+            n += 1
+        }
+    }
+    while n < width and n < 20 {
+        buf[usize(n)] = b'0'
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        out.push_byte(buf[usize(n)])
+    }
+}
+
+impl UtcDateTime {
+    pub pea fn from_unix_secs(secs: i64, nanos: u32) -> UtcDateTime {
+        // Euclidean floor division by 86400 seconds/day so pre-1970 timestamps stay exact.
+        var days = secs / 86400
+        var sod = secs % 86400
+        if sod < 0 {
+            sod = sod + 86400
+            days = days - 1
+        }
+        let hour = u8(sod / 3600)
+        let rem_h = sod % 3600
+        let minute = u8(rem_h / 60)
+        let second = u8(rem_h % 60)
+
+        // Howard Hinnant's civil_from_days (days since 1970-01-01).
+        let z = days + 719468
+        var era: i64 = 0
+        if z >= 0 {
+            era = z / 146097
+        } else {
+            era = (z - 146096) / 146097
+        }
+        let doe = z - era * 146097
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+        var y = yoe + era * 400
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        let mp = (5 * doy + 2) / 153
+        let d = doy - (153 * mp + 2) / 5 + 1
+        var m = mp + 3
+        if mp >= 10 { m = mp - 9 }
+        if m <= 2 { y = y + 1 }
+
+        return UtcDateTime {
+            year: i32(y),
+            month: u8(m),
+            day: u8(d),
+            hour: hour,
+            minute: minute,
+            second: second,
+            nanos: nanos,
+        }
+    }
+
+    pub fn now() -> UtcDateTime {
+        var secs: i64 = 0
+        var nsec: i32 = 0
+        os_utc_secs_ns(inout secs, inout nsec)
+        var un: u32 = 0
+        if nsec > 0 { un = u32(nsec) }
+        return Self.from_unix_secs(secs, un)
+    }
+
+    pub fn format_iso8601(self) -> String {
+        var out = String.with_cap(24)
+        push_dec_pad(inout out, i64(self.year), 4)
+        out.push_byte(b'-')
+        push_dec_pad(inout out, i64(self.month), 2)
+        out.push_byte(b'-')
+        push_dec_pad(inout out, i64(self.day), 2)
+        out.push_byte(b'T')
+        push_dec_pad(inout out, i64(self.hour), 2)
+        out.push_byte(b':')
+        push_dec_pad(inout out, i64(self.minute), 2)
+        out.push_byte(b':')
+        push_dec_pad(inout out, i64(self.second), 2)
+        out.push_byte(b'Z')
+        return out
+    }
+}
+
+pub fn sleep_ms(ms: u64) {
+    os_sleep_ms(ms)
+}
+
+pub fn sleep(d: Duration) {
+    let ms = d.nanos / 1000000
+    if ms > 0 {
+        os_sleep_ms(ms)
+    }
+}

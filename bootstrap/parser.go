@@ -61,6 +61,11 @@ func LoadProgram(entryPath string) (*Program, error) {
 func LoadProgramTarget(entryPath string, targetLinux bool) (*Program, error) {
 	prog := &Program{}
 	visited := make(map[string]bool)
+	entryAbs, err := filepath.Abs(entryPath)
+	if err != nil {
+		return nil, err
+	}
+	entryDir := filepath.Dir(entryAbs)
 	var loadFile func(path string) error
 	loadFile = func(path string) error {
 		abs, err := filepath.Abs(path)
@@ -91,6 +96,12 @@ func LoadProgramTarget(entryPath string, targetLinux bool) (*Program, error) {
 			}
 			rel := strings.ReplaceAll(mod, ".", string(filepath.Separator)) + ".pill"
 			impPath := filepath.Join(dir, rel)
+			if _, statErr := os.Stat(impPath); statErr != nil {
+				alt := filepath.Join(entryDir, rel)
+				if _, altErr := os.Stat(alt); altErr == nil {
+					impPath = alt
+				}
+			}
 			if err := loadFile(impPath); err != nil {
 				return fmt.Errorf("import %s: %w", imp, err)
 			}
@@ -125,6 +136,18 @@ func (p *Parser) ParseProgram() (*Program, error) {
 					return nil, err
 				}
 				parts = append(parts, id.Lexeme)
+			}
+			if p.match(TokAs) {
+				if _, err := p.expect(TokIdent, "import alias"); err != nil {
+					return nil, err
+				}
+			} else if p.match(TokLBrace) {
+				for !p.check(TokRBrace) && !p.check(TokEOF) {
+					p.advance()
+				}
+				if _, err := p.expect(TokRBrace, "'}'"); err != nil {
+					return nil, err
+				}
 			}
 			p.match(TokSemi)
 			prog.Imports = append(prog.Imports, strings.Join(parts, "."))
@@ -247,8 +270,9 @@ func (p *Parser) parseStruct(isPub bool) (*StructDecl, error) {
 	}
 	var fields []FieldDecl
 	for !p.check(TokRBrace) && !p.check(TokEOF) {
-		p.match(TokPriv)
-		p.match(TokPub)
+		if !p.match(TokPriv) {
+			p.match(TokPub)
+		}
 		fname, err := p.expect(TokIdent, "field name")
 		if err != nil {
 			return nil, err

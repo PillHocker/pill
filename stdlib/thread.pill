@@ -1,0 +1,579 @@
+// stdlib/thread.pill — Cross-platform OS threads, scoped threads, work-stealing ThreadPool, and parallel_for
+// Backed by CreateThread (Windows) and clone + 4 KB PROT_NONE guard-page stacks (Linux).
+
+import std.core.alloc { * }
+import std.core.os { * }
+import std.sync.atomic { * }
+import std.sync.os_sync { * }
+
+pea fn th_align_up(n: usize, a: usize) -> usize {
+    if a <= 1 { return n }
+    let rem = n % a
+    if rem == 0 { return n }
+    return n + (a - rem)
+}
+
+fn th_write_at[T](p: *mut T, val: sink T) {
+    unsafe { p[0] = val }
+}
+
+fn th_take_at[T](p: *mut T) -> T {
+    unsafe {
+        let addr = p as usize
+        let q = addr as *mut T
+        return q[0]
+    }
+}
+
+fn th_drop_at[T](p: *mut T) {
+    unsafe {
+        let addr = p as usize
+        let q = addr as *mut T
+        let _d: T = q[0]
+    }
+}
+
+struct JoinHdr {
+    os_th: *mut u8,
+    clos_code: u64,
+    clos_env: u64,
+    clos_drop: u64,
+    has_val: i32,
+    pad: i32,
+}
+
+@unsafe_send
+pub struct JoinHandle[T] {
+    priv inner: *mut u8,
+}
+
+pub fn current_thread_id() -> u64 {
+    return os_current_thread_id()
+}
+
+pub fn available_parallelism() -> usize {
+    return os_cpu_count()
+}
+
+pub fn spawn[T: Send](f: sink own fn() -> T / send) -> JoinHandle[T] {
+    var al = @align_of(T)
+    if al < 8 { al = 8 }
+    let val_off = th_align_up(40, al)
+    let total = val_off + @size_of(T)
+    unsafe {
+        let raw = pill_alloc_zeroed(total, 8)
+        if (raw as usize) == 0 { os_panic("thread::spawn out of memory\n") }
+        let hdr = raw as *mut JoinHdr
+        let vp = ((raw as usize) + val_off) as *mut T
+        var runner: own fn() -> u32 = move || {
+            unsafe {
+                let res: T = f()
+                th_write_at(vp, sink res)
+                atomic_i32_ptr_store(&hdr[0].has_val, 1, ORDER_RELEASE())
+            }
+            return u32(0)
+        }
+        let rp = (&runner) as *mut u64
+        let code = rp[0]
+        let env = rp[1]
+        let drop_fn = rp[2]
+        hdr[0].clos_code = code
+        hdr[0].clos_env = env
+        hdr[0].clos_drop = drop_fn
+        // Transfer closure ownership to JoinHandle so parent does not free env while child runs.
+        rp[2] = 0
+        let th = os_thread_spawn(code as *u8, env as *mut u8, 0)
+        if (th as usize) == 0 {
+            rp[2] = drop_fn
+            pill_alloc_free(raw, total, 8)
+            os_panic("thread::spawn failed to create OS thread\n")
+        }
+        hdr[0].os_th = th
+        return JoinHandle[T] { inner: raw }
+    }
+}
+
+fn th_dummy_runner() -> u32 {
+    return u32(0)
+}
+
+impl[T: Send] JoinHandle[T] {
+    pub fn join(sink self) -> T {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = th_align_up(40, al)
+        let total = val_off + @size_of(T)
+        unsafe {
+            let raw = self.inner
+            self.inner = 0 as *mut u8
+            if (raw as usize) == 0 {
+                os_panic("JoinHandle::join called on empty handle\n")
+            }
+            let hdr = raw as *mut JoinHdr
+            os_thread_join(hdr[0].os_th)
+            // Restore closure drop descriptor AFTER thread exit so Pill RAII frees env safely.
+            var done_runner: own fn() -> u32 = th_dummy_runner
+            let rp = (&done_runner) as *mut u64
+            rp[0] = hdr[0].clos_code
+            rp[1] = hdr[0].clos_env
+            rp[2] = hdr[0].clos_drop
+            let _hv = atomic_i32_ptr_load(&hdr[0].has_val, ORDER_ACQUIRE())
+            let vp = ((raw as usize) + val_off) as *mut T
+            let out = th_take_at(vp)
+            pill_alloc_free(raw, total, 8)
+            return out
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = th_align_up(40, al)
+        let total = val_off + @size_of(T)
+        unsafe {
+            let raw = self.inner
+            if (raw as usize) != 0 {
+                let hdr = raw as *mut JoinHdr
+                os_thread_join(hdr[0].os_th)
+                var done_runner: own fn() -> u32 = th_dummy_runner
+                let rp = (&done_runner) as *mut u64
+                rp[0] = hdr[0].clos_code
+                rp[1] = hdr[0].clos_env
+                rp[2] = hdr[0].clos_drop
+                if atomic_i32_ptr_load(&hdr[0].has_val, ORDER_ACQUIRE()) != 0 {
+                    let vp = ((raw as usize) + val_off) as *mut T
+                    th_drop_at(vp)
+                }
+                pill_alloc_free(raw, total, 8)
+            }
+        }
+    }
+}
+
+// Scoped threads: every spawned thread is guaranteed joined before `scope` returns.
+@no_send
+@no_sync
+pub struct Scope {
+    priv handles: *mut u64,
+    priv len: usize,
+    priv cap: usize,
+}
+
+impl Scope {
+    fn new() -> Scope {
+        unsafe {
+            let cap: usize = 16
+            let buf = pill_alloc_zeroed(cap * 8, 8) as *mut u64
+            return Self { handles: buf, len: 0, cap: cap }
+        }
+    }
+
+    pub fn spawn(inout self, f: fn() / sync) {
+        unsafe {
+            let fp = (&f) as *u64
+            let code = fp[0] as *u8
+            let env = fp[1] as *mut u8
+            let th = os_thread_spawn(code, env, 0)
+            if (th as usize) == 0 {
+                os_panic("Scope::spawn failed to create OS thread\n")
+            }
+            if self.len >= self.cap {
+                let ncap = self.cap * 2
+                let np = pill_alloc_zeroed(ncap * 8, 8) as *mut u64
+                var i: usize = 0
+                while i < self.len {
+                    np[i] = self.handles[i]
+                    i += 1
+                }
+                pill_alloc_free(self.handles as *mut u8, self.cap * 8, 8)
+                self.handles = np
+                self.cap = ncap
+            }
+            self.handles[self.len] = u64(th as usize)
+            self.len += 1
+        }
+    }
+
+    fn join_all(inout self) {
+        unsafe {
+            var i: usize = 0
+            while i < self.len {
+                let th = self.handles[i] as *mut u8
+                if (th as usize) != 0 {
+                    os_thread_join(th)
+                    self.handles[i] = 0
+                }
+                i += 1
+            }
+            self.len = 0
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        unsafe {
+            var i: usize = 0
+            while i < self.len {
+                let th = self.handles[i] as *mut u8
+                if (th as usize) != 0 {
+                    os_thread_join(th)
+                }
+                i += 1
+            }
+            if (self.handles as usize) != 0 and self.cap > 0 {
+                pill_alloc_free(self.handles as *mut u8, self.cap * 8, 8)
+            }
+        }
+    }
+}
+
+pub fn scope(body: fn(sink Scope)) {
+    let s = Scope.new()
+    body(sink s)
+}
+
+pub fn parallel_for(lo: i64, hi: i64, workers: usize, body: fn(i64) / sync) {
+    if hi <= lo { return }
+    let total = hi - lo
+    var nw = workers
+    if nw == 0 { nw = available_parallelism() }
+    if nw == 0 { nw = 1 }
+    if i64(nw) > total { nw = usize(total) }
+    if nw <= 1 {
+        var i = lo
+        while i < hi {
+            body(i)
+            i += 1
+        }
+        return
+    }
+    var chunk = total / (i64(nw) * 4)
+    if chunk < 1 { chunk = 1 }
+    // Shared atomic cursor prevents loop-variable capture aliasing across worker threads.
+    let next_ptr = unsafe { pill_alloc_zeroed(8, 8) as *mut i64 }
+    unsafe { next_ptr[0] = lo }
+    let next_box = SharedCursor { ptr: next_ptr }
+    var s = Scope.new()
+    var wi: usize = 0
+    while wi < nw {
+        s.spawn(|| {
+            while true {
+                let start = next_box.fetch_add(chunk)
+                if start >= hi { break }
+                var end = start + chunk
+                if end > hi { end = hi }
+                var k = start
+                while k < end {
+                    body(k)
+                    k += 1
+                }
+            }
+        })
+        wi += 1
+    }
+    s.join_all()
+    unsafe { pill_alloc_free(next_ptr as *mut u8, 8, 8) }
+}
+
+@unsafe_send
+@unsafe_sync
+struct SharedCursor {
+    priv ptr: *mut i64,
+}
+
+impl SharedCursor {
+    fn fetch_add(self, delta: i64) -> i64 {
+        return unsafe { atomic_i64_ptr_fetch_add(self.ptr, delta, ORDER_RELAXED()) }
+    }
+}
+
+// Work-stealing ThreadPool with per-worker deques (LIFO local pop, FIFO victim steal).
+struct JobSlot {
+    code: u64,
+    env: u64,
+    drop_fn: u64,
+}
+
+struct WorkerDeque {
+    mtx: *mut u8,
+    buf: *mut JobSlot,
+    cap: usize,
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+struct PoolInner {
+    num_workers: usize,
+    deques: *mut WorkerDeque,
+    threads: *mut u64,
+    env_slots: *mut u64,
+    wake_mtx: *mut u8,
+    wake_cv: *mut u8,
+    pending: i64,
+    next_push: i64,
+    shutdown: i32,
+    pad: i32,
+}
+
+struct WorkerArg {
+    pool: *mut PoolInner,
+    id: usize,
+}
+
+fn dq_push_back(d: *mut WorkerDeque, job: JobSlot) {
+    unsafe {
+        os_mutex_lock(d[0].mtx)
+        if d[0].len >= d[0].cap {
+            let ncap = d[0].cap * 2
+            let np = pill_alloc_zeroed(ncap * 24, 8) as *mut JobSlot
+            var i: usize = 0
+            while i < d[0].len {
+                np[i] = d[0].buf[(d[0].head + i) % d[0].cap]
+                i += 1
+            }
+            pill_alloc_free(d[0].buf as *mut u8, d[0].cap * 24, 8)
+            d[0].buf = np
+            d[0].cap = ncap
+            d[0].head = 0
+            d[0].tail = d[0].len
+        }
+        let tail = d[0].tail
+        d[0].buf[tail] = job
+        d[0].tail = (tail + 1) % d[0].cap
+        d[0].len += 1
+        os_mutex_unlock(d[0].mtx)
+    }
+}
+
+fn dq_pop_back(d: *mut WorkerDeque, out: *mut JobSlot) -> bool {
+    unsafe {
+        os_mutex_lock(d[0].mtx)
+        if d[0].len == 0 {
+            os_mutex_unlock(d[0].mtx)
+            return false
+        }
+        var nt = d[0].tail
+        if nt == 0 { nt = d[0].cap - 1 } else { nt -= 1 }
+        d[0].tail = nt
+        d[0].len -= 1
+        out[0] = d[0].buf[nt]
+        os_mutex_unlock(d[0].mtx)
+        return true
+    }
+}
+
+fn dq_steal_front(d: *mut WorkerDeque, out: *mut JobSlot) -> bool {
+    unsafe {
+        if not os_mutex_try_lock(d[0].mtx) {
+            return false
+        }
+        if d[0].len == 0 {
+            os_mutex_unlock(d[0].mtx)
+            return false
+        }
+        let h = d[0].head
+        out[0] = d[0].buf[h]
+        d[0].head = (h + 1) % d[0].cap
+        d[0].len -= 1
+        os_mutex_unlock(d[0].mtx)
+        return true
+    }
+}
+
+fn pool_dummy_job() {}
+
+fn pool_run_job(slot: JobSlot) {
+    unsafe {
+        var j: own fn() / send = pool_dummy_job
+        let jp = (&j) as *mut u64
+        jp[0] = slot.code
+        jp[1] = slot.env
+        jp[2] = slot.drop_fn
+        j()
+    }
+}
+
+fn pool_drop_job(slot: JobSlot) {
+    unsafe {
+        var j: own fn() / send = pool_dummy_job
+        let jp = (&j) as *mut u64
+        jp[0] = slot.code
+        jp[1] = slot.env
+        jp[2] = slot.drop_fn
+    }
+}
+
+fn pool_worker_main(wa_raw: *mut u8) -> u32 {
+    unsafe {
+        let wa = wa_raw as *mut WorkerArg
+        let p = wa[0].pool
+        let id = wa[0].id
+        pill_alloc_free(wa_raw, 16, 8)
+        let nw = p[0].num_workers
+        var slot = JobSlot { code: 0, env: 0, drop_fn: 0 }
+        while true {
+            var found = dq_pop_back(&p[0].deques[id], &slot)
+            if not found {
+                var off: usize = 1
+                while off < nw {
+                    let vic = (id + off) % nw
+                    if dq_steal_front(&p[0].deques[vic], &slot) {
+                        found = true
+                        break
+                    }
+                    off += 1
+                }
+            }
+            if found {
+                let _o = atomic_i64_ptr_fetch_add(&p[0].pending, -1, ORDER_ACQ_REL())
+                pool_run_job(slot)
+                continue
+            }
+            let wm = p[0].wake_mtx
+            let wc = p[0].wake_cv
+            var should_spin = false
+            os_mutex_lock(wm)
+            if atomic_i64_ptr_load(&p[0].pending, ORDER_ACQUIRE()) == 0 {
+                if atomic_i32_ptr_load(&p[0].shutdown, ORDER_ACQUIRE()) != 0 {
+                    os_mutex_unlock(wm)
+                    break
+                }
+                os_cond_wait(wc, wm)
+            } else {
+                should_spin = true
+            }
+            os_mutex_unlock(wm)
+            if should_spin {
+                spin_hint()
+            }
+        }
+    }
+    return u32(0)
+}
+
+@unsafe_send
+pub struct ThreadPool {
+    priv inner: *mut u8,
+}
+
+impl ThreadPool {
+    pub fn new(workers: usize) -> ThreadPool {
+        var nw = workers
+        if nw == 0 { nw = available_parallelism() }
+        if nw == 0 { nw = 1 }
+        unsafe {
+            let p = pill_alloc_zeroed(72, 8) as *mut PoolInner
+            if (p as usize) == 0 { os_panic("ThreadPool::new out of memory\n") }
+            let deques = pill_alloc_zeroed(nw * 48, 8) as *mut WorkerDeque
+            let threads = pill_alloc_zeroed(nw * 8, 8) as *mut u64
+            let env_slots = pill_alloc_zeroed(nw * 8, 8) as *mut u64
+            p[0].num_workers = nw
+            p[0].deques = deques
+            p[0].threads = threads
+            p[0].env_slots = env_slots
+            p[0].wake_mtx = os_mutex_new()
+            p[0].wake_cv = os_cond_new()
+            p[0].pending = 0
+            p[0].next_push = 0
+            p[0].shutdown = 0
+            var i: usize = 0
+            while i < nw {
+                deques[i].mtx = os_mutex_new()
+                deques[i].cap = 32
+                deques[i].buf = pill_alloc_zeroed(32 * 24, 8) as *mut JobSlot
+                deques[i].head = 0
+                deques[i].tail = 0
+                deques[i].len = 0
+                i += 1
+            }
+            var dummy_wa: *mut u8 = 0 as *mut u8
+            let c_fn: own fn() -> u32 = move || pool_worker_main(dummy_wa)
+            let code_ptr = ((&c_fn) as *u64)[0] as *u8
+            i = 0
+            while i < nw {
+                let wa = pill_alloc_zeroed(16, 8) as *mut WorkerArg
+                wa[0].pool = p
+                wa[0].id = i
+                let env_slot = pill_alloc_zeroed(8, 8) as *mut u64
+                env_slot[0] = u64(wa as usize)
+                env_slots[i] = u64(env_slot as usize)
+                let th = os_thread_spawn(code_ptr, env_slot as *mut u8, 0)
+                threads[i] = u64(th as usize)
+                i += 1
+            }
+            return Self { inner: p as *mut u8 }
+        }
+    }
+
+    pub fn execute(self, job: sink own fn() / send) {
+        unsafe {
+            let p = self.inner as *mut PoolInner
+            if (p as usize) == 0 { return }
+            if atomic_i32_ptr_load(&p[0].shutdown, ORDER_ACQUIRE()) != 0 {
+                return
+            }
+            let jp = (&job) as *mut u64
+            let slot = JobSlot { code: jp[0], env: jp[1], drop_fn: jp[2] }
+            // Disarm caller-side RAII drop because worker thread now owns the job.
+            jp[2] = 0
+            let idx = usize(atomic_i64_ptr_fetch_add(&p[0].next_push, 1, ORDER_RELAXED())) % p[0].num_workers
+            let _o = atomic_i64_ptr_fetch_add(&p[0].pending, 1, ORDER_ACQ_REL())
+            dq_push_back(&p[0].deques[idx], slot)
+            let wm = p[0].wake_mtx
+            os_mutex_lock(wm)
+            os_cond_notify_one(p[0].wake_cv)
+            os_mutex_unlock(wm)
+        }
+    }
+
+    pub fn shutdown(sink self) {
+        let raw = self.inner
+        self.inner = unsafe { 0 as *mut u8 }
+        if (raw as usize) == 0 { return }
+        unsafe {
+            let p = raw as *mut PoolInner
+            let wm = p[0].wake_mtx
+            os_mutex_lock(wm)
+            atomic_i32_ptr_store(&p[0].shutdown, 1, ORDER_RELEASE())
+            os_cond_notify_all(p[0].wake_cv)
+            os_mutex_unlock(wm)
+            var i: usize = 0
+            while i < p[0].num_workers {
+                let th = p[0].threads[i] as *mut u8
+                if (th as usize) != 0 {
+                    os_thread_join(th)
+                }
+                let es = p[0].env_slots[i] as *mut u8
+                if (es as usize) != 0 {
+                    pill_alloc_free(es, 8, 8)
+                }
+                i += 1
+            }
+            var slot = JobSlot { code: 0, env: 0, drop_fn: 0 }
+            i = 0
+            while i < p[0].num_workers {
+                while dq_pop_back(&p[0].deques[i], &slot) {
+                    pool_drop_job(slot)
+                }
+                os_mutex_free(p[0].deques[i].mtx)
+                pill_alloc_free(p[0].deques[i].buf as *mut u8, p[0].deques[i].cap * 24, 8)
+                i += 1
+            }
+            pill_alloc_free(p[0].deques as *mut u8, p[0].num_workers * 48, 8)
+            pill_alloc_free(p[0].threads as *mut u8, p[0].num_workers * 8, 8)
+            pill_alloc_free(p[0].env_slots as *mut u8, p[0].num_workers * 8, 8)
+            os_cond_free(p[0].wake_cv)
+            os_mutex_free(p[0].wake_mtx)
+            pill_alloc_free(raw, 72, 8)
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        if (self.inner as usize) != 0 {
+            self.shutdown()
+        }
+    }
+}
