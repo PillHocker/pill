@@ -1,0 +1,318 @@
+// stdlib/db/pgwire/protocol.pill — PostgreSQL v3.0 connection handler
+// Supports SSLRequest ('N' or 'S' -> pure-Pill TLS 1.3), optional --require-tls enforcement,
+// StartupMessage v3.0, optional SCRAM-SHA-256 auth, Simple ('Q') & Extended ('P','B','D','E','C','H','S').
+
+import std.core.alloc { * }
+import std.crypto.ct { ct_zero }
+import std.io.wire { read_u32_be }
+import std.net.tls13.handshake { tls13_server_handshake }
+import std.db.sql.parser { sql_next_statement_span }
+import std.db.sql.catalog { SqlEngine, sql_tx_rollback }
+import std.db.query.exec_interp { sql_exec }
+import std.db.pgwire.frame { * }
+import std.db.pgwire.auth { scram_server_init, scram_server_verify, scram_state_scrub }
+import std.db.pgwire.extended { PgExtState, pg_ext_new, pg_ext_free, pg_ext_handle_msg }
+
+fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn pg_do_scram_auth(tr: inout PgTransport, password: [u8]) -> bool {
+    // 1. Send AuthenticationSASL (code 10) offering SCRAM-SHA-256
+    var sasl = pgbuf_new(32)
+    pgbuf_push_u32_be(inout sasl, 10)
+    pgbuf_push_cstr(inout sasl, "SCRAM-SHA-256")
+    pgbuf_push_u8(inout sasl, 0)
+    if not pg_send_frame(inout tr, b'R', sasl) { return false }
+
+    // 2. Read SASLInitialResponse ('p')
+    var mhdr: [u8; 5] = [0; 5]
+    if not pg_read_exact(inout tr, (&mhdr[0]) as *mut u8, 5) { return false }
+    if mhdr[0] != b'p' {
+        let _e = pg_send_error(inout tr, "28P01", "expected SASLInitialResponse")
+        return false
+    }
+    let mlen = usize(unsafe { read_u32_be((&mhdr[1]) as *u8) })
+    if mlen < 4 or mlen > PG_MAX_MSG_LEN { return false }
+    let plen = mlen - 4
+    let body = unsafe { pill_alloc_zeroed(plen + 1, 1) }
+    if plen > 0 and not pg_read_exact(inout tr, body, plen) {
+        unsafe { pill_alloc_free(body, plen + 1, 1) }
+        return false
+    }
+    var pos: usize = 0
+    unsafe {
+        while pos < plen and body[pos] != 0 { pos += 1 }
+    }
+    let mech = unsafe { make_slice(body as *u8, pos) }
+    if not eq_bytes(mech, "SCRAM-SHA-256") or pos + 5 > plen {
+        unsafe { pill_alloc_free(body, plen + 1, 1) }
+        let _e = pg_send_error(inout tr, "28P01", "unsupported SASL mechanism")
+        return false
+    }
+    pos += 1
+    let cflen_u = unsafe { read_u32_be(((body as usize) + pos) as *u8) }
+    pos += 4
+    if cflen_u == 0xFFFFFFFF or pos + usize(cflen_u) > plen {
+        unsafe { pill_alloc_free(body, plen + 1, 1) }
+        let _e = pg_send_error(inout tr, "28P01", "invalid SCRAM client-first-message")
+        return false
+    }
+    let client_first = unsafe { make_slice(((body as usize) + pos) as *u8, usize(cflen_u)) }
+    var sc = scram_server_init(password, client_first)
+    ct_zero(body, plen + 1)
+    unsafe { pill_alloc_free(body, plen + 1, 1) }
+    if not sc.ok {
+        scram_state_scrub(inout sc)
+        let _e = pg_send_error(inout tr, "28P01", "SCRAM initialization failed")
+        return false
+    }
+
+    // 3. Send AuthenticationSASLContinue (code 11)
+    var cont = pgbuf_new(sc.server_first_len + 8)
+    pgbuf_push_u32_be(inout cont, 11)
+    pgbuf_push_bytes(inout cont, unsafe { make_slice((&sc.server_first[0]) as *u8, sc.server_first_len) })
+    if not pg_send_frame(inout tr, b'R', cont) {
+        scram_state_scrub(inout sc)
+        return false
+    }
+
+    // 4. Read SASLResponse ('p')
+    if not pg_read_exact(inout tr, (&mhdr[0]) as *mut u8, 5) {
+        scram_state_scrub(inout sc)
+        return false
+    }
+    if mhdr[0] != b'p' {
+        scram_state_scrub(inout sc)
+        let _e = pg_send_error(inout tr, "28P01", "expected SASLResponse")
+        return false
+    }
+    let mlen2 = usize(unsafe { read_u32_be((&mhdr[1]) as *u8) })
+    if mlen2 < 4 or mlen2 > PG_MAX_MSG_LEN {
+        scram_state_scrub(inout sc)
+        return false
+    }
+    let plen2 = mlen2 - 4
+    let body2 = unsafe { pill_alloc_zeroed(plen2 + 1, 1) }
+    if plen2 > 0 and not pg_read_exact(inout tr, body2, plen2) {
+        ct_zero(body2, plen2 + 1)
+        unsafe { pill_alloc_free(body2, plen2 + 1, 1) }
+        scram_state_scrub(inout sc)
+        return false
+    }
+    let client_final = unsafe { make_slice(body2 as *u8, plen2) }
+    var srv_final: [u8; 64] = [0; 64]
+    var srv_final_len: usize = 0
+    let ok = scram_server_verify(sc, client_final, inout srv_final, inout srv_final_len)
+    scram_state_scrub(inout sc)
+    ct_zero(body2, plen2 + 1)
+    unsafe { pill_alloc_free(body2, plen2 + 1, 1) }
+    if not ok {
+        let _e = pg_send_error(inout tr, "28P01", "password authentication failed")
+        return false
+    }
+
+    // 5. Send AuthenticationSASLFinal (code 12)
+    var fin = pgbuf_new(srv_final_len + 8)
+    pgbuf_push_u32_be(inout fin, 12)
+    pgbuf_push_bytes(inout fin, unsafe { make_slice((&srv_final[0]) as *u8, srv_final_len) })
+    return pg_send_frame(inout tr, b'R', fin)
+}
+
+pub fn pgwire_handle_connection_ex(
+    fd: i64,
+    eng: inout SqlEngine,
+    password: [u8],
+    enable_tls: bool,
+    require_tls: bool,
+    cert_der: *u8,
+    cert_len: usize,
+    ed_seed32: *u8,
+) -> bool {
+    var tr = pg_transport_plain(fd)
+    var started = false
+    while not started {
+        var hdr: [u8; 8] = [0; 8]
+        if not pg_read_exact(inout tr, (&hdr[0]) as *mut u8, 8) {
+            pg_transport_close(inout tr)
+            return false
+        }
+        let mlen = usize(unsafe { read_u32_be((&hdr[0]) as *u8) })
+        let code = unsafe { read_u32_be((&hdr[4]) as *u8) }
+        if mlen < 8 or mlen > PG_MAX_MSG_LEN {
+            pg_transport_close(inout tr)
+            return false
+        }
+        if code == PG_SSL_REQUEST {
+            if tr.use_tls {
+                pg_transport_close(inout tr)
+                return false
+            }
+            if enable_tls and cert_len > 0 {
+                var s: u8 = b'S'
+                if not pg_write_all(inout tr, (&s) as *u8, 1) { return false }
+                if not tls13_server_handshake(fd, cert_der, cert_len, ed_seed32, inout tr.tls) {
+                    return false
+                }
+                tr.use_tls = true
+                continue
+            }
+            var n: u8 = b'N'
+            if not pg_write_all(inout tr, (&n) as *u8, 1) { return false }
+            continue
+        }
+        if code == PG_CANCEL_REQ {
+            let rem = mlen - 8
+            if rem > 0 {
+                let tmp = unsafe { pill_alloc_zeroed(rem, 1) }
+                let _ok = pg_read_exact(inout tr, tmp, rem)
+                unsafe { pill_alloc_free(tmp, rem, 1) }
+            }
+            pg_transport_close(inout tr)
+            return true
+        }
+        if code != PG_PROTO_V3 {
+            let _e = pg_send_error(inout tr, "0A000", "unsupported PostgreSQL protocol version")
+            pg_transport_close(inout tr)
+            return false
+        }
+        let rem = mlen - 8
+        if rem > 0 {
+            let params = unsafe { pill_alloc_zeroed(rem, 1) }
+            let ok = pg_read_exact(inout tr, params, rem)
+            unsafe { pill_alloc_free(params, rem, 1) }
+            if not ok {
+                pg_transport_close(inout tr)
+                return false
+            }
+        }
+        if require_tls and not tr.use_tls {
+            let _e = pg_send_error(inout tr, "28000", "TLS encryption is required (use sslmode=require)")
+            pg_transport_close(inout tr)
+            return false
+        }
+        started = true
+    }
+
+    if password.len > 0 {
+        if not pg_do_scram_auth(inout tr, password) {
+            pg_transport_close(inout tr)
+            return false
+        }
+    }
+
+    // AuthenticationOk
+    var auth = pgbuf_new(8)
+    pgbuf_push_u32_be(inout auth, 0)
+    if not pg_send_frame(inout tr, b'R', auth) { pg_transport_close(inout tr); return false }
+    if not pg_send_param_status(inout tr, "server_version", "16.0 (pilldb)") { pg_transport_close(inout tr); return false }
+    if not pg_send_param_status(inout tr, "server_encoding", "UTF8") { pg_transport_close(inout tr); return false }
+    if not pg_send_param_status(inout tr, "client_encoding", "UTF8") { pg_transport_close(inout tr); return false }
+    if not pg_send_param_status(inout tr, "standard_conforming_strings", "on") { pg_transport_close(inout tr); return false }
+    if not pg_send_param_status(inout tr, "DateStyle", "ISO, MDY") { pg_transport_close(inout tr); return false }
+    if not pg_send_param_status(inout tr, "integer_datetimes", "on") { pg_transport_close(inout tr); return false }
+    var bkd = pgbuf_new(12)
+    pgbuf_push_u32_be(inout bkd, 1)
+    pgbuf_push_u32_be(inout bkd, 42)
+    if not pg_send_frame(inout tr, b'K', bkd) { pg_transport_close(inout tr); return false }
+    if not pg_send_ready(inout tr, b'I') { pg_transport_close(inout tr); return false }
+
+    // 2. Simple ('Q') + Extended ('P','B','D','E','C','H','S') query loop
+    var ext = pg_ext_new()
+    var alive = true
+    var clean = true
+    while alive {
+        var mhdr: [u8; 5] = [0; 5]
+        if not pg_read_exact(inout tr, (&mhdr[0]) as *mut u8, 5) {
+            clean = false
+            break
+        }
+        let mtype = mhdr[0]
+        let mlen = usize(unsafe { read_u32_be((&mhdr[1]) as *u8) })
+        if mlen < 4 or mlen > PG_MAX_MSG_LEN {
+            clean = false
+            break
+        }
+        let plen = mlen - 4
+        if mtype == b'X' {
+            break
+        }
+        let body = unsafe { pill_alloc_zeroed(plen + 1, 1) }
+        if plen > 0 and not pg_read_exact(inout tr, body, plen) {
+            unsafe { pill_alloc_free(body, plen + 1, 1) }
+            clean = false
+            break
+        }
+        if mtype == b'Q' {
+            var qlen = plen
+            unsafe {
+                while qlen > 0 and body[qlen - 1] == 0 { qlen -= 1 }
+            }
+            let full_q = unsafe { make_slice(body as *u8, qlen) }
+            var pos: usize = 0
+            var s_start: usize = 0
+            var s_end: usize = 0
+            var ran_any = false
+            while sql_next_statement_span(full_q, pos, inout s_start, inout s_end) {
+                ran_any = true
+                let stmt_q = unsafe { make_slice(((full_q.ptr as usize) + s_start) as *u8, s_end - s_start) }
+                let res = sql_exec(inout eng, stmt_q)
+                if res.is_error {
+                    let emsg = unsafe { make_slice((&res.err_msg[0]) as *u8, res.err_len) }
+                    let _ok = pg_send_error(inout tr, "42000", emsg)
+                    break
+                }
+                if res.has_rows {
+                    if not pg_send_result_rows(inout tr, res) {
+                        alive = false
+                        clean = false
+                        break
+                    }
+                }
+                let tag = unsafe { make_slice((&res.cmd_tag[0]) as *u8, res.cmd_len) }
+                if not pg_send_cmd_complete(inout tr, tag) {
+                    alive = false
+                    clean = false
+                    break
+                }
+                pos = s_end
+            }
+            if alive {
+                if not ran_any {
+                    let _eq = pg_send_empty_query(inout tr)
+                }
+                var tx_st: u8 = b'I'
+                if eng.in_tx { tx_st = b'T' }
+                if not pg_send_ready(inout tr, tx_st) {
+                    alive = false
+                    clean = false
+                }
+            }
+        } else {
+            let bsl = unsafe { make_slice(body as *u8, plen) }
+            if not pg_ext_handle_msg(inout tr, mtype, bsl, inout eng, inout ext) {
+                alive = false
+                clean = false
+            }
+        }
+        unsafe { pill_alloc_free(body, plen + 1, 1) }
+    }
+    pg_ext_free(inout ext)
+    if eng.in_tx { sql_tx_rollback(inout eng) }
+    pg_transport_close(inout tr)
+    return clean
+}
+
+pub fn pgwire_handle_connection_auth(fd: i64, eng: inout SqlEngine, password: [u8]) -> bool {
+    return pgwire_handle_connection_ex(fd, inout eng, password, false, false, unsafe { 0 as *u8 }, 0, unsafe { 0 as *u8 })
+}
+
+pub fn pgwire_handle_connection(fd: i64, eng: inout SqlEngine) -> bool {
+    return pgwire_handle_connection_ex(fd, inout eng, "", false, false, unsafe { 0 as *u8 }, 0, unsafe { 0 as *u8 })
+}

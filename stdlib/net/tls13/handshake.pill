@@ -1,0 +1,506 @@
+// stdlib/net/tls13/handshake.pill — Pure-Pill RFC 8446 TLS 1.3 server handshake & stream I/O
+// Negotiates TLS 1.3 (0x0304), TLS_CHACHA20_POLY1305_SHA256 (0x1303), X25519 (0x001D), Ed25519 (0x0807).
+// Note: Written with constant-time helpers and secret scrubbing; NOT independently audited by a third party.
+
+import std.core.alloc { pill_alloc_zeroed, pill_alloc_free }
+import std.core.os { os_random_bytes }
+import std.crypto.ct { ct_zero, ct_eq, ct_is_zero }
+import std.crypto.hkdf { sha256_bytes, hmac_sha256_bytes, hkdf_extract_sha256, tls13_hkdf_expand_label, tls13_derive_secret_hash }
+import std.crypto.x25519 { x25519, x25519_basepoint }
+import std.crypto.ed25519 { ed25519_sign }
+import std.net.tls13.record {
+    TLS_CT_CCS, TLS_CT_ALERT, TLS_CT_HANDSHAKE, TLS_CT_APP_DATA,
+    TlsRecordState, tls_rec_new, tls_rec_free,
+    tls_rec_set_tx_secret, tls_rec_set_rx_secret,
+    tls_rec_send_plain, tls_rec_send, tls_rec_recv, tls_rec_send_alert,
+}
+
+const TLS13_TR_CAP: usize = 32768
+const TLS13_HS_MAX: usize = 16384
+
+pub struct Tls13Conn {
+    pub rec: TlsRecordState,
+    pub active: bool,
+}
+
+pub fn tls13_conn_empty(fd: i64) -> Tls13Conn {
+    return Tls13Conn {
+        rec: TlsRecordState {
+            fd: fd,
+            tx_key: [0; 32],
+            tx_iv: [0; 12],
+            tx_seq: 0,
+            tx_encrypted: false,
+            rx_key: [0; 32],
+            rx_iv: [0; 12],
+            rx_seq: 0,
+            rx_encrypted: false,
+            tx_buf: unsafe { 0 as *mut u8 },
+            rx_ct: unsafe { 0 as *mut u8 },
+            rx_pt: unsafe { 0 as *mut u8 },
+            rx_pt_pos: 0,
+            rx_pt_len: 0,
+            peer_closed: false,
+        },
+        active: false,
+    }
+}
+
+pub fn tls13_free(conn: inout Tls13Conn) {
+    tls_rec_free(inout conn.rec)
+    conn.active = false
+}
+
+fn read_u16_be(p: *u8, off: usize) -> u16 {
+    unsafe { return (u16(p[off]) << 8) | u16(p[off + 1]) }
+}
+
+fn read_u24_be(p: *u8, off: usize) -> usize {
+    unsafe { return (usize(p[off]) << 16) | (usize(p[off + 1]) << 8) | usize(p[off + 2]) }
+}
+
+fn scrub32(b: inout [u8; 32]) {
+    ct_zero((&b[0]) as *mut u8, 32)
+}
+
+fn tr_append(tr: *mut u8, tr_len: inout usize, src: *u8, n: usize) -> bool {
+    if tr_len + n > TLS13_TR_CAP { return false }
+    unsafe {
+        var i: usize = 0
+        while i < n { tr[tr_len + i] = src[i]; i += 1 }
+    }
+    tr_len += n
+    return true
+}
+
+fn tr_hash(tr: *u8, tr_len: usize, out32: *mut u8) {
+    sha256_bytes(unsafe { make_slice(tr, tr_len) }, out32)
+}
+
+fn ct_eq32(a: *u8, b: *u8) -> bool {
+    return ct_eq(a, b, 32)
+}
+
+fn is_all_zero32(a: *u8) -> bool {
+    return ct_is_zero(a, 32)
+}
+
+fn parse_client_hello(
+    body: *u8,
+    blen: usize,
+    out_sid: inout [u8; 32],
+    out_sid_len: inout usize,
+    out_x25519_pub: inout [u8; 32],
+) -> u8 {
+    // Returns 0 on success, or TLS alert description on error.
+    if blen < 38 { return 50 } // decode_error
+    var pos: usize = 0
+    let ver = read_u16_be(body, pos)
+    if ver != 0x0303 and ver != 0x0301 { return 70 }
+    pos += 2 + 32 // legacy_version + random
+
+    let sid_len = usize(unsafe { body[pos] })
+    pos += 1
+    if sid_len > 32 or pos + sid_len > blen { return 50 }
+    out_sid_len = sid_len
+    unsafe {
+        var i: usize = 0
+        while i < sid_len { out_sid[i] = body[pos + i]; i += 1 }
+    }
+    pos += sid_len
+
+    if pos + 2 > blen { return 50 }
+    let cs_len = usize(read_u16_be(body, pos))
+    pos += 2
+    if cs_len < 2 or (cs_len & 1) != 0 or pos + cs_len > blen { return 50 }
+    var has_chacha = false
+    var ci: usize = 0
+    while ci < cs_len {
+        if read_u16_be(body, pos + ci) == 0x1303 { has_chacha = true }
+        ci += 2
+    }
+    pos += cs_len
+
+    if pos + 1 > blen { return 50 }
+    let comp_len = usize(unsafe { body[pos] })
+    pos += 1
+    if comp_len < 1 or pos + comp_len > blen { return 50 }
+    pos += comp_len
+
+    if pos + 2 > blen { return 109 } // missing_extension
+    let ext_total = usize(read_u16_be(body, pos))
+    pos += 2
+    if pos + ext_total > blen { return 50 }
+    let ext_end = pos + ext_total
+
+    var has_tls13 = false
+    var has_x25519 = false
+    var has_ed25519 = false
+
+    while pos + 4 <= ext_end {
+        let etype = read_u16_be(body, pos)
+        let elen = usize(read_u16_be(body, pos + 2))
+        pos += 4
+        if pos + elen > ext_end { return 50 }
+
+        if etype == 0x002B { // supported_versions
+            if elen < 3 { return 50 }
+            let vlen = usize(unsafe { body[pos] })
+            if 1 + vlen != elen or (vlen & 1) != 0 { return 50 }
+            var vi: usize = 0
+            while vi < vlen {
+                if read_u16_be(body, pos + 1 + vi) == 0x0304 { has_tls13 = true }
+                vi += 2
+            }
+        } else if etype == 0x0033 { // key_share
+            if elen < 2 { return 50 }
+            let ks_len = usize(read_u16_be(body, pos))
+            if 2 + ks_len != elen { return 50 }
+            var kp = pos + 2
+            let kend = pos + elen
+            while kp + 4 <= kend {
+                let grp = read_u16_be(body, kp)
+                let klen = usize(read_u16_be(body, kp + 2))
+                kp += 4
+                if kp + klen > kend { return 50 }
+                if grp == 0x001D and klen == 32 and not has_x25519 {
+                    unsafe {
+                        var j: usize = 0
+                        while j < 32 { out_x25519_pub[j] = body[kp + j]; j += 1 }
+                    }
+                    has_x25519 = true
+                }
+                kp += klen
+            }
+        } else if etype == 0x000D { // signature_algorithms
+            if elen < 4 { return 50 }
+            let slen = usize(read_u16_be(body, pos))
+            if 2 + slen != elen or (slen & 1) != 0 { return 50 }
+            var si: usize = 0
+            while si < slen {
+                if read_u16_be(body, pos + 2 + si) == 0x0807 { has_ed25519 = true }
+                si += 2
+            }
+        }
+        pos += elen
+    }
+    if pos != ext_end { return 50 }
+    if not has_tls13 { return 70 } // protocol_version
+    if not has_chacha { return 40 } // handshake_failure
+    if not has_x25519 { return 40 } // handshake_failure
+    if not has_ed25519 { return 40 } // handshake_failure
+    return 0
+}
+
+pub fn tls13_server_handshake(
+    fd: i64,
+    cert_der: *u8,
+    cert_len: usize,
+    ed_seed32: *u8,
+    out_conn: inout Tls13Conn,
+) -> bool {
+    out_conn = tls13_conn_empty(fd)
+    if cert_len == 0 or cert_len > 8192 { return false }
+
+    var rec = tls_rec_new(fd)
+    let tr = pill_alloc_zeroed(TLS13_TR_CAP, 1)
+    let hs = pill_alloc_zeroed(TLS13_HS_MAX + 64, 1)
+    if (tr as usize) == 0 or (hs as usize) == 0 {
+        if (tr as usize) != 0 { pill_alloc_free(tr, TLS13_TR_CAP, 1) }
+        if (hs as usize) != 0 { pill_alloc_free(hs, TLS13_HS_MAX + 64, 1) }
+        tls_rec_free(inout rec)
+        return false
+    }
+    var tr_len: usize = 0
+    var hs_len: usize = 0
+    var ok = false
+
+    // 1. Read plaintext ClientHello (may span multiple TLS records)
+    var need_ch: usize = 4
+    var got_hdr = false
+    while hs_len < need_ch {
+        var rct: u8 = 0
+        var rlen: usize = 0
+        if not tls_rec_recv(inout rec, inout rct, inout rlen) { break }
+        if rct != TLS_CT_HANDSHAKE or rlen == 0 or hs_len + rlen > TLS13_HS_MAX { break }
+        unsafe {
+            var i: usize = 0
+            while i < rlen { hs[hs_len + i] = rec.rx_pt[i]; i += 1 }
+        }
+        hs_len += rlen
+        if not got_hdr and hs_len >= 4 {
+            if unsafe { hs[0] } != 1 { break } // ClientHello
+            let blen = read_u24_be(hs as *u8, 1)
+            if blen > TLS13_HS_MAX - 4 { break }
+            need_ch = 4 + blen
+            got_hdr = true
+        }
+    }
+    if got_hdr and hs_len >= need_ch {
+        var sid: [u8; 32] = [0; 32]
+        var sid_len: usize = 0
+        var cli_pub: [u8; 32] = [0; 32]
+        let alert = parse_client_hello(unsafe { ((hs as usize) + 4) as *u8 }, need_ch - 4, inout sid, inout sid_len, inout cli_pub)
+        if alert != 0 {
+            let _a = tls_rec_send_alert(inout rec, 2, alert)
+        } else if tr_append(tr, inout tr_len, hs as *u8, need_ch) {
+            // 2. Generate ephemeral server random & X25519 keypair
+            var srv_rand: [u8; 32] = [0; 32]
+            var srv_priv: [u8; 32] = [0; 32]
+            var srv_pub: [u8; 32] = [0; 32]
+            var ecdhe: [u8; 32] = [0; 32]
+            if os_random_bytes((&srv_rand[0]) as *mut u8, 32) and os_random_bytes((&srv_priv[0]) as *mut u8, 32) {
+                x25519_basepoint((&srv_priv[0]) as *u8, (&srv_pub[0]) as *mut u8)
+                x25519((&srv_priv[0]) as *u8, (&cli_pub[0]) as *u8, (&ecdhe[0]) as *mut u8)
+                if not is_all_zero32((&ecdhe[0]) as *u8) {
+                    // 3. Build & send ServerHello + middlebox dummy CCS
+                    var sh: [u8; 160] = [0; 160]
+                    let sh_body_len: usize = 2 + 32 + 1 + sid_len + 2 + 1 + 2 + 46
+                    sh[0] = 2 // ServerHello
+                    sh[1] = 0
+                    sh[2] = u8((sh_body_len >> 8) & 0xFF)
+                    sh[3] = u8(sh_body_len & 0xFF)
+                    sh[4] = 0x03; sh[5] = 0x03
+                    var sp: usize = 6
+                    var i: usize = 0
+                    while i < 32 { sh[sp + i] = srv_rand[i]; i += 1 }
+                    sp += 32
+                    sh[sp] = u8(sid_len); sp += 1
+                    i = 0
+                    while i < sid_len { sh[sp + i] = sid[i]; i += 1 }
+                    sp += sid_len
+                    sh[sp] = 0x13; sh[sp + 1] = 0x03; sp += 2 // TLS_CHACHA20_POLY1305_SHA256
+                    sh[sp] = 0x00; sp += 1                     // compression method null
+                    sh[sp] = 0x00; sh[sp + 1] = 46; sp += 2    // extensions length
+                    // supported_versions (0x002B) = TLS 1.3 (0x0304)
+                    sh[sp] = 0x00; sh[sp + 1] = 0x2B; sh[sp + 2] = 0x00; sh[sp + 3] = 0x02; sh[sp + 4] = 0x03; sh[sp + 5] = 0x04; sp += 6
+                    // key_share (0x0033) = x25519 (0x001D) + 32-byte server pubkey
+                    sh[sp] = 0x00; sh[sp + 1] = 0x33; sh[sp + 2] = 0x00; sh[sp + 3] = 0x24
+                    sh[sp + 4] = 0x00; sh[sp + 5] = 0x1D; sh[sp + 6] = 0x00; sh[sp + 7] = 0x20
+                    sp += 8
+                    i = 0
+                    while i < 32 { sh[sp + i] = srv_pub[i]; i += 1 }
+                    sp += 32
+
+                    var one: u8 = 1
+                    if tr_append(tr, inout tr_len, (&sh[0]) as *u8, sp)
+                        and tls_rec_send_plain(inout rec, TLS_CT_HANDSHAKE, (&sh[0]) as *u8, sp)
+                        and tls_rec_send_plain(inout rec, TLS_CT_CCS, (&one) as *u8, 1) {
+
+                        // 4. RFC 8446 §7.1 Handshake Key Schedule
+                        var zeros32: [u8; 32] = [0; 32]
+                        var empty_hash: [u8; 32] = [0; 32]
+                        sha256_bytes("", (&empty_hash[0]) as *mut u8)
+                        var early_sec: [u8; 32] = [0; 32]
+                        hkdf_extract_sha256(unsafe { make_slice((&zeros32[0]) as *u8, 32) }, unsafe { make_slice((&zeros32[0]) as *u8, 32) }, (&early_sec[0]) as *mut u8)
+                        var derived1: [u8; 32] = [0; 32]
+                        tls13_derive_secret_hash((&early_sec[0]) as *u8, "derived", (&empty_hash[0]) as *u8, (&derived1[0]) as *mut u8)
+                        var hs_sec: [u8; 32] = [0; 32]
+                        hkdf_extract_sha256(unsafe { make_slice((&derived1[0]) as *u8, 32) }, unsafe { make_slice((&ecdhe[0]) as *u8, 32) }, (&hs_sec[0]) as *mut u8)
+
+                        var th_sh: [u8; 32] = [0; 32]
+                        tr_hash(tr as *u8, tr_len, (&th_sh[0]) as *mut u8)
+                        var c_hs_traf: [u8; 32] = [0; 32]
+                        var s_hs_traf: [u8; 32] = [0; 32]
+                        tls13_derive_secret_hash((&hs_sec[0]) as *u8, "c hs traffic", (&th_sh[0]) as *u8, (&c_hs_traf[0]) as *mut u8)
+                        tls13_derive_secret_hash((&hs_sec[0]) as *u8, "s hs traffic", (&th_sh[0]) as *u8, (&s_hs_traf[0]) as *mut u8)
+                        tls_rec_set_tx_secret(inout rec, (&s_hs_traf[0]) as *u8)
+                        tls_rec_set_rx_secret(inout rec, (&c_hs_traf[0]) as *u8)
+
+                        // 5. Build encrypted flight: EE + Certificate + CertificateVerify + ServerFinished
+                        let fl_cap = cert_len + 256
+                        let fl = pill_alloc_zeroed(fl_cap, 1)
+                        var fp: usize = 0
+                        if (fl as usize) != 0 {
+                            // EncryptedExtensions (empty)
+                            unsafe {
+                                fl[0] = 8; fl[1] = 0; fl[2] = 0; fl[3] = 2; fl[4] = 0; fl[5] = 0
+                            }
+                            let _t1 = tr_append(tr, inout tr_len, fl as *u8, 6)
+                            fp = 6
+
+                            // Certificate message
+                            let c_list_len: usize = cert_len + 5
+                            let c_body_len: usize = c_list_len + 4
+                            unsafe {
+                                fl[fp] = 11
+                                fl[fp + 1] = u8((c_body_len >> 16) & 0xFF)
+                                fl[fp + 2] = u8((c_body_len >> 8) & 0xFF)
+                                fl[fp + 3] = u8(c_body_len & 0xFF)
+                                fl[fp + 4] = 0 // certificate_request_context len = 0
+                                fl[fp + 5] = u8((c_list_len >> 16) & 0xFF)
+                                fl[fp + 6] = u8((c_list_len >> 8) & 0xFF)
+                                fl[fp + 7] = u8(c_list_len & 0xFF)
+                                fl[fp + 8] = u8((cert_len >> 16) & 0xFF)
+                                fl[fp + 9] = u8((cert_len >> 8) & 0xFF)
+                                fl[fp + 10] = u8(cert_len & 0xFF)
+                                var j: usize = 0
+                                while j < cert_len { fl[fp + 11 + j] = cert_der[j]; j += 1 }
+                                fl[fp + 11 + cert_len] = 0
+                                fl[fp + 12 + cert_len] = 0
+                            }
+                            let cert_msg_len: usize = c_body_len + 4
+                            let _t2 = tr_append(tr, inout tr_len, unsafe { ((fl as usize) + fp) as *u8 }, cert_msg_len)
+                            fp += cert_msg_len
+
+                            // CertificateVerify (RFC 8446 §4.4.3)
+                            var th_cert: [u8; 32] = [0; 32]
+                            tr_hash(tr as *u8, tr_len, (&th_cert[0]) as *mut u8)
+                            var cv_in: [u8; 130] = [0; 130]
+                            i = 0; while i < 64 { cv_in[i] = 0x20; i += 1 }
+                            let cv_lbl = "TLS 1.3, server CertificateVerify"
+                            i = 0; while i < cv_lbl.len { cv_in[64 + i] = cv_lbl[i]; i += 1 }
+                            cv_in[97] = 0
+                            i = 0; while i < 32 { cv_in[98 + i] = th_cert[i]; i += 1 }
+                            var sig64: [u8; 64] = [0; 64]
+                            ed25519_sign(ed_seed32, unsafe { make_slice((&cv_in[0]) as *u8, 130) }, (&sig64[0]) as *mut u8)
+                            unsafe {
+                                fl[fp] = 15; fl[fp + 1] = 0; fl[fp + 2] = 0; fl[fp + 3] = 68
+                                fl[fp + 4] = 0x08; fl[fp + 5] = 0x07 // Ed25519
+                                fl[fp + 6] = 0x00; fl[fp + 7] = 64
+                                var j: usize = 0
+                                while j < 64 { fl[fp + 8 + j] = sig64[j]; j += 1 }
+                            }
+                            let _t3 = tr_append(tr, inout tr_len, unsafe { ((fl as usize) + fp) as *u8 }, 72)
+                            fp += 72
+
+                            // Server Finished
+                            var th_cv: [u8; 32] = [0; 32]
+                            tr_hash(tr as *u8, tr_len, (&th_cv[0]) as *mut u8)
+                            var s_fin_key: [u8; 32] = [0; 32]
+                            tls13_hkdf_expand_label((&s_hs_traf[0]) as *u8, "finished", "", (&s_fin_key[0]) as *mut u8, 32)
+                            var s_verify: [u8; 32] = [0; 32]
+                            hmac_sha256_bytes(unsafe { make_slice((&s_fin_key[0]) as *u8, 32) }, unsafe { make_slice((&th_cv[0]) as *u8, 32) }, (&s_verify[0]) as *mut u8)
+                            unsafe {
+                                fl[fp] = 20; fl[fp + 1] = 0; fl[fp + 2] = 0; fl[fp + 3] = 32
+                                var j: usize = 0
+                                while j < 32 { fl[fp + 4 + j] = s_verify[j]; j += 1 }
+                            }
+                            let _t4 = tr_append(tr, inout tr_len, unsafe { ((fl as usize) + fp) as *u8 }, 36)
+                            fp += 36
+
+                            if tls_rec_send(inout rec, TLS_CT_HANDSHAKE, fl as *u8, fp) {
+                                // 6. Derive application traffic secrets from transcript through server Finished
+                                var th_sf: [u8; 32] = [0; 32]
+                                tr_hash(tr as *u8, tr_len, (&th_sf[0]) as *mut u8)
+                                var derived2: [u8; 32] = [0; 32]
+                                tls13_derive_secret_hash((&hs_sec[0]) as *u8, "derived", (&empty_hash[0]) as *u8, (&derived2[0]) as *mut u8)
+                                var master_sec: [u8; 32] = [0; 32]
+                                hkdf_extract_sha256(unsafe { make_slice((&derived2[0]) as *u8, 32) }, unsafe { make_slice((&zeros32[0]) as *u8, 32) }, (&master_sec[0]) as *mut u8)
+                                var c_ap_traf: [u8; 32] = [0; 32]
+                                var s_ap_traf: [u8; 32] = [0; 32]
+                                tls13_derive_secret_hash((&master_sec[0]) as *u8, "c ap traffic", (&th_sf[0]) as *u8, (&c_ap_traf[0]) as *mut u8)
+                                tls13_derive_secret_hash((&master_sec[0]) as *u8, "s ap traffic", (&th_sf[0]) as *u8, (&s_ap_traf[0]) as *mut u8)
+
+                                // 7. Read & verify client Finished (record layer transparently skips dummy CCS)
+                                var cf: [u8; 64] = [0; 64]
+                                var cf_len: usize = 0
+                                while cf_len < 36 {
+                                    var rct: u8 = 0
+                                    var rlen: usize = 0
+                                    if not tls_rec_recv(inout rec, inout rct, inout rlen) { break }
+                                    if rct != TLS_CT_HANDSHAKE or cf_len + rlen > 64 { break }
+                                    unsafe {
+                                        var j: usize = 0
+                                        while j < rlen { cf[cf_len + j] = rec.rx_pt[j]; j += 1 }
+                                    }
+                                    cf_len += rlen
+                                }
+                                if cf_len == 36 and cf[0] == 20 and cf[1] == 0 and cf[2] == 0 and cf[3] == 32 {
+                                    var c_fin_key: [u8; 32] = [0; 32]
+                                    tls13_hkdf_expand_label((&c_hs_traf[0]) as *u8, "finished", "", (&c_fin_key[0]) as *mut u8, 32)
+                                    var want_cv: [u8; 32] = [0; 32]
+                                    hmac_sha256_bytes(unsafe { make_slice((&c_fin_key[0]) as *u8, 32) }, unsafe { make_slice((&th_sf[0]) as *u8, 32) }, (&want_cv[0]) as *mut u8)
+                                    if ct_eq32((&cf[4]) as *u8, (&want_cv[0]) as *u8) {
+                                        tls_rec_set_tx_secret(inout rec, (&s_ap_traf[0]) as *u8)
+                                        tls_rec_set_rx_secret(inout rec, (&c_ap_traf[0]) as *u8)
+                                        ok = true
+                                    } else {
+                                        let _a = tls_rec_send_alert(inout rec, 2, 51) // decrypt_error
+                                    }
+                                    scrub32(inout c_fin_key)
+                                    scrub32(inout want_cv)
+                                }
+                                scrub32(inout derived2)
+                                scrub32(inout master_sec)
+                                scrub32(inout c_ap_traf)
+                                scrub32(inout s_ap_traf)
+                            }
+                            scrub32(inout s_fin_key)
+                            scrub32(inout s_verify)
+                            ct_zero(fl, fl_cap)
+                            pill_alloc_free(fl, fl_cap, 1)
+                        }
+                        scrub32(inout early_sec)
+                        scrub32(inout derived1)
+                        scrub32(inout hs_sec)
+                        scrub32(inout c_hs_traf)
+                        scrub32(inout s_hs_traf)
+                    }
+                }
+            }
+            scrub32(inout srv_priv)
+            scrub32(inout ecdhe)
+        }
+    }
+    ct_zero(tr, TLS13_TR_CAP)
+    pill_alloc_free(tr, TLS13_TR_CAP, 1)
+    ct_zero(hs, TLS13_HS_MAX + 64)
+    pill_alloc_free(hs, TLS13_HS_MAX + 64, 1)
+    if not ok {
+        tls_rec_free(inout rec)
+        return false
+    }
+    out_conn = Tls13Conn { rec: rec, active: true }
+    return true
+}
+
+pub fn tls13_read_exact(conn: inout Tls13Conn, dst: *mut u8, n: usize) -> bool {
+    if not conn.active { return false }
+    var got: usize = 0
+    while got < n {
+        if conn.rec.rx_pt_pos < conn.rec.rx_pt_len {
+            var avail = conn.rec.rx_pt_len - conn.rec.rx_pt_pos
+            if avail > n - got { avail = n - got }
+            unsafe {
+                var i: usize = 0
+                while i < avail {
+                    dst[got + i] = conn.rec.rx_pt[conn.rec.rx_pt_pos + i]
+                    i += 1
+                }
+            }
+            conn.rec.rx_pt_pos += avail
+            got += avail
+            continue
+        }
+        var rct: u8 = 0
+        var rlen: usize = 0
+        if not tls_rec_recv(inout conn.rec, inout rct, inout rlen) {
+            return false
+        }
+        if rct == TLS_CT_APP_DATA {
+            conn.rec.rx_pt_pos = 0
+            conn.rec.rx_pt_len = rlen
+            continue
+        }
+        if rct == TLS_CT_ALERT {
+            if rlen >= 2 and unsafe { conn.rec.rx_pt[1] } == 0 {
+                conn.rec.peer_closed = true
+            }
+            return false
+        }
+        return false
+    }
+    return true
+}
+
+pub fn tls13_write_all(conn: inout Tls13Conn, src: *u8, n: usize) -> bool {
+    if not conn.active { return false }
+    return tls_rec_send(inout conn.rec, TLS_CT_APP_DATA, src, n)
+}
+
+pub fn tls13_send_close_notify(conn: inout Tls13Conn) {
+    if conn.active {
+        let _ok = tls_rec_send_alert(inout conn.rec, 1, 0)
+    }
+}

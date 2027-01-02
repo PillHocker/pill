@@ -1,0 +1,905 @@
+// stdlib/db/concurrency/olc_tree.pill — Concurrent Optimistic Lock Coupling (OLC) B+Tree
+// Readers run lock-free and zero-allocation (`pea`) with cache-line-isolated `@align(64)` latches.
+// Writers take per-leaf exclusive latches for non-splitting updates and hold parent+child latches
+// across structural splits so concurrent OLC readers always observe linearizable states.
+
+import std.core.alloc { * }
+import std.core.os { os_panic }
+import std.sync.atomic { * }
+import std.sync.os_sync { * }
+import std.io.block { * }
+import std.db.format { * }
+import std.db.concurrency.latch { * }
+import std.db.concurrency.page_ops { * }
+
+const OLC_MAGIC: u64 = 0x50494C4C4F4C4331
+const OLC_MAX_DEPTH: usize = 16
+
+struct ConcurrentDbInner {
+    magic: u64,
+    frames: *mut u8,
+    latches: *mut OlcLatch,
+    frame_page_ids: *mut i64,
+    frame_dirty: *mut i32,
+    page_dir: *mut i64,
+    cap: u32,
+    dir_cap: u32,
+    clock_hand: u32,
+    root_page_id: i64,
+    key_count: i64,
+    next_page_id: u64,
+    generation: u64,
+    wal_epoch: u64,
+    checkpoint_lsn: u64,
+    struct_mtx: *mut u8,
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct ConcurrentDbHandle {
+    priv inner: *mut ConcurrentDbInner,
+}
+
+pub struct ConcurrentPillDB {
+    priv inner: *mut ConcurrentDbInner,
+}
+
+impl ConcurrentPillDB {
+    pub fn is_valid(self) -> bool {
+        if (self.inner as usize) == 0 { return false }
+        unsafe { return self.inner[0].magic == OLC_MAGIC }
+    }
+
+    pub fn handle(self) -> ConcurrentDbHandle {
+        return ConcurrentDbHandle { inner: self.inner }
+    }
+}
+
+impl Drop for ConcurrentPillDB {
+    fn drop(sink self) {
+        if (self.inner as usize) == 0 { return }
+        unsafe {
+            let p = self.inner
+            if p[0].magic == OLC_MAGIC {
+                p[0].magic = 0
+                let nu = usize(p[0].cap)
+                let du = usize(p[0].dir_cap)
+                if (p[0].struct_mtx as usize) != 0 {
+                    os_mutex_free(p[0].struct_mtx)
+                }
+                if (p[0].frames as usize) != 0 {
+                    pill_alloc_free(p[0].frames, nu * usize(PAGE_SIZE), 4096)
+                }
+                if (p[0].latches as usize) != 0 {
+                    pill_alloc_free(p[0].latches as *mut u8, nu * 64, 64)
+                }
+                if (p[0].frame_page_ids as usize) != 0 {
+                    pill_alloc_free(p[0].frame_page_ids as *mut u8, nu * 8, 8)
+                }
+                if (p[0].frame_dirty as usize) != 0 {
+                    pill_alloc_free(p[0].frame_dirty as *mut u8, nu * 4, 4)
+                }
+                if (p[0].page_dir as usize) != 0 {
+                    pill_alloc_free(p[0].page_dir as *mut u8, du * 8, 8)
+                }
+            }
+            let sz = @size_of(ConcurrentDbInner)
+            pill_alloc_free(p as *mut u8, usize(sz), 8)
+        }
+    }
+}
+
+pea fn cdb_frame_ptr(p: *mut ConcurrentDbInner, fid: u32) -> *mut PageBuf {
+    unsafe {
+        return ((p[0].frames as usize) + usize(fid) * usize(PAGE_SIZE)) as *mut PageBuf
+    }
+}
+
+pea fn cdb_latch_ptr(p: *mut ConcurrentDbInner, fid: u32) -> *mut OlcLatch {
+    unsafe {
+        return ((p[0].latches as usize) + usize(fid) * 64) as *mut OlcLatch
+    }
+}
+
+pub fn cdb_new(cap_in: u32, dir_cap_in: u32) -> ConcurrentPillDB {
+    var cap = cap_in
+    if cap < 16 { cap = 16 }
+    var dcap = dir_cap_in
+    if dcap < cap + DATA_START_PAGE + 16 { dcap = cap + DATA_START_PAGE + 16 }
+    let nu = usize(cap)
+    let du = usize(dcap)
+    unsafe {
+        let sz = @size_of(ConcurrentDbInner)
+        let p = pill_alloc_zeroed(usize(sz), 8) as *mut ConcurrentDbInner
+        if (p as usize) == 0 { os_panic("panic: ConcurrentPillDB OOM (inner)\n") }
+        let frames = pill_alloc_zeroed(nu * usize(PAGE_SIZE), 4096)
+        let latches = pill_alloc_zeroed(nu * 64, 64) as *mut OlcLatch
+        let fpids = pill_alloc_zeroed(nu * 8, 8) as *mut i64
+        let fdirty = pill_alloc_zeroed(nu * 4, 4) as *mut i32
+        let pdir = pill_alloc_zeroed(du * 8, 8) as *mut i64
+        let mtx = os_mutex_new()
+        if (frames as usize) == 0 or (latches as usize) == 0 or (fpids as usize) == 0 or (fdirty as usize) == 0 or (pdir as usize) == 0 or (mtx as usize) == 0 {
+            os_panic("panic: ConcurrentPillDB OOM (arrays)\n")
+        }
+        var i: usize = 0
+        while i < nu { fpids[i] = -1; i += 1 }
+        i = 0
+        while i < du { pdir[i] = -1; i += 1 }
+        p[0] = ConcurrentDbInner {
+            magic: OLC_MAGIC,
+            frames: frames,
+            latches: latches,
+            frame_page_ids: fpids,
+            frame_dirty: fdirty,
+            page_dir: pdir,
+            cap: cap,
+            dir_cap: dcap,
+            clock_hand: 1,
+            root_page_id: i64(DATA_START_PAGE),
+            key_count: 0,
+            next_page_id: DATA_START_PAGE + 1,
+            generation: 2,
+            wal_epoch: 1,
+            checkpoint_lsn: 0,
+            struct_mtx: mtx,
+        }
+        var rfp = cdb_frame_ptr(p, 0)
+        page_init_leaf(inout rfp[0], DATA_START_PAGE, 0)
+        page_stamp_checksum(inout rfp[0])
+        fpids[0] = i64(DATA_START_PAGE)
+        fdirty[0] = 1
+        pdir[usize(DATA_START_PAGE)] = 0
+        return ConcurrentPillDB { inner: p }
+    }
+}
+
+pub fn cdb_open(dev: u64, cap_in: u32, dir_cap_in: u32) -> ConcurrentPillDB / BlockDevice {
+    var sb0 = sb_zero()
+    var sb1 = sb_zero()
+    var pg = page_buf_zero()
+    let v0 = io_is_ok(BlockDevice.read_page(dev, 0, inout pg)) and sb_from_page(pg, inout sb0)
+    let v1 = io_is_ok(BlockDevice.read_page(dev, 1, inout pg)) and sb_from_page(pg, inout sb1)
+    var have_sb = false
+    var chosen = sb_zero()
+    if v0 and v1 {
+        if sb1.generation >= sb0.generation { chosen = sb1 } else { chosen = sb0 }
+        have_sb = true
+    } else if v0 { chosen = sb0; have_sb = true }
+    else if v1 { chosen = sb1; have_sb = true }
+
+    if not have_sb {
+        if BlockDevice.num_pages(dev) > 0 {
+            return ConcurrentPillDB { inner: unsafe { 0 as *mut ConcurrentDbInner } }
+        }
+        return cdb_new(cap_in, dir_cap_in)
+    }
+
+    var dcap = dir_cap_in
+    if u64(dcap) < chosen.page_count + 256 {
+        dcap = u32(chosen.page_count + 256)
+    }
+    var db = cdb_new(cap_in, dcap)
+    unsafe {
+        let p = db.inner
+        p[0].page_dir[usize(DATA_START_PAGE)] = -1
+        p[0].frame_page_ids[0] = -1
+        p[0].frame_dirty[0] = 0
+        p[0].root_page_id = i64(chosen.root_page_id)
+        p[0].key_count = i64(chosen.key_count)
+        p[0].next_page_id = chosen.page_count
+        p[0].generation = chosen.generation
+        p[0].wal_epoch = chosen.wal_epoch
+        p[0].checkpoint_lsn = chosen.checkpoint_lsn
+        var rbuf = page_buf_zero()
+        if not io_is_ok(BlockDevice.read_page(dev, chosen.root_page_id, inout rbuf)) or not page_verify_checksum(rbuf, chosen.root_page_id) {
+            p[0].magic = 0
+            return ConcurrentPillDB { inner: 0 as *mut ConcurrentDbInner }
+        }
+        cdb_copy_page(cdb_frame_ptr(p, 0), &rbuf)
+        p[0].frame_page_ids[0] = i64(chosen.root_page_id)
+        p[0].page_dir[usize(chosen.root_page_id)] = 0
+    }
+    return db
+}
+
+pub pea fn cdb_key_count(h: ConcurrentDbHandle) -> u64 {
+    if (h.inner as usize) == 0 { return 0 }
+    unsafe {
+        return u64(atomic_i64_ptr_load(&h.inner[0].key_count, ORDER_ACQUIRE()))
+    }
+}
+
+// Pure lock-free zero-allocation Optimistic Lock Coupling lookup.
+// Returns: 1 = found (written to `out_val`), 0 = not found, -1 = cache miss (caller uses `cdb_get`).
+pub pea fn cdb_get_cached(h: ConcurrentDbHandle, key: u64, out_val: inout u64) -> i32 {
+    if (h.inner as usize) == 0 { return -1 }
+    let p = h.inner
+    unsafe {
+        var restarts: u32 = 0
+        while true {
+            restarts += 1
+            if restarts > 1000000 { return -1 }
+            let root_pid_i = atomic_i64_ptr_load(&p[0].root_page_id, ORDER_ACQUIRE())
+            if root_pid_i < 0 or u64(root_pid_i) >= u64(p[0].dir_cap) {
+                spin_hint()
+                continue
+            }
+            var cur_pid = u64(root_pid_i)
+            var cur_fid_i = atomic_i64_ptr_load(&p[0].page_dir[usize(cur_pid)], ORDER_ACQUIRE())
+            if cur_fid_i < 0 or cur_fid_i >= i64(p[0].cap) {
+                if u64(atomic_i64_ptr_load(&p[0].root_page_id, ORDER_ACQUIRE())) != cur_pid {
+                    spin_hint()
+                    continue
+                }
+                return -1
+            }
+            var cur_fid = u32(cur_fid_i)
+            var cur_latch = cdb_latch_ptr(p, cur_fid)
+            var v_cur = olc_try_read_begin(cur_latch)
+            if v_cur >= OLC_OBS_FAIL {
+                spin_hint()
+                continue
+            }
+            if u64(atomic_i64_ptr_load(&p[0].root_page_id, ORDER_ACQUIRE())) != cur_pid {
+                spin_hint()
+                continue
+            }
+            if atomic_i64_ptr_load(&p[0].frame_page_ids[usize(cur_fid)], ORDER_ACQUIRE()) != i64(cur_pid) {
+                spin_hint()
+                continue
+            }
+
+            var depth: u32 = 0
+            var restart = false
+            var result: i32 = 0
+            while depth < u32(OLC_MAX_DEPTH) {
+                let fp = cdb_frame_ptr(p, cur_fid)
+                let pty = page_get_type(fp[0])
+                let nk = page_get_num_keys(fp[0])
+                if pty == PAGE_LEAF {
+                    if nk > LEAF_MAX_KEYS { restart = true; break }
+                    let idx = cdb_bsearch_leaf(fp, nk, key)
+                    var found = false
+                    var val: u64 = 0
+                    if idx < nk and page_key_at(fp[0], idx) == key {
+                        found = true
+                        val = page_val_at(fp[0], idx)
+                    }
+                    if not olc_read_validate(cur_latch, v_cur) {
+                        restart = true
+                        break
+                    }
+                    if found {
+                        out_val = val
+                        result = 1
+                    } else {
+                        result = 0
+                    }
+                    break
+                } else if pty == PAGE_INTERNAL {
+                    if nk > INTERNAL_MAX_KEYS { restart = true; break }
+                    let ci = cdb_bsearch_internal(fp, nk, key)
+                    let child_pid = page_child_at(fp[0], ci)
+                    if not olc_read_validate(cur_latch, v_cur) {
+                        restart = true
+                        break
+                    }
+                    if child_pid >= u64(p[0].dir_cap) {
+                        restart = true
+                        break
+                    }
+                    let child_fid_i = atomic_i64_ptr_load(&p[0].page_dir[usize(child_pid)], ORDER_ACQUIRE())
+                    if child_fid_i < 0 or child_fid_i >= i64(p[0].cap) {
+                        if not olc_read_validate(cur_latch, v_cur) {
+                            restart = true
+                            break
+                        }
+                        return -1
+                    }
+                    let child_fid = u32(child_fid_i)
+                    let child_latch = cdb_latch_ptr(p, child_fid)
+                    let v_child = olc_try_read_begin(child_latch)
+                    if v_child >= OLC_OBS_FAIL {
+                        restart = true
+                        break
+                    }
+                    if not olc_read_validate(cur_latch, v_cur) {
+                        restart = true
+                        break
+                    }
+                    if atomic_i64_ptr_load(&p[0].frame_page_ids[usize(child_fid)], ORDER_ACQUIRE()) != i64(child_pid) {
+                        restart = true
+                        break
+                    }
+                    cur_pid = child_pid
+                    cur_fid = child_fid
+                    cur_latch = child_latch
+                    v_cur = v_child
+                    depth += 1
+                } else {
+                    restart = true
+                    break
+                }
+            }
+            if restart or depth >= u32(OLC_MAX_DEPTH) {
+                spin_hint()
+                continue
+            }
+            return result
+        }
+    }
+}
+
+fn cdb_alloc_frame_locked(p: *mut ConcurrentDbInner, pid: u64, out_fid: inout u32) -> bool {
+    unsafe {
+        var i: u32 = 0
+        while i < p[0].cap {
+            if atomic_i64_ptr_load(&p[0].frame_page_ids[usize(i)], ORDER_RELAXED()) < 0 {
+                let l = cdb_latch_ptr(p, i)
+                olc_write_lock(l)
+                atomic_i64_ptr_store(&p[0].frame_page_ids[usize(i)], i64(pid), ORDER_RELEASE())
+                atomic_i32_ptr_store(&p[0].frame_dirty[usize(i)], 0, ORDER_RELEASE())
+                out_fid = i
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+}
+
+fn cdb_ensure_page_locked(p: *mut ConcurrentDbInner, dev: u64, pid: u64, out_fid: inout u32) -> IoError / BlockDevice {
+    unsafe {
+        if pid >= u64(p[0].dir_cap) { return IoError.NoSpace }
+        let cur = atomic_i64_ptr_load(&p[0].page_dir[usize(pid)], ORDER_RELAXED())
+        if cur >= 0 {
+            out_fid = u32(cur)
+            return IoError.Ok
+        }
+        var fid: u32 = 0
+        if not cdb_alloc_frame_locked(p, pid, inout fid) {
+            var tries: u32 = 0
+            var found = false
+            while tries < p[0].cap * 2 {
+                let cand = p[0].clock_hand % p[0].cap
+                p[0].clock_hand = (cand + 1) % p[0].cap
+                tries += 1
+                let opid_i = atomic_i64_ptr_load(&p[0].frame_page_ids[usize(cand)], ORDER_RELAXED())
+                if opid_i < 0 { continue }
+                if u64(opid_i) == u64(atomic_i64_ptr_load(&p[0].root_page_id, ORDER_RELAXED())) { continue }
+                let cl = cdb_latch_ptr(p, cand)
+                olc_write_lock(cl)
+                if atomic_i32_ptr_load(&p[0].frame_dirty[usize(cand)], ORDER_RELAXED()) != 0 {
+                    var cfp = cdb_frame_ptr(p, cand)
+                    page_stamp_checksum(inout cfp[0])
+                    let werr = BlockDevice.write_page(dev, u64(opid_i), cfp[0])
+                    if not io_is_ok(werr) {
+                        olc_write_unlock(cl)
+                        return werr
+                    }
+                    atomic_i32_ptr_store(&p[0].frame_dirty[usize(cand)], 0, ORDER_RELEASE())
+                }
+                atomic_i64_ptr_store(&p[0].page_dir[usize(opid_i)], -1, ORDER_RELEASE())
+                atomic_i64_ptr_store(&p[0].frame_page_ids[usize(cand)], i64(pid), ORDER_RELEASE())
+                fid = cand
+                found = true
+                break
+            }
+            if not found { return IoError.NoSpace }
+        }
+        var buf = page_buf_zero()
+        let rerr = BlockDevice.read_page(dev, pid, inout buf)
+        if not io_is_ok(rerr) or not page_verify_checksum(buf, pid) {
+            atomic_i64_ptr_store(&p[0].frame_page_ids[usize(fid)], -1, ORDER_RELEASE())
+            olc_write_unlock(cdb_latch_ptr(p, fid))
+            if not io_is_ok(rerr) { return rerr }
+            return IoError.Corrupt
+        }
+        cdb_copy_page(cdb_frame_ptr(p, fid), &buf)
+        atomic_i64_ptr_store(&p[0].page_dir[usize(pid)], i64(fid), ORDER_RELEASE())
+        olc_write_unlock(cdb_latch_ptr(p, fid))
+        out_fid = fid
+        return IoError.Ok
+    }
+}
+
+pub fn cdb_get(h: ConcurrentDbHandle, dev: u64, key: u64, out_val: inout u64, out_found: inout bool) -> IoError / BlockDevice {
+    if (h.inner as usize) == 0 {
+        out_found = false
+        return IoError.Unknown
+    }
+    let p = h.inner
+    while true {
+        let rc = cdb_get_cached(h, key, inout out_val)
+        if rc == 1 { out_found = true; return IoError.Ok }
+        if rc == 0 { out_found = false; return IoError.Ok }
+        unsafe {
+            os_mutex_lock(p[0].struct_mtx)
+            var cur_pid = u64(atomic_i64_ptr_load(&p[0].root_page_id, ORDER_RELAXED()))
+            var depth: u32 = 0
+            var ferr = IoError.Ok
+            while depth < u32(OLC_MAX_DEPTH) {
+                var fid: u32 = 0
+                ferr = cdb_ensure_page_locked(p, dev, cur_pid, inout fid)
+                if not io_is_ok(ferr) { break }
+                let fp = cdb_frame_ptr(p, fid)
+                if page_get_type(fp[0]) == PAGE_LEAF { break }
+                let nk = page_get_num_keys(fp[0])
+                let ci = cdb_bsearch_internal(fp, nk, key)
+                cur_pid = page_child_at(fp[0], ci)
+                depth += 1
+            }
+            os_mutex_unlock(p[0].struct_mtx)
+            if not io_is_ok(ferr) {
+                out_found = false
+                return ferr
+            }
+        }
+    }
+}
+
+// Structural split path: caller holds `p[0].struct_mtx`.
+// Keeps affected child latches locked until their parent update completes (strict OLC linearizability).
+fn cdb_put_structural_locked(p: *mut ConcurrentDbInner, key: u64, val: u64) -> IoError {
+    unsafe {
+        var path_pid: [u64; 16] = [0; 16]
+        var path_fid: [u32; 16] = [0; 16]
+        var depth: usize = 0
+        var cur_pid = u64(atomic_i64_ptr_load(&p[0].root_page_id, ORDER_RELAXED()))
+        while true {
+            if depth >= OLC_MAX_DEPTH { return IoError.NoSpace }
+            let fid_i = atomic_i64_ptr_load(&p[0].page_dir[usize(cur_pid)], ORDER_RELAXED())
+            if fid_i < 0 { return IoError.NoSpace }
+            let fid = u32(fid_i)
+            path_pid[depth] = cur_pid
+            path_fid[depth] = fid
+            let fp = cdb_frame_ptr(p, fid)
+            if page_get_type(fp[0]) == PAGE_LEAF { break }
+            let nk = page_get_num_keys(fp[0])
+            let ci = cdb_bsearch_internal(fp, nk, key)
+            cur_pid = page_child_at(fp[0], ci)
+            depth += 1
+        }
+
+        let leaf_fid = path_fid[depth]
+        let leaf_l = cdb_latch_ptr(p, leaf_fid)
+        olc_write_lock(leaf_l)
+        let leaf_fp = cdb_frame_ptr(p, leaf_fid)
+        let fast = cdb_leaf_try_put(leaf_fp, key, val)
+        if fast == 1 {
+            atomic_i32_ptr_store(&p[0].frame_dirty[usize(leaf_fid)], 1, ORDER_RELEASE())
+            olc_write_unlock(leaf_l)
+            return IoError.Ok
+        }
+        if fast == 2 {
+            atomic_i32_ptr_store(&p[0].frame_dirty[usize(leaf_fid)], 1, ORDER_RELEASE())
+            let _kc = atomic_i64_ptr_fetch_add(&p[0].key_count, 1, ORDER_ACQ_REL())
+            olc_write_unlock(leaf_l)
+            return IoError.Ok
+        }
+
+        var locked_fids: [u32; 48] = [0; 48]
+        var n_locked: usize = 0
+        locked_fids[n_locked] = leaf_fid
+        n_locked += 1
+
+        let right_pid = p[0].next_page_id
+        if right_pid >= u64(p[0].dir_cap) {
+            olc_write_unlock(leaf_l)
+            return IoError.NoSpace
+        }
+        var right_fid: u32 = 0
+        if not cdb_alloc_frame_locked(p, right_pid, inout right_fid) {
+            olc_write_unlock(leaf_l)
+            return IoError.NoSpace
+        }
+        p[0].next_page_id += 1
+        locked_fids[n_locked] = right_fid
+        n_locked += 1
+
+        var inserted = false
+        let right_fp = cdb_frame_ptr(p, right_fid)
+        var promo_key = cdb_split_leaf_locked(leaf_fp, right_fp, right_pid, key, val, inout inserted)
+        if not inserted {
+            atomic_i64_ptr_store(&p[0].frame_page_ids[usize(right_fid)], -1, ORDER_RELEASE())
+            p[0].next_page_id -= 1
+            atomic_i32_ptr_store(&p[0].frame_dirty[usize(leaf_fid)], 1, ORDER_RELEASE())
+            olc_write_unlock(cdb_latch_ptr(p, right_fid))
+            olc_write_unlock(leaf_l)
+            return IoError.Ok
+        }
+        atomic_i32_ptr_store(&p[0].frame_dirty[usize(leaf_fid)], 1, ORDER_RELEASE())
+        atomic_i32_ptr_store(&p[0].frame_dirty[usize(right_fid)], 1, ORDER_RELEASE())
+        atomic_i64_ptr_store(&p[0].page_dir[usize(right_pid)], i64(right_fid), ORDER_RELEASE())
+        let _kc2 = atomic_i64_ptr_fetch_add(&p[0].key_count, 1, ORDER_ACQ_REL())
+
+        var promo_right_pid = right_pid
+        var level = depth
+        var need_new_root = false
+        var left_root_pid = path_pid[0]
+        while level > 0 {
+            level -= 1
+            let pfid = path_fid[level]
+            let pl = cdb_latch_ptr(p, pfid)
+            olc_write_lock(pl)
+            locked_fids[n_locked] = pfid
+            n_locked += 1
+            let pfp = cdb_frame_ptr(p, pfid)
+            if cdb_internal_try_insert(pfp, promo_key, promo_right_pid) {
+                atomic_i32_ptr_store(&p[0].frame_dirty[usize(pfid)], 1, ORDER_RELEASE())
+                break
+            }
+            let nr_pid = p[0].next_page_id
+            var nr_fid: u32 = 0
+            if nr_pid >= u64(p[0].dir_cap) or not cdb_alloc_frame_locked(p, nr_pid, inout nr_fid) {
+                while n_locked > 0 {
+                    n_locked -= 1
+                    olc_write_unlock(cdb_latch_ptr(p, locked_fids[n_locked]))
+                }
+                return IoError.NoSpace
+            }
+            p[0].next_page_id += 1
+            locked_fids[n_locked] = nr_fid
+            n_locked += 1
+            let nr_fp = cdb_frame_ptr(p, nr_fid)
+            promo_key = cdb_split_internal_locked(pfp, nr_fp, nr_pid, promo_key, promo_right_pid)
+            atomic_i32_ptr_store(&p[0].frame_dirty[usize(pfid)], 1, ORDER_RELEASE())
+            atomic_i32_ptr_store(&p[0].frame_dirty[usize(nr_fid)], 1, ORDER_RELEASE())
+            atomic_i64_ptr_store(&p[0].page_dir[usize(nr_pid)], i64(nr_fid), ORDER_RELEASE())
+            promo_right_pid = nr_pid
+            if level == 0 {
+                need_new_root = true
+                left_root_pid = path_pid[0]
+            }
+        }
+        if depth == 0 {
+            need_new_root = true
+            left_root_pid = path_pid[0]
+        }
+        if need_new_root {
+            let nroot_pid = p[0].next_page_id
+            var nroot_fid: u32 = 0
+            if nroot_pid >= u64(p[0].dir_cap) or not cdb_alloc_frame_locked(p, nroot_pid, inout nroot_fid) {
+                while n_locked > 0 {
+                    n_locked -= 1
+                    olc_write_unlock(cdb_latch_ptr(p, locked_fids[n_locked]))
+                }
+                return IoError.NoSpace
+            }
+            p[0].next_page_id += 1
+            locked_fids[n_locked] = nroot_fid
+            n_locked += 1
+            var nrfp = cdb_frame_ptr(p, nroot_fid)
+            page_init_internal(inout nrfp[0], nroot_pid, 0)
+            page_set_num_keys(inout nrfp[0], 1)
+            page_set_key_at(inout nrfp[0], 0, promo_key)
+            page_set_child_at(inout nrfp[0], 0, left_root_pid)
+            page_set_child_at(inout nrfp[0], 1, promo_right_pid)
+            atomic_i32_ptr_store(&p[0].frame_dirty[usize(nroot_fid)], 1, ORDER_RELEASE())
+            atomic_i64_ptr_store(&p[0].page_dir[usize(nroot_pid)], i64(nroot_fid), ORDER_RELEASE())
+            atomic_i64_ptr_store(&p[0].root_page_id, i64(nroot_pid), ORDER_RELEASE())
+        }
+        while n_locked > 0 {
+            n_locked -= 1
+            olc_write_unlock(cdb_latch_ptr(p, locked_fids[n_locked]))
+        }
+        return IoError.Ok
+    }
+}
+
+pub fn cdb_put(h: ConcurrentDbHandle, key: u64, val: u64) -> IoError {
+    if (h.inner as usize) == 0 { return IoError.Unknown }
+    let p = h.inner
+    unsafe {
+        var restarts: u32 = 0
+        while true {
+            restarts += 1
+            if restarts > 200000 {
+                os_mutex_lock(p[0].struct_mtx)
+                let er = cdb_put_structural_locked(p, key, val)
+                os_mutex_unlock(p[0].struct_mtx)
+                return er
+            }
+            let root_pid_i = atomic_i64_ptr_load(&p[0].root_page_id, ORDER_ACQUIRE())
+            if root_pid_i < 0 or u64(root_pid_i) >= u64(p[0].dir_cap) {
+                spin_hint(); continue
+            }
+            var cur_pid = u64(root_pid_i)
+            var cur_fid_i = atomic_i64_ptr_load(&p[0].page_dir[usize(cur_pid)], ORDER_ACQUIRE())
+            if cur_fid_i < 0 or cur_fid_i >= i64(p[0].cap) {
+                return IoError.NoSpace
+            }
+            var cur_fid = u32(cur_fid_i)
+            var cur_latch = cdb_latch_ptr(p, cur_fid)
+            var v_cur = olc_try_read_begin(cur_latch)
+            if v_cur >= OLC_OBS_FAIL { spin_hint(); continue }
+            if u64(atomic_i64_ptr_load(&p[0].root_page_id, ORDER_ACQUIRE())) != cur_pid {
+                spin_hint(); continue
+            }
+            if atomic_i64_ptr_load(&p[0].frame_page_ids[usize(cur_fid)], ORDER_ACQUIRE()) != i64(cur_pid) {
+                spin_hint(); continue
+            }
+
+            var parent_latch = 0 as *mut OlcLatch
+            var v_parent: u64 = 0
+            var has_parent = false
+            var depth: u32 = 0
+            var restart = false
+            while depth < u32(OLC_MAX_DEPTH) {
+                let fp = cdb_frame_ptr(p, cur_fid)
+                let pty = page_get_type(fp[0])
+                let nk = page_get_num_keys(fp[0])
+                if pty == PAGE_LEAF {
+                    if nk > LEAF_MAX_KEYS { restart = true; break }
+                    if not olc_try_write_upgrade(cur_latch, v_cur) { restart = true; break }
+                    if has_parent {
+                        if not olc_read_validate(parent_latch, v_parent) {
+                            olc_write_unlock(cur_latch)
+                            restart = true; break
+                        }
+                    } else if u64(atomic_i64_ptr_load(&p[0].root_page_id, ORDER_ACQUIRE())) != cur_pid {
+                        olc_write_unlock(cur_latch)
+                        restart = true; break
+                    }
+                    if atomic_i64_ptr_load(&p[0].frame_page_ids[usize(cur_fid)], ORDER_ACQUIRE()) != i64(cur_pid) or page_get_type(fp[0]) != PAGE_LEAF {
+                        olc_write_unlock(cur_latch)
+                        restart = true; break
+                    }
+                    let rc = cdb_leaf_try_put(fp, key, val)
+                    if rc == 1 {
+                        atomic_i32_ptr_store(&p[0].frame_dirty[usize(cur_fid)], 1, ORDER_RELEASE())
+                        olc_write_unlock(cur_latch)
+                        return IoError.Ok
+                    }
+                    if rc == 2 {
+                        atomic_i32_ptr_store(&p[0].frame_dirty[usize(cur_fid)], 1, ORDER_RELEASE())
+                        let _kc = atomic_i64_ptr_fetch_add(&p[0].key_count, 1, ORDER_ACQ_REL())
+                        olc_write_unlock(cur_latch)
+                        return IoError.Ok
+                    }
+                    olc_write_unlock(cur_latch)
+                    os_mutex_lock(p[0].struct_mtx)
+                    let er = cdb_put_structural_locked(p, key, val)
+                    os_mutex_unlock(p[0].struct_mtx)
+                    return er
+                } else if pty == PAGE_INTERNAL {
+                    if nk > INTERNAL_MAX_KEYS { restart = true; break }
+                    let ci = cdb_bsearch_internal(fp, nk, key)
+                    let child_pid = page_child_at(fp[0], ci)
+                    if not olc_read_validate(cur_latch, v_cur) { restart = true; break }
+                    if child_pid >= u64(p[0].dir_cap) { restart = true; break }
+                    let child_fid_i = atomic_i64_ptr_load(&p[0].page_dir[usize(child_pid)], ORDER_ACQUIRE())
+                    if child_fid_i < 0 or child_fid_i >= i64(p[0].cap) {
+                        if not olc_read_validate(cur_latch, v_cur) { restart = true; break }
+                        return IoError.NoSpace
+                    }
+                    let child_fid = u32(child_fid_i)
+                    let child_latch = cdb_latch_ptr(p, child_fid)
+                    let v_child = olc_try_read_begin(child_latch)
+                    if v_child >= OLC_OBS_FAIL { restart = true; break }
+                    if not olc_read_validate(cur_latch, v_cur) { restart = true; break }
+                    if atomic_i64_ptr_load(&p[0].frame_page_ids[usize(child_fid)], ORDER_ACQUIRE()) != i64(child_pid) {
+                        restart = true; break
+                    }
+                    parent_latch = cur_latch
+                    v_parent = v_cur
+                    has_parent = true
+                    cur_pid = child_pid
+                    cur_fid = child_fid
+                    cur_latch = child_latch
+                    v_cur = v_child
+                    depth += 1
+                } else {
+                    restart = true; break
+                }
+            }
+            if restart or depth >= u32(OLC_MAX_DEPTH) {
+                spin_hint()
+                continue
+            }
+        }
+    }
+}
+
+pub fn cdb_delete(h: ConcurrentDbHandle, key: u64) -> bool {
+    if (h.inner as usize) == 0 { return false }
+    let p = h.inner
+    unsafe {
+        var restarts: u32 = 0
+        while true {
+            restarts += 1
+            if restarts > 200000 { return false }
+            let root_pid_i = atomic_i64_ptr_load(&p[0].root_page_id, ORDER_ACQUIRE())
+            if root_pid_i < 0 or u64(root_pid_i) >= u64(p[0].dir_cap) {
+                spin_hint(); continue
+            }
+            var cur_pid = u64(root_pid_i)
+            var cur_fid_i = atomic_i64_ptr_load(&p[0].page_dir[usize(cur_pid)], ORDER_ACQUIRE())
+            if cur_fid_i < 0 or cur_fid_i >= i64(p[0].cap) { return false }
+            var cur_fid = u32(cur_fid_i)
+            var cur_latch = cdb_latch_ptr(p, cur_fid)
+            var v_cur = olc_try_read_begin(cur_latch)
+            if v_cur >= OLC_OBS_FAIL { spin_hint(); continue }
+            if u64(atomic_i64_ptr_load(&p[0].root_page_id, ORDER_ACQUIRE())) != cur_pid {
+                spin_hint(); continue
+            }
+            if atomic_i64_ptr_load(&p[0].frame_page_ids[usize(cur_fid)], ORDER_ACQUIRE()) != i64(cur_pid) {
+                spin_hint(); continue
+            }
+
+            var parent_latch = 0 as *mut OlcLatch
+            var v_parent: u64 = 0
+            var has_parent = false
+            var depth: u32 = 0
+            var restart = false
+            while depth < u32(OLC_MAX_DEPTH) {
+                var fp = cdb_frame_ptr(p, cur_fid)
+                let pty = page_get_type(fp[0])
+                let nk = page_get_num_keys(fp[0])
+                if pty == PAGE_LEAF {
+                    if nk > LEAF_MAX_KEYS { restart = true; break }
+                    if not olc_try_write_upgrade(cur_latch, v_cur) { restart = true; break }
+                    if has_parent {
+                        if not olc_read_validate(parent_latch, v_parent) {
+                            olc_write_unlock(cur_latch)
+                            restart = true; break
+                        }
+                    } else if u64(atomic_i64_ptr_load(&p[0].root_page_id, ORDER_ACQUIRE())) != cur_pid {
+                        olc_write_unlock(cur_latch)
+                        restart = true; break
+                    }
+                    if atomic_i64_ptr_load(&p[0].frame_page_ids[usize(cur_fid)], ORDER_ACQUIRE()) != i64(cur_pid) or page_get_type(fp[0]) != PAGE_LEAF {
+                        olc_write_unlock(cur_latch)
+                        restart = true; break
+                    }
+                    let idx = cdb_bsearch_leaf(fp, nk, key)
+                    if idx >= nk or page_key_at(fp[0], idx) != key {
+                        olc_write_unlock(cur_latch)
+                        return false
+                    }
+                    var j = idx
+                    while j + 1 < nk {
+                        page_set_key_at(inout fp[0], j, page_key_at(fp[0], j + 1))
+                        page_set_val_at(inout fp[0], j, page_val_at(fp[0], j + 1))
+                        j += 1
+                    }
+                    page_set_num_keys(inout fp[0], nk - 1)
+                    atomic_i32_ptr_store(&p[0].frame_dirty[usize(cur_fid)], 1, ORDER_RELEASE())
+                    let _kc = atomic_i64_ptr_fetch_add(&p[0].key_count, -1, ORDER_ACQ_REL())
+                    olc_write_unlock(cur_latch)
+                    return true
+                } else if pty == PAGE_INTERNAL {
+                    if nk > INTERNAL_MAX_KEYS { restart = true; break }
+                    let ci = cdb_bsearch_internal(fp, nk, key)
+                    let child_pid = page_child_at(fp[0], ci)
+                    if not olc_read_validate(cur_latch, v_cur) { restart = true; break }
+                    if child_pid >= u64(p[0].dir_cap) { restart = true; break }
+                    let child_fid_i = atomic_i64_ptr_load(&p[0].page_dir[usize(child_pid)], ORDER_ACQUIRE())
+                    if child_fid_i < 0 or child_fid_i >= i64(p[0].cap) {
+                        if not olc_read_validate(cur_latch, v_cur) { restart = true; break }
+                        return false
+                    }
+                    let child_fid = u32(child_fid_i)
+                    let child_latch = cdb_latch_ptr(p, child_fid)
+                    let v_child = olc_try_read_begin(child_latch)
+                    if v_child >= OLC_OBS_FAIL { restart = true; break }
+                    if not olc_read_validate(cur_latch, v_cur) { restart = true; break }
+                    if atomic_i64_ptr_load(&p[0].frame_page_ids[usize(child_fid)], ORDER_ACQUIRE()) != i64(child_pid) {
+                        restart = true; break
+                    }
+                    parent_latch = cur_latch
+                    v_parent = v_cur
+                    has_parent = true
+                    cur_pid = child_pid
+                    cur_fid = child_fid
+                    cur_latch = child_latch
+                    v_cur = v_child
+                    depth += 1
+                } else {
+                    restart = true; break
+                }
+            }
+            if restart or depth >= u32(OLC_MAX_DEPTH) {
+                spin_hint()
+                continue
+            }
+        }
+    }
+}
+
+pub fn cdb_flush_and_checkpoint(db: inout ConcurrentPillDB, dev: u64) -> IoError / BlockDevice {
+    if not db.is_valid() { return IoError.Unknown }
+    let p = db.inner
+    unsafe {
+        os_mutex_lock(p[0].struct_mtx)
+        var i: u32 = 0
+        while i < p[0].cap {
+            let pid_i = atomic_i64_ptr_load(&p[0].frame_page_ids[usize(i)], ORDER_RELAXED())
+            if pid_i >= 0 and atomic_i32_ptr_load(&p[0].frame_dirty[usize(i)], ORDER_RELAXED()) != 0 {
+                let l = cdb_latch_ptr(p, i)
+                olc_write_lock(l)
+                var fp = cdb_frame_ptr(p, i)
+                page_stamp_checksum(inout fp[0])
+                let werr = BlockDevice.write_page(dev, u64(pid_i), fp[0])
+                if not io_is_ok(werr) {
+                    olc_write_unlock(l)
+                    os_mutex_unlock(p[0].struct_mtx)
+                    return werr
+                }
+                atomic_i32_ptr_store(&p[0].frame_dirty[usize(i)], 0, ORDER_RELEASE())
+                olc_write_unlock(l)
+            }
+            i += 1
+        }
+        let s1 = BlockDevice.sync(dev)
+        if not io_is_ok(s1) {
+            os_mutex_unlock(p[0].struct_mtx)
+            return s1
+        }
+        var sb = sb_zero()
+        sb.generation = p[0].generation + 1
+        sb.root_page_id = u64(atomic_i64_ptr_load(&p[0].root_page_id, ORDER_RELAXED()))
+        sb.page_count = p[0].next_page_id
+        sb.checkpoint_lsn = p[0].checkpoint_lsn
+        sb.wal_epoch = p[0].wal_epoch + 1
+        sb.key_count = u64(atomic_i64_ptr_load(&p[0].key_count, ORDER_RELAXED()))
+        var sb_pg = page_buf_zero()
+        sb_to_page(sb, inout sb_pg)
+        let wsb = BlockDevice.write_page(dev, sb.generation & 1, sb_pg)
+        if not io_is_ok(wsb) {
+            os_mutex_unlock(p[0].struct_mtx)
+            return wsb
+        }
+        let s2 = BlockDevice.sync(dev)
+        if io_is_ok(s2) {
+            p[0].generation = sb.generation
+            p[0].wal_epoch = sb.wal_epoch
+        }
+        os_mutex_unlock(p[0].struct_mtx)
+        return s2
+    }
+}
+
+pub fn cdb_verify(h: ConcurrentDbHandle) -> bool {
+    if (h.inner as usize) == 0 { return false }
+    let p = h.inner
+    unsafe {
+        os_mutex_lock(p[0].struct_mtx)
+        var pid = u64(atomic_i64_ptr_load(&p[0].root_page_id, ORDER_RELAXED()))
+        var depth: u32 = 0
+        while depth < u32(OLC_MAX_DEPTH) {
+            let fid_i = atomic_i64_ptr_load(&p[0].page_dir[usize(pid)], ORDER_RELAXED())
+            if fid_i < 0 { os_mutex_unlock(p[0].struct_mtx); return false }
+            let fp = cdb_frame_ptr(p, u32(fid_i))
+            if page_get_type(fp[0]) == PAGE_LEAF { break }
+            pid = page_child_at(fp[0], 0)
+            depth += 1
+        }
+        var total: u64 = 0
+        var have_prev = false
+        var prev_k: u64 = 0
+        var visited: u32 = 0
+        while pid != 0 and visited < p[0].cap {
+            visited += 1
+            let fid_i = atomic_i64_ptr_load(&p[0].page_dir[usize(pid)], ORDER_RELAXED())
+            if fid_i < 0 { os_mutex_unlock(p[0].struct_mtx); return false }
+            let fp = cdb_frame_ptr(p, u32(fid_i))
+            if page_get_type(fp[0]) != PAGE_LEAF { os_mutex_unlock(p[0].struct_mtx); return false }
+            let nk = page_get_num_keys(fp[0])
+            if nk > LEAF_MAX_KEYS { os_mutex_unlock(p[0].struct_mtx); return false }
+            var i: u16 = 0
+            while i < nk {
+                let k = page_key_at(fp[0], i)
+                if have_prev and k <= prev_k { os_mutex_unlock(p[0].struct_mtx); return false }
+                prev_k = k
+                have_prev = true
+                total += 1
+                i += 1
+            }
+            pid = page_get_next_leaf(fp[0])
+        }
+        let expected = u64(atomic_i64_ptr_load(&p[0].key_count, ORDER_RELAXED()))
+        os_mutex_unlock(p[0].struct_mtx)
+        return pid == 0 and total == expected
+    }
+}

@@ -1,0 +1,189 @@
+// stdlib/db/olap/filter.pill — AVX2 bitmask `plow` filter kernels + scalar differential oracles
+// Emits vpcmpgtq / vpcmpeqq / vpcmpgtd + vmovmskpd / vmovmskps + tzcnt extraction loops.
+
+import std.db.olap.selection { BATCH_SIZE, SelectionVec }
+import std.db.olap.column { ColumnI64, ColumnU64, ColumnI32, col_is_valid }
+
+pea fn compact_valid(bits: let [u64; 32], out_sel: inout SelectionVec) {
+    var w: usize = 0
+    let total = usize(out_sel.count)
+    var r: usize = 0
+    while r < total {
+        let idx = out_sel.indices[r]
+        if col_is_valid(bits, usize(idx)) {
+            out_sel.indices[w] = idx
+            w += 1
+        }
+        r += 1
+    }
+    out_sel.count = u16(w)
+}
+
+pub pea fn vec_filter_gt_i64(col: *ColumnI64, len: usize, threshold: i64, out_sel: inout SelectionVec) {
+    var n = len
+    if n > BATCH_SIZE { n = BATCH_SIZE }
+    var cnt: usize = 0
+    unsafe {
+        let data = (&col[0].data[0]) as *i64
+        let out = &out_sel.indices[0]
+        plow i in 0..n {
+            if data[i] > threshold {
+                out[cnt] = u16(i)
+                cnt += 1
+            }
+        }
+    }
+    out_sel.count = u16(cnt)
+    unsafe {
+        if col[0].has_nulls {
+            compact_valid(col[0].validity, inout out_sel)
+        }
+    }
+}
+
+pub pea fn vec_filter_eq_u64(col: *ColumnU64, len: usize, target: u64, out_sel: inout SelectionVec) {
+    var n = len
+    if n > BATCH_SIZE { n = BATCH_SIZE }
+    var cnt: usize = 0
+    unsafe {
+        let data = (&col[0].data[0]) as *u64
+        let out = &out_sel.indices[0]
+        plow i in 0..n {
+            if data[i] == target {
+                out[cnt] = u16(i)
+                cnt += 1
+            }
+        }
+    }
+    out_sel.count = u16(cnt)
+    unsafe {
+        if col[0].has_nulls {
+            compact_valid(col[0].validity, inout out_sel)
+        }
+    }
+}
+
+pub pea fn vec_filter_gt_u64(col: *ColumnU64, len: usize, threshold: u64, out_sel: inout SelectionVec) {
+    var n = len
+    if n > BATCH_SIZE { n = BATCH_SIZE }
+    var cnt: usize = 0
+    unsafe {
+        let data = (&col[0].data[0]) as *u64
+        let out = &out_sel.indices[0]
+        plow i in 0..n {
+            if data[i] > threshold {
+                out[cnt] = u16(i)
+                cnt += 1
+            }
+        }
+    }
+    out_sel.count = u16(cnt)
+    unsafe {
+        if col[0].has_nulls {
+            compact_valid(col[0].validity, inout out_sel)
+        }
+    }
+}
+
+pub pea fn vec_filter_gt_i32(col: *ColumnI32, len: usize, threshold: i32, out_sel: inout SelectionVec) {
+    var n = len
+    if n > BATCH_SIZE { n = BATCH_SIZE }
+    var cnt: usize = 0
+    unsafe {
+        let data = (&col[0].data[0]) as *i32
+        let out = &out_sel.indices[0]
+        plow i in 0..n {
+            if data[i] > threshold {
+                out[cnt] = u16(i)
+                cnt += 1
+            }
+        }
+    }
+    out_sel.count = u16(cnt)
+    unsafe {
+        if col[0].has_nulls {
+            compact_valid(col[0].validity, inout out_sel)
+        }
+    }
+}
+
+@noinline
+pea fn sc_gt_i64(a: i64, b: i64) -> bool { return a > b }
+@noinline
+pea fn sc_eq_u64(a: u64, b: u64) -> bool { return a == b }
+@noinline
+pea fn sc_gt_u64(a: u64, b: u64) -> bool { return a > b }
+@noinline
+pea fn sc_gt_i32(a: i32, b: i32) -> bool { return a > b }
+
+pub pea fn scalar_filter_gt_i64(col: *ColumnI64, len: usize, threshold: i64, out_sel: inout SelectionVec) {
+    var n = len
+    if n > BATCH_SIZE { n = BATCH_SIZE }
+    var cnt: usize = 0
+    var i: usize = 0
+    unsafe {
+        let nulls = col[0].has_nulls
+        while i < n {
+            if (not nulls or col_is_valid(col[0].validity, i)) and sc_gt_i64(col[0].data[i], threshold) {
+                out_sel.indices[cnt] = u16(i)
+                cnt += 1
+            }
+            i += 1
+        }
+    }
+    out_sel.count = u16(cnt)
+}
+
+pub pea fn scalar_filter_eq_u64(col: *ColumnU64, len: usize, target: u64, out_sel: inout SelectionVec) {
+    var n = len
+    if n > BATCH_SIZE { n = BATCH_SIZE }
+    var cnt: usize = 0
+    var i: usize = 0
+    unsafe {
+        let nulls = col[0].has_nulls
+        while i < n {
+            if (not nulls or col_is_valid(col[0].validity, i)) and sc_eq_u64(col[0].data[i], target) {
+                out_sel.indices[cnt] = u16(i)
+                cnt += 1
+            }
+            i += 1
+        }
+    }
+    out_sel.count = u16(cnt)
+}
+
+pub pea fn scalar_filter_gt_u64(col: *ColumnU64, len: usize, threshold: u64, out_sel: inout SelectionVec) {
+    var n = len
+    if n > BATCH_SIZE { n = BATCH_SIZE }
+    var cnt: usize = 0
+    var i: usize = 0
+    unsafe {
+        let nulls = col[0].has_nulls
+        while i < n {
+            if (not nulls or col_is_valid(col[0].validity, i)) and sc_gt_u64(col[0].data[i], threshold) {
+                out_sel.indices[cnt] = u16(i)
+                cnt += 1
+            }
+            i += 1
+        }
+    }
+    out_sel.count = u16(cnt)
+}
+
+pub pea fn scalar_filter_gt_i32(col: *ColumnI32, len: usize, threshold: i32, out_sel: inout SelectionVec) {
+    var n = len
+    if n > BATCH_SIZE { n = BATCH_SIZE }
+    var cnt: usize = 0
+    var i: usize = 0
+    unsafe {
+        let nulls = col[0].has_nulls
+        while i < n {
+            if (not nulls or col_is_valid(col[0].validity, i)) and sc_gt_i32(col[0].data[i], threshold) {
+                out_sel.indices[cnt] = u16(i)
+                cnt += 1
+            }
+            i += 1
+        }
+    }
+    out_sel.count = u16(cnt)
+}

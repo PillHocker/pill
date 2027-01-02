@@ -1,11 +1,14 @@
-// stdlib/http/server.pill — Multi-threaded HTTP/1.1 server with keep-alive, chunked bodies,
-// header/body limits (400/413/431), slow-client timeouts, IPv4/IPv6 loopback, and clean shutdown.
+// stdlib/http/server.pill — HTTP/1.1 server supporting both Poller-driven event-loop
+// multiplexing (epoll / IOCP, zero idle connection buffers) and scoped OS worker threads.
 
+import std.core.alloc { * }
 import std.core.os { * }
 import std.http.http { * }
+import std.net.poller { * }
 import std.net.tcp { * }
 import std.sync.atomic { * }
 import std.sync.mutex { * }
+import std.sync.os_sync { * }
 import std.thread { * }
 import std.vec { * }
 
@@ -44,6 +47,7 @@ pub struct HttpServer {
     priv stop_flag: SharedAtomicI64,
     priv conn_count: SharedAtomicI64,
     priv req_count: SharedAtomicI64,
+    priv active_conns: SharedAtomicI64,
 }
 
 fn srv_send_simple_err(fd: i64, code: i32, reason: [u8], msg: [u8]) {
@@ -111,14 +115,779 @@ fn srv_serve_conn(
     let _c = tcp_close_fd(cfd)
 }
 
+// ---------- Poller-driven event-loop server (epoll / IOCP, zero idle buffers) ----------
+
+pea fn EV_FLAG_WANT_CLOSE() -> u32 { return 1 }
+pea fn EV_FLAG_WRITING() -> u32 { return 2 }
+pea fn EV_FLAG_ARM_PENDING() -> u32 { return 4 }
+
+struct EvFdQueue {
+    mtx: *mut u8,
+    fds: *mut i64,
+    head: usize,
+    tail: usize,
+    len: usize,
+    cap: usize,
+}
+
+fn ev_q_init(q: *mut EvFdQueue) {
+    unsafe {
+        let cap: usize = 64
+        q[0].mtx = os_mutex_new()
+        q[0].fds = pill_alloc_zeroed(cap * 8, 8) as *mut i64
+        q[0].head = 0
+        q[0].tail = 0
+        q[0].len = 0
+        q[0].cap = cap
+    }
+}
+
+fn ev_q_destroy(q: *mut EvFdQueue) {
+    unsafe {
+        if (q[0].fds as usize) != 0 and q[0].cap > 0 {
+            pill_alloc_free(q[0].fds as *mut u8, q[0].cap * 8, 8)
+        }
+        if (q[0].mtx as usize) != 0 {
+            os_mutex_free(q[0].mtx)
+        }
+        q[0].fds = 0 as *mut i64
+        q[0].mtx = 0 as *mut u8
+        q[0].len = 0
+        q[0].cap = 0
+    }
+}
+
+fn ev_q_push(q: *mut EvFdQueue, fd: i64) {
+    unsafe {
+        os_mutex_lock(q[0].mtx)
+        if q[0].len >= q[0].cap {
+            let ncap = q[0].cap * 2
+            let np = pill_alloc_zeroed(ncap * 8, 8) as *mut i64
+            var i: usize = 0
+            while i < q[0].len {
+                np[i] = q[0].fds[(q[0].head + i) % q[0].cap]
+                i += 1
+            }
+            pill_alloc_free(q[0].fds as *mut u8, q[0].cap * 8, 8)
+            q[0].fds = np
+            q[0].cap = ncap
+            q[0].head = 0
+            q[0].tail = q[0].len
+        }
+        let tail = q[0].tail
+        q[0].fds[tail] = fd
+        q[0].tail = (tail + 1) % q[0].cap
+        q[0].len += 1
+        os_mutex_unlock(q[0].mtx)
+    }
+}
+
+fn ev_q_pop(q: *mut EvFdQueue, out_fd: inout i64) -> bool {
+    unsafe {
+        os_mutex_lock(q[0].mtx)
+        if q[0].len == 0 {
+            os_mutex_unlock(q[0].mtx)
+            return false
+        }
+        let h = q[0].head
+        out_fd = q[0].fds[h]
+        q[0].head = (h + 1) % q[0].cap
+        q[0].len -= 1
+        os_mutex_unlock(q[0].mtx)
+        return true
+    }
+}
+
+struct EvConn {
+    fd: i64,
+    gen: u32,
+    reqs_served: u32,
+    last_active_ns: u64,
+    flags: u32,
+    pad: u32,
+    in_ptr: *mut u8,
+    in_len: usize,
+    in_cap: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+    out_off: usize,
+    out_cap: usize,
+}
+
+struct EvWorker {
+    poller: *mut Poller,
+    slots: *mut EvConn,
+    slots_len: usize,
+    slots_cap: usize,
+    free_slots: *mut usize,
+    free_len: usize,
+    free_cap: usize,
+    cfg: HttpServerConfig,
+    max_in_bytes: usize,
+    active_c: *mut i64,
+    req_c: *mut i64,
+    stop_ptr: *mut i64,
+}
+
+@unsafe_send
+@unsafe_sync
+struct EvSharedPtrs {
+    priv queues_raw: *mut u8,
+    priv wake_ptrs_raw: *mut u8,
+}
+
+fn ev_worker_init(
+    st: *mut EvWorker,
+    poller: *mut Poller,
+    cfg: HttpServerConfig,
+    stop_f: let SharedAtomicI64,
+    req_c: let SharedAtomicI64,
+    active_c: let SharedAtomicI64,
+) {
+    unsafe {
+        let cap: usize = 64
+        let csz = @size_of(EvConn)
+        let slots = pill_alloc_zeroed(cap * csz, 8) as *mut EvConn
+        var i: usize = 0
+        while i < cap {
+            slots[i].fd = -1
+            slots[i].gen = 1
+            i += 1
+        }
+        let free_slots = pill_alloc_zeroed(cap * 8, 8) as *mut usize
+        st[0].poller = poller
+        st[0].slots = slots
+        st[0].slots_len = 0
+        st[0].slots_cap = cap
+        st[0].free_slots = free_slots
+        st[0].free_len = 0
+        st[0].free_cap = cap
+        st[0].cfg = cfg
+        st[0].max_in_bytes = cfg.max_header_bytes + cfg.max_body_bytes + 4096
+        let sp = (&stop_f) as *u64
+        let rp = (&req_c) as *u64
+        let ap = (&active_c) as *u64
+        st[0].stop_ptr = sp[0] as *mut i64
+        st[0].req_c = rp[0] as *mut i64
+        st[0].active_c = ap[0] as *mut i64
+    }
+}
+
+fn ev_conn_token(idx: usize, gen: u32) -> u64 {
+    return (u64(gen) << 32) | u64(idx + 1)
+}
+
+fn ev_worker_alloc_slot(st: *mut EvWorker) -> usize {
+    unsafe {
+        if st[0].free_len > 0 {
+            st[0].free_len -= 1
+            return st[0].free_slots[st[0].free_len]
+        }
+        if st[0].slots_len >= st[0].slots_cap {
+            let ncap = st[0].slots_cap * 2
+            let csz = @size_of(EvConn)
+            let np = pill_alloc_zeroed(ncap * csz, 8) as *mut EvConn
+            var i: usize = 0
+            while i < st[0].slots_len {
+                np[i] = st[0].slots[i]
+                i += 1
+            }
+            while i < ncap {
+                np[i].fd = -1
+                np[i].gen = 1
+                i += 1
+            }
+            pill_alloc_free(st[0].slots as *mut u8, st[0].slots_cap * csz, 8)
+            st[0].slots = np
+            st[0].slots_cap = ncap
+        }
+        let idx = st[0].slots_len
+        st[0].slots_len += 1
+        return idx
+    }
+}
+
+fn ev_free_in_buf(c: *mut EvConn) {
+    unsafe {
+        if (c[0].in_ptr as usize) != 0 and c[0].in_cap > 0 {
+            pill_alloc_free(c[0].in_ptr, c[0].in_cap, 8)
+        }
+        c[0].in_ptr = 0 as *mut u8
+        c[0].in_len = 0
+        c[0].in_cap = 0
+    }
+}
+
+fn ev_free_out_buf(c: *mut EvConn) {
+    unsafe {
+        if (c[0].out_ptr as usize) != 0 and c[0].out_cap > 0 {
+            pill_alloc_free(c[0].out_ptr, c[0].out_cap, 8)
+        }
+        c[0].out_ptr = 0 as *mut u8
+        c[0].out_len = 0
+        c[0].out_off = 0
+        c[0].out_cap = 0
+    }
+}
+
+fn ev_push_free_slot(st: *mut EvWorker, idx: usize) {
+    unsafe {
+        if st[0].free_len >= st[0].free_cap {
+            let ncap = st[0].free_cap * 2
+            let np = pill_alloc_zeroed(ncap * 8, 8) as *mut usize
+            var i: usize = 0
+            while i < st[0].free_len {
+                np[i] = st[0].free_slots[i]
+                i += 1
+            }
+            pill_alloc_free(st[0].free_slots as *mut u8, st[0].free_cap * 8, 8)
+            st[0].free_slots = np
+            st[0].free_cap = ncap
+        }
+        st[0].free_slots[st[0].free_len] = idx
+        st[0].free_len += 1
+    }
+}
+
+fn ev_conn_close(st: *mut EvWorker, idx: usize, active_c: let SharedAtomicI64) {
+    unsafe {
+        let c = &st[0].slots[idx]
+        let fd = c[0].fd
+        if fd < 0 { return }
+        c[0].fd = -1
+        var ng = c[0].gen + 1
+        if ng == 0 { ng = 1 }
+        c[0].gen = ng
+        c[0].reqs_served = 0
+        c[0].last_active_ns = 0
+        c[0].flags = 0
+        ev_free_in_buf(c)
+        ev_free_out_buf(c)
+        st[0].poller[0].unwatch_fd(fd)
+        let _cl = tcp_close_fd(fd)
+        ev_push_free_slot(st, idx)
+        let _ac = active_c.fetch_add(-1, ORDER_RELAXED())
+    }
+}
+
+fn ev_worker_destroy(st: *mut EvWorker, active_c: let SharedAtomicI64) {
+    unsafe {
+        var i: usize = 0
+        while i < st[0].slots_len {
+            if st[0].slots[i].fd >= 0 {
+                ev_conn_close(st, i, active_c)
+            }
+            i += 1
+        }
+        if (st[0].slots as usize) != 0 and st[0].slots_cap > 0 {
+            pill_alloc_free(st[0].slots as *mut u8, st[0].slots_cap * @size_of(EvConn), 8)
+        }
+        if (st[0].free_slots as usize) != 0 and st[0].free_cap > 0 {
+            pill_alloc_free(st[0].free_slots as *mut u8, st[0].free_cap * 8, 8)
+        }
+        st[0].slots = 0 as *mut EvConn
+        st[0].free_slots = 0 as *mut usize
+    }
+}
+
+fn ev_conn_ensure_read_armed(st: *mut EvWorker, idx: usize, active_c: let SharedAtomicI64) -> bool {
+    unsafe {
+        let c = &st[0].slots[idx]
+        if c[0].fd < 0 { return false }
+        if (c[0].flags & (EV_FLAG_WRITING() | EV_FLAG_ARM_PENDING())) != 0 {
+            return true
+        }
+        let tok = ev_conn_token(idx, c[0].gen)
+        if not st[0].poller[0].rearm_read(c[0].fd, tok) {
+            ev_conn_close(st, idx, active_c)
+            return false
+        }
+        c[0].flags = c[0].flags | EV_FLAG_ARM_PENDING()
+        return true
+    }
+}
+
+fn ev_conn_append_in(st: *mut EvWorker, idx: usize, data: [u8]) -> bool {
+    if data.len == 0 { return true }
+    unsafe {
+        let c = &st[0].slots[idx]
+        let need = c[0].in_len + data.len
+        if need > st[0].max_in_bytes {
+            return false
+        }
+        if need > c[0].in_cap {
+            var ncap = c[0].in_cap
+            if ncap < 1024 { ncap = 1024 }
+            while ncap < need { ncap = ncap * 2 }
+            if ncap > st[0].max_in_bytes { ncap = st[0].max_in_bytes }
+            let np = pill_alloc_zeroed(ncap, 8)
+            if (np as usize) == 0 { return false }
+            var k: usize = 0
+            while k < c[0].in_len {
+                np[k] = c[0].in_ptr[k]
+                k += 1
+            }
+            if (c[0].in_ptr as usize) != 0 and c[0].in_cap > 0 {
+                pill_alloc_free(c[0].in_ptr, c[0].in_cap, 8)
+            }
+            c[0].in_ptr = np
+            c[0].in_cap = ncap
+        }
+        let base = c[0].in_len
+        var i: usize = 0
+        while i < data.len {
+            c[0].in_ptr[base + i] = data[i]
+            i += 1
+        }
+        c[0].in_len = need
+        return true
+    }
+}
+
+fn ev_conn_consume_in(c: *mut EvConn, n: usize) {
+    unsafe {
+        if n == 0 { return }
+        if n >= c[0].in_len {
+            // Release heap input buffer as soon as buffered bytes reach 0 (zero idle memory).
+            ev_free_in_buf(c)
+            return
+        }
+        let rem = c[0].in_len - n
+        var i: usize = 0
+        while i < rem {
+            c[0].in_ptr[i] = c[0].in_ptr[n + i]
+            i += 1
+        }
+        c[0].in_len = rem
+    }
+}
+
+// Returns true if connection remains open, false if closed.
+fn ev_conn_send_bytes(
+    st: *mut EvWorker,
+    idx: usize,
+    data: [u8],
+    want_close: bool,
+    active_c: let SharedAtomicI64,
+) -> bool {
+    unsafe {
+        let c = &st[0].slots[idx]
+        let fd = c[0].fd
+        if fd < 0 { return false }
+        let w = tcp_try_write(fd, data.ptr, data.len)
+        if w == i64(data.len) {
+            if want_close {
+                ev_conn_close(st, idx, active_c)
+                return false
+            }
+            c[0].last_active_ns = os_monotonic_ns()
+            return true
+        }
+        if w < 0 and w != -2 {
+            ev_conn_close(st, idx, active_c)
+            return false
+        }
+        var sent: usize = 0
+        if w > 0 { sent = usize(w) }
+        let rem = data.len - sent
+        let buf = pill_alloc_zeroed(rem, 8)
+        if (buf as usize) == 0 {
+            ev_conn_close(st, idx, active_c)
+            return false
+        }
+        var i: usize = 0
+        while i < rem {
+            buf[i] = data[sent + i]
+            i += 1
+        }
+        c[0].out_ptr = buf
+        c[0].out_len = rem
+        c[0].out_off = 0
+        c[0].out_cap = rem
+        var nf = c[0].flags | EV_FLAG_WRITING()
+        if want_close { nf = nf | EV_FLAG_WANT_CLOSE() }
+        c[0].flags = nf
+        c[0].last_active_ns = os_monotonic_ns()
+        let tok = ev_conn_token(idx, c[0].gen)
+        if not st[0].poller[0].want_write(fd, tok, buf, rem) {
+            ev_conn_close(st, idx, active_c)
+            return false
+        }
+        return true
+    }
+}
+
+fn ev_conn_send_err_and_close(
+    st: *mut EvWorker,
+    idx: usize,
+    code: i32,
+    active_c: let SharedAtomicI64,
+) {
+    var msg: [u8] = "bad request\n"
+    var reason: [u8] = "Bad Request"
+    if code == 431 {
+        reason = "Request Header Fields Too Large"
+        msg = "headers too large\n"
+    } else if code == 413 {
+        reason = "Payload Too Large"
+        msg = "payload too large\n"
+    }
+    let bytes = http_format_response_ex(code, reason, "text/plain", msg, false, false)
+    let _alive = ev_conn_send_bytes(st, idx, bytes.as_slice(), true, active_c)
+}
+
+// Processes as many complete HTTP/1.1 requests as exist in `data`.
+// Writes unconsumed tail offset into `out_off`. Returns true if conn still open & NOT writing.
+fn ev_conn_process_slice(
+    st: *mut EvWorker,
+    idx: usize,
+    data: [u8],
+    out_off: inout usize,
+    stop_f: let SharedAtomicI64,
+    req_c: let SharedAtomicI64,
+    active_c: let SharedAtomicI64,
+    handler: fn(let HttpRequestOwned) -> HttpResponseOwned / sync,
+) -> bool {
+    out_off = 0
+    let cfg = unsafe { st[0].cfg }
+    while out_off < data.len {
+        var consumed: usize = 0
+        let req = http_try_parse_request_buf(
+            data[out_off..data.len],
+            cfg.max_header_bytes,
+            cfg.max_body_bytes,
+            cfg.max_headers,
+            inout consumed,
+        )
+        if req.ok {
+            out_off += consumed
+            let _rc = req_c.fetch_add(1, ORDER_RELAXED())
+            unsafe {
+                st[0].slots[idx].reqs_served += 1
+                st[0].slots[idx].last_active_ns = os_monotonic_ns()
+            }
+            let served = unsafe { usize(st[0].slots[idx].reqs_served) }
+            var want_close = (not req.keep_alive) or stop_f.load(ORDER_ACQUIRE()) != 0
+            if served >= cfg.max_requests_per_conn {
+                want_close = true
+            }
+            let resp = handler(req)
+            let raw_resp = http_format_response_ex(
+                resp.status,
+                resp.reason.as_bytes(),
+                resp.content_type.as_bytes(),
+                resp.body.as_slice(),
+                not want_close,
+                resp.chunked,
+            )
+            let alive = ev_conn_send_bytes(st, idx, raw_resp.as_slice(), want_close, active_c)
+            if not alive {
+                return false
+            }
+            if unsafe { (st[0].slots[idx].flags & EV_FLAG_WRITING()) != 0 } {
+                return false
+            }
+        } else if req.status_err == 1 {
+            return true
+        } else {
+            ev_conn_send_err_and_close(st, idx, req.status_err, active_c)
+            return false
+        }
+    }
+    return true
+}
+
+fn ev_conn_drain_in_buf(
+    st: *mut EvWorker,
+    idx: usize,
+    stop_f: let SharedAtomicI64,
+    req_c: let SharedAtomicI64,
+    active_c: let SharedAtomicI64,
+    handler: fn(let HttpRequestOwned) -> HttpResponseOwned / sync,
+) -> bool {
+    let cur_len = unsafe { st[0].slots[idx].in_len }
+    if cur_len == 0 { return true }
+    let sl = unsafe { make_slice(st[0].slots[idx].in_ptr, cur_len) }
+    var off: usize = 0
+    let cont = ev_conn_process_slice(st, idx, sl, inout off, stop_f, req_c, active_c, handler)
+    unsafe {
+        if st[0].slots[idx].fd < 0 { return false }
+        ev_conn_consume_in(&st[0].slots[idx], off)
+    }
+    return cont
+}
+
+fn ev_conn_on_read(
+    st: *mut EvWorker,
+    idx: usize,
+    scratch: *mut u8,
+    stop_f: let SharedAtomicI64,
+    req_c: let SharedAtomicI64,
+    active_c: let SharedAtomicI64,
+    handler: fn(let HttpRequestOwned) -> HttpResponseOwned / sync,
+) {
+    unsafe {
+        let c = &st[0].slots[idx]
+        if c[0].fd < 0 { return }
+        c[0].flags = c[0].flags & (0xFFFFFFFF - EV_FLAG_ARM_PENDING())
+        if (c[0].flags & EV_FLAG_WRITING()) != 0 {
+            return
+        }
+        while true {
+            let fd = c[0].fd
+            if fd < 0 { return }
+            let n = tcp_try_read(fd, scratch, 8192)
+            if n == 0 or n == -1 {
+                ev_conn_close(st, idx, active_c)
+                return
+            }
+            if n == -2 {
+                let _ok = ev_conn_ensure_read_armed(st, idx, active_c)
+                return
+            }
+            let nu = usize(n)
+            c[0].last_active_ns = os_monotonic_ns()
+            if c[0].in_len == 0 {
+                // Zero-alloc fast path: parse and reply directly from worker-local scratch buffer.
+                let sl = make_slice(scratch, nu)
+                var off: usize = 0
+                let cont = ev_conn_process_slice(st, idx, sl, inout off, stop_f, req_c, active_c, handler)
+                if c[0].fd < 0 { return }
+                if off < nu {
+                    if not ev_conn_append_in(st, idx, sl[off..nu]) {
+                        ev_conn_send_err_and_close(st, idx, 431, active_c)
+                        return
+                    }
+                }
+                if not cont {
+                    return
+                }
+            } else {
+                let sl = make_slice(scratch, nu)
+                if not ev_conn_append_in(st, idx, sl) {
+                    ev_conn_send_err_and_close(st, idx, 431, active_c)
+                    return
+                }
+                let cont = ev_conn_drain_in_buf(st, idx, stop_f, req_c, active_c, handler)
+                if not cont or c[0].fd < 0 {
+                    return
+                }
+            }
+        }
+    }
+}
+
+fn ev_conn_on_write(
+    st: *mut EvWorker,
+    idx: usize,
+    bytes_done: i64,
+    scratch: *mut u8,
+    stop_f: let SharedAtomicI64,
+    req_c: let SharedAtomicI64,
+    active_c: let SharedAtomicI64,
+    handler: fn(let HttpRequestOwned) -> HttpResponseOwned / sync,
+) {
+    unsafe {
+        let c = &st[0].slots[idx]
+        let fd = c[0].fd
+        if fd < 0 or (c[0].flags & EV_FLAG_WRITING()) == 0 { return }
+        if bytes_done > 0 {
+            // Windows IOCP WSASend completion reports transferred bytes directly.
+            c[0].out_off += usize(bytes_done)
+            if c[0].out_off < c[0].out_len {
+                let rem = c[0].out_len - c[0].out_off
+                let ptr = ((c[0].out_ptr as usize) + c[0].out_off) as *u8
+                let tok = ev_conn_token(idx, c[0].gen)
+                if not st[0].poller[0].want_write(fd, tok, ptr, rem) {
+                    ev_conn_close(st, idx, active_c)
+                }
+                return
+            }
+        } else {
+            // Linux EPOLLOUT readiness: push remaining bytes with tcp_try_write.
+            let rem = c[0].out_len - c[0].out_off
+            let ptr = ((c[0].out_ptr as usize) + c[0].out_off) as *u8
+            let w = tcp_try_write(fd, ptr, rem)
+            if w == -2 { return }
+            if w <= 0 {
+                ev_conn_close(st, idx, active_c)
+                return
+            }
+            c[0].out_off += usize(w)
+            if c[0].out_off < c[0].out_len { return }
+        }
+        ev_free_out_buf(c)
+        let want_close = (c[0].flags & EV_FLAG_WANT_CLOSE()) != 0
+        c[0].flags = c[0].flags & (0xFFFFFFFF - (EV_FLAG_WRITING() | EV_FLAG_WANT_CLOSE()))
+        let tok = ev_conn_token(idx, c[0].gen)
+        st[0].poller[0].clear_write(fd, tok)
+        if want_close {
+            ev_conn_close(st, idx, active_c)
+            return
+        }
+        c[0].last_active_ns = os_monotonic_ns()
+        if c[0].in_len > 0 {
+            let cont = ev_conn_drain_in_buf(st, idx, stop_f, req_c, active_c, handler)
+            if not cont or c[0].fd < 0 { return }
+        }
+        ev_conn_on_read(st, idx, scratch, stop_f, req_c, active_c, handler)
+    }
+}
+
+fn ev_conn_lookup(st: *mut EvWorker, token: u64) -> isize {
+    if token == 0 { return -1 }
+    let idx_u = usize((token & 0xFFFFFFFF) - 1)
+    let gen = u32(token >> 32)
+    unsafe {
+        if idx_u >= st[0].slots_len { return -1 }
+        if st[0].slots[idx_u].fd < 0 { return -1 }
+        if st[0].slots[idx_u].gen != gen { return -1 }
+        return isize(idx_u)
+    }
+}
+
+fn ev_drain_new_fds(
+    st: *mut EvWorker,
+    q: *mut EvFdQueue,
+    active_c: let SharedAtomicI64,
+) {
+    var fd: i64 = -1
+    while ev_q_pop(q, inout fd) {
+        unsafe {
+            let idx = ev_worker_alloc_slot(st)
+            let c = &st[0].slots[idx]
+            c[0].fd = fd
+            c[0].reqs_served = 0
+            c[0].last_active_ns = os_monotonic_ns()
+            c[0].flags = EV_FLAG_ARM_PENDING()
+            c[0].in_ptr = 0 as *mut u8
+            c[0].in_len = 0
+            c[0].in_cap = 0
+            c[0].out_ptr = 0 as *mut u8
+            c[0].out_len = 0
+            c[0].out_off = 0
+            c[0].out_cap = 0
+            let tok = ev_conn_token(idx, c[0].gen)
+            if not st[0].poller[0].watch_fd(fd, tok) {
+                ev_conn_close(st, idx, active_c)
+            }
+        }
+    }
+}
+
+fn ev_sweep_timeouts(st: *mut EvWorker, now_ns: u64, active_c: let SharedAtomicI64) {
+    let read_tmo_ns = unsafe { st[0].cfg.read_timeout_ms * 1000000 }
+    let ka_tmo_ns = unsafe { st[0].cfg.keepalive_timeout_ms * 1000000 }
+    unsafe {
+        var i: usize = 0
+        while i < st[0].slots_len {
+            if st[0].slots[i].fd >= 0 {
+                let age = now_ns - st[0].slots[i].last_active_ns
+                var limit = ka_tmo_ns
+                if st[0].slots[i].in_len > 0 or st[0].slots[i].reqs_served == 0 {
+                    limit = read_tmo_ns
+                }
+                if age >= limit {
+                    ev_conn_close(st, i, active_c)
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+fn ev_worker_loop(
+    wi: usize,
+    shared: let EvSharedPtrs,
+    ready_cnt: let SharedAtomicI64,
+    acceptor_done: let SharedAtomicI64,
+    cfg: HttpServerConfig,
+    stop_f: let SharedAtomicI64,
+    req_c: let SharedAtomicI64,
+    active_c: let SharedAtomicI64,
+    handler: fn(let HttpRequestOwned) -> HttpResponseOwned / sync,
+) {
+    var poller = Poller.new()
+    var st = unsafe { EvWorker {
+        poller: 0 as *mut Poller,
+        slots: 0 as *mut EvConn,
+        slots_len: 0,
+        slots_cap: 0,
+        free_slots: 0 as *mut usize,
+        free_len: 0,
+        free_cap: 0,
+        cfg: cfg,
+        max_in_bytes: 0,
+        active_c: 0 as *mut i64,
+        req_c: 0 as *mut i64,
+        stop_ptr: 0 as *mut i64,
+    } }
+    let q_ptr = unsafe { &((shared.queues_raw as *mut EvFdQueue)[wi]) }
+    unsafe {
+        ev_worker_init(&st, &poller, cfg, stop_f, req_c, active_c)
+        let wslots = shared.wake_ptrs_raw as *mut u64
+        wslots[wi] = u64((&poller) as usize)
+    }
+    let _r = ready_cnt.fetch_add(1, ORDER_RELEASE())
+
+    var events: [NetEvent; 128] = [NetEvent { kind: 0, err: 0, token: 0, bytes: 0 }; 128]
+    var scratch: [u8; 8192] = [0; 8192]
+    var last_sweep_ns = os_monotonic_ns()
+    while true {
+        ev_drain_new_fds(unsafe { &st }, q_ptr, active_c)
+        let stop_now = stop_f.load(ORDER_ACQUIRE()) != 0
+        if stop_now and acceptor_done.load(ORDER_ACQUIRE()) != 0 {
+            ev_drain_new_fds(unsafe { &st }, q_ptr, active_c)
+            break
+        }
+        let n = poller.wait_ready_batch(25, unsafe { (&events[0]) as *mut NetEvent }, 128)
+        var ei: usize = 0
+        while ei < n {
+            let ev = events[ei]
+            if ev.kind == POLL_WAKE() {
+                ev_drain_new_fds(unsafe { &st }, q_ptr, active_c)
+            } else {
+                let idx_s = ev_conn_lookup(unsafe { &st }, ev.token)
+                if idx_s >= 0 {
+                    let idx = usize(idx_s)
+                    if ev.kind == POLL_ERR() {
+                        ev_conn_close(unsafe { &st }, idx, active_c)
+                    } else if ev.kind == POLL_READ() {
+                        ev_conn_on_read(unsafe { &st }, idx, unsafe { (&scratch[0]) as *mut u8 }, stop_f, req_c, active_c, handler)
+                    } else if ev.kind == POLL_WRITE() {
+                        ev_conn_on_write(unsafe { &st }, idx, ev.bytes, unsafe { (&scratch[0]) as *mut u8 }, stop_f, req_c, active_c, handler)
+                    }
+                }
+            }
+            ei += 1
+        }
+        let now = os_monotonic_ns()
+        if now - last_sweep_ns >= 250000000 {
+            ev_sweep_timeouts(unsafe { &st }, now, active_c)
+            last_sweep_ns = now
+        }
+    }
+    ev_worker_destroy(unsafe { &st }, active_c)
+}
+
+fn ev_wake_worker(wake_ptrs_raw: *mut u8, wi: usize) {
+    unsafe {
+        let wslots = wake_ptrs_raw as *mut u64
+        let p = wslots[wi] as *mut Poller
+        if (p as usize) != 0 {
+            p[0].wake()
+        }
+    }
+}
+
 impl HttpServer {
     pub fn bind_loopback(port: u16, cfg: HttpServerConfig) -> HttpServer {
         var bp = port
         var fd: i64 = -1
         if port == 0 {
-            fd = tcp_listen_ipv4_ephemeral(net_ipv4(127, 0, 0, 1), 128, inout bp)
+            fd = tcp_listen_ipv4_ephemeral(net_ipv4(127, 0, 0, 1), 4096, inout bp)
         } else {
-            fd = i64(tcp_listen_ipv4(net_ipv4(127, 0, 0, 1), port, 128))
+            fd = i64(tcp_listen_ipv4(net_ipv4(127, 0, 0, 1), port, 4096))
         }
         return Self {
             listen_fd: fd,
@@ -127,12 +896,13 @@ impl HttpServer {
             stop_flag: SharedAtomicI64.new(0),
             conn_count: SharedAtomicI64.new(0),
             req_count: SharedAtomicI64.new(0),
+            active_conns: SharedAtomicI64.new(0),
         }
     }
 
     pub fn bind_loopback_v6(port: u16, cfg: HttpServerConfig) -> HttpServer {
         var bp = port
-        let fd = tcp_listen_ipv6(net_ipv6_loopback(), port, 128, inout bp)
+        let fd = tcp_listen_ipv6(net_ipv6_loopback(), port, 4096, inout bp)
         return Self {
             listen_fd: fd,
             bound_port: bp,
@@ -140,6 +910,7 @@ impl HttpServer {
             stop_flag: SharedAtomicI64.new(0),
             conn_count: SharedAtomicI64.new(0),
             req_count: SharedAtomicI64.new(0),
+            active_conns: SharedAtomicI64.new(0),
         }
     }
 
@@ -151,6 +922,7 @@ impl HttpServer {
             stop_flag: self.stop_flag.share(),
             conn_count: self.conn_count.share(),
             req_count: self.req_count.share(),
+            active_conns: self.active_conns.share(),
         }
     }
 
@@ -170,6 +942,10 @@ impl HttpServer {
         return self.req_count.load(ORDER_ACQUIRE())
     }
 
+    pub fn active_connections(self) -> i64 {
+        return self.active_conns.load(ORDER_ACQUIRE())
+    }
+
     pub fn request_shutdown(self) {
         self.stop_flag.store(1, ORDER_RELEASE())
     }
@@ -183,6 +959,7 @@ impl HttpServer {
         let stop_f = self.stop_flag.share()
         let conn_c = self.conn_count.share()
         let req_c = self.req_count.share()
+        let active_c = self.active_conns.share()
 
         let _nb = tcp_set_nonblocking(lfd, true)
         // Fixed worker pool using scoped threads guarantees every in-flight connection drains before serve() returns.
@@ -197,14 +974,111 @@ impl HttpServer {
                             if stop_f.load(ORDER_ACQUIRE()) != 0 { break }
                             continue
                         }
+                        let _nd = tcp_set_nodelay(cfd, true)
                         let _nb_c = tcp_set_nonblocking(cfd, false)
                         let _cc = conn_c.fetch_add(1, ORDER_RELAXED())
+                        let _ac = active_c.fetch_add(1, ORDER_RELAXED())
                         srv_serve_conn(cfd, cfg, stop_f, req_c, handler)
+                        let _ad = active_c.fetch_add(-1, ORDER_RELAXED())
                     }
                 })
                 wi += 1
             }
         })
+        let _lc = tcp_close_fd(lfd)
+    }
+
+    // Poller-driven event-loop HTTP/1.1 server (epoll on Linux, IOCP on Windows).
+    pub fn serve_event_loop(self, handler: fn(let HttpRequestOwned) -> HttpResponseOwned / sync) {
+        if self.listen_fd < 0 { return }
+        let lfd = self.listen_fd
+        let cfg = self.cfg
+        var nw = cfg.workers
+        if nw == 0 { nw = 1 }
+        let stop_f = self.stop_flag.share()
+        let conn_c = self.conn_count.share()
+        let req_c = self.req_count.share()
+        let active_c = self.active_conns.share()
+
+        let qsz = @size_of(EvFdQueue)
+        let queues_raw = unsafe { pill_alloc_zeroed(nw * qsz, 8) }
+        let wake_ptrs_raw = unsafe { pill_alloc_zeroed(nw * 8, 8) }
+        unsafe {
+            let qs = queues_raw as *mut EvFdQueue
+            var qi: usize = 0
+            while qi < nw {
+                ev_q_init(&qs[qi])
+                qi += 1
+            }
+        }
+        let shared = EvSharedPtrs { queues_raw: queues_raw, wake_ptrs_raw: wake_ptrs_raw }
+        let ready_cnt = SharedAtomicI64.new(0)
+        let acceptor_done = SharedAtomicI64.new(0)
+        let next_w = SharedAtomicI64.new(0)
+
+        let _nb = tcp_set_nonblocking(lfd, true)
+        scope(|s: sink Scope| {
+            var wi: usize = 0
+            while wi < nw {
+                // Capture unique worker index safely through SharedAtomicI64 ticket.
+                s.spawn(|| {
+                    let my_id = usize(next_w.fetch_add(1, ORDER_RELAXED()))
+                    ev_worker_loop(my_id, shared, ready_cnt, acceptor_done, cfg, stop_f, req_c, active_c, handler)
+                })
+                wi += 1
+            }
+
+            // Wait until every worker publishes its Poller pointer before accepting/waking.
+            while ready_cnt.load(ORDER_ACQUIRE()) < i64(nw) {
+                spin_hint()
+            }
+
+            var rr: usize = 0
+            while stop_f.load(ORDER_ACQUIRE()) == 0 {
+                var cfd = tcp_accept_timeout_ms(lfd, 25)
+                if cfd == -2 { continue }
+                if cfd < 0 {
+                    if stop_f.load(ORDER_ACQUIRE()) != 0 { break }
+                    continue
+                }
+                while cfd >= 0 {
+                    let _nd = tcp_set_nodelay(cfd, true)
+                    let _nb_c = tcp_set_nonblocking(cfd, true)
+                    let _cc = conn_c.fetch_add(1, ORDER_RELAXED())
+                    let _ac = active_c.fetch_add(1, ORDER_RELAXED())
+                    let widx = rr % nw
+                    rr += 1
+                    unsafe {
+                        let qs = shared.queues_raw as *mut EvFdQueue
+                        ev_q_push(&qs[widx], cfd)
+                    }
+                    ev_wake_worker(shared.wake_ptrs_raw, widx)
+                    cfd = tcp_try_accept(lfd)
+                }
+            }
+            acceptor_done.store(1, ORDER_RELEASE())
+            var wake_i: usize = 0
+            while wake_i < nw {
+                ev_wake_worker(shared.wake_ptrs_raw, wake_i)
+                wake_i += 1
+            }
+        })
+
+        unsafe {
+            let qs = queues_raw as *mut EvFdQueue
+            var qi: usize = 0
+            while qi < nw {
+                var leftover_fd: i64 = -1
+                while ev_q_pop(&qs[qi], inout leftover_fd) {
+                    let _cl = tcp_close_fd(leftover_fd)
+                    let _ad = active_c.fetch_add(-1, ORDER_RELAXED())
+                }
+                ev_q_destroy(&qs[qi])
+                qi += 1
+            }
+            pill_alloc_free(queues_raw, nw * qsz, 8)
+            pill_alloc_free(wake_ptrs_raw, nw * 8, 8)
+        }
         let _lc = tcp_close_fd(lfd)
     }
 }

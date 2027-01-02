@@ -1,0 +1,282 @@
+// stdlib/db/pool.pill — Fixed-capacity SwissTable-indexed CLOCK buffer pool with RAII PageGuard
+
+import std.core.alloc { * }
+import std.core.os { os_panic }
+import std.ds.swisstable { * }
+import std.io.block { * }
+import std.db.format { * }
+
+pub struct BufferPool {
+    priv frames: *mut u8,
+    priv page_ids: *mut u64,
+    priv pins: *mut u32,
+    priv dirty: *mut u8,
+    priv ref_bits: *mut u8,
+    priv valid: *mut u8,
+    pub table: SwissTable,
+    pub cap: u32,
+    priv clock_hand: u32,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+pub struct PageGuard {
+    pub pins: *mut u32,
+    pub frame_id: u32,
+    pub active: bool,
+}
+
+pub pea fn guard_empty() -> PageGuard {
+    return PageGuard { pins: unsafe { 0 as *mut u32 }, frame_id: 0, active: false }
+}
+
+pub pea fn guard_unpin(g: inout PageGuard) {
+    if g.active and (g.pins as usize) != 0 {
+        unsafe {
+            if g.pins[usize(g.frame_id)] > 0 {
+                g.pins[usize(g.frame_id)] -= 1
+            }
+        }
+        g.active = false
+    }
+}
+
+impl Drop for PageGuard {
+    fn drop(sink self) {
+        if self.active and (self.pins as usize) != 0 {
+            unsafe {
+                if self.pins[usize(self.frame_id)] > 0 {
+                    self.pins[usize(self.frame_id)] -= 1
+                }
+            }
+        }
+    }
+}
+
+pub fn pool_new(cap: u32) -> BufferPool {
+    var n = cap
+    if n < 8 { n = 8 }
+    let nu = usize(n)
+    unsafe {
+        let frames = pill_alloc_zeroed(nu * usize(PAGE_SIZE), 4096)
+        if (frames as usize) == 0 {
+            os_panic("panic: BufferPool out of memory (frames)\n")
+        }
+        let page_ids = pill_alloc_zeroed(nu * 8, 8) as *mut u64
+        let pins = pill_alloc_zeroed(nu * 4, 4) as *mut u32
+        let dirty = pill_alloc_zeroed(nu, 1)
+        let ref_bits = pill_alloc_zeroed(nu, 1)
+        let valid = pill_alloc_zeroed(nu, 1)
+        if (page_ids as usize) == 0 or (pins as usize) == 0 or (dirty as usize) == 0 or (ref_bits as usize) == 0 or (valid as usize) == 0 {
+            os_panic("panic: BufferPool out of memory (metadata)\n")
+        }
+        let tbl = swiss_init(u64(n) * 2)
+        return BufferPool {
+            frames: frames,
+            page_ids: page_ids,
+            pins: pins,
+            dirty: dirty,
+            ref_bits: ref_bits,
+            valid: valid,
+            table: tbl,
+            cap: n,
+            clock_hand: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+}
+
+pub pea fn pool_frame_ptr(p: let BufferPool, frame_id: u32) -> *mut PageBuf {
+    unsafe {
+        return ((p.frames as usize) + usize(frame_id) * usize(PAGE_SIZE)) as *mut PageBuf
+    }
+}
+
+pub pea fn pool_mark_dirty(p: inout BufferPool, frame_id: u32) {
+    if frame_id < p.cap {
+        unsafe { p.dirty[usize(frame_id)] = 1 }
+    }
+}
+
+pub pea fn pool_try_pin_cached(p: inout BufferPool, page_id: u64, out_guard: inout PageGuard) -> bool {
+    guard_unpin(inout out_guard)
+    var fid_u: u64 = 0
+    if not swiss_get(p.table, page_id, inout fid_u) {
+        return false
+    }
+    let fid = u32(fid_u)
+    unsafe {
+        p.pins[usize(fid)] += 1
+        p.ref_bits[usize(fid)] = 1
+        p.hits += 1
+        out_guard.pins = p.pins
+        out_guard.frame_id = fid
+        out_guard.active = true
+    }
+    return true
+}
+
+fn pool_evict_one(p: inout BufferPool, dev: u64, out_frame: inout u32) -> IoError / BlockDevice {
+    let cap = p.cap
+    let max_scan = cap * 2 + 1
+    var scanned: u32 = 0
+    unsafe {
+        while scanned < max_scan {
+            let f = p.clock_hand
+            p.clock_hand = f + 1
+            if p.clock_hand >= cap { p.clock_hand = 0 }
+            let fu = usize(f)
+            if p.valid[fu] == 0 {
+                out_frame = f
+                return IoError.Ok
+            }
+            if p.pins[fu] == 0 {
+                if p.ref_bits[fu] != 0 {
+                    p.ref_bits[fu] = 0
+                } else {
+                    let old_pid = p.page_ids[fu]
+                    if p.dirty[fu] != 0 {
+                        var fp = pool_frame_ptr(p, f)
+                        page_stamp_checksum(inout fp[0])
+                        let werr = BlockDevice.write_page(dev, old_pid, fp[0])
+                        if not io_is_ok(werr) {
+                            return werr
+                        }
+                        p.dirty[fu] = 0
+                    }
+                    let _d = swiss_delete(inout p.table, old_pid)
+                    p.valid[fu] = 0
+                    p.evictions += 1
+                    out_frame = f
+                    return IoError.Ok
+                }
+            }
+            scanned += 1
+        }
+    }
+    return IoError.NoSpace
+}
+
+pub fn pool_fetch_page(
+    p: inout BufferPool,
+    dev: u64,
+    page_id: u64,
+    verify_crc: bool,
+    out_guard: inout PageGuard,
+) -> IoError / BlockDevice {
+    if pool_try_pin_cached(inout p, page_id, inout out_guard) {
+        return IoError.Ok
+    }
+    p.misses += 1
+    var fid: u32 = 0
+    let eerr = pool_evict_one(inout p, dev, inout fid)
+    if not io_is_ok(eerr) {
+        return eerr
+    }
+    unsafe {
+        var fp = pool_frame_ptr(p, fid)
+        let rerr = BlockDevice.read_page(dev, page_id, inout fp[0])
+        if not io_is_ok(rerr) {
+            return rerr
+        }
+        if verify_crc and not page_verify_checksum(fp[0], page_id) {
+            return IoError.Corrupt
+        }
+        let fu = usize(fid)
+        p.page_ids[fu] = page_id
+        p.valid[fu] = 1
+        p.dirty[fu] = 0
+        p.ref_bits[fu] = 1
+        p.pins[fu] = 1
+        let _i = swiss_put(inout p.table, page_id, u64(fid))
+        out_guard.pins = p.pins
+        out_guard.frame_id = fid
+        out_guard.active = true
+    }
+    return IoError.Ok
+}
+
+pub fn pool_new_page(
+    p: inout BufferPool,
+    dev: u64,
+    page_id: u64,
+    out_guard: inout PageGuard,
+) -> IoError / BlockDevice {
+    guard_unpin(inout out_guard)
+    var fid_u: u64 = 0
+    if swiss_get(p.table, page_id, inout fid_u) {
+        let fid = u32(fid_u)
+        unsafe {
+            var fp = pool_frame_ptr(p, fid)
+            page_buf_clear(inout fp[0])
+            let fu = usize(fid)
+            p.dirty[fu] = 1
+            p.ref_bits[fu] = 1
+            p.pins[fu] += 1
+            out_guard.pins = p.pins
+            out_guard.frame_id = fid
+            out_guard.active = true
+        }
+        return IoError.Ok
+    }
+    var fid: u32 = 0
+    let eerr = pool_evict_one(inout p, dev, inout fid)
+    if not io_is_ok(eerr) {
+        return eerr
+    }
+    unsafe {
+        var fp = pool_frame_ptr(p, fid)
+        page_buf_clear(inout fp[0])
+        let fu = usize(fid)
+        p.page_ids[fu] = page_id
+        p.valid[fu] = 1
+        p.dirty[fu] = 1
+        p.ref_bits[fu] = 1
+        p.pins[fu] = 1
+        let _i = swiss_put(inout p.table, page_id, u64(fid))
+        out_guard.pins = p.pins
+        out_guard.frame_id = fid
+        out_guard.active = true
+    }
+    return IoError.Ok
+}
+
+pub fn pool_flush_all_dirty(p: inout BufferPool, dev: u64) -> IoError / BlockDevice {
+    var f: u32 = 0
+    unsafe {
+        while f < p.cap {
+            let fu = usize(f)
+            if p.valid[fu] != 0 and p.dirty[fu] != 0 {
+                var fp = pool_frame_ptr(p, f)
+                page_stamp_checksum(inout fp[0])
+                let pid = p.page_ids[fu]
+                let err = BlockDevice.write_page(dev, pid, fp[0])
+                if not io_is_ok(err) {
+                    return err
+                }
+                p.dirty[fu] = 0
+            }
+            f += 1
+        }
+    }
+    return IoError.Ok
+}
+
+impl Drop for BufferPool {
+    fn drop(sink self) {
+        let nu = usize(self.cap)
+        if nu > 0 {
+            unsafe {
+                if (self.frames as usize) != 0 { pill_alloc_free(self.frames, nu * usize(PAGE_SIZE), 4096) }
+                if (self.page_ids as usize) != 0 { pill_alloc_free(self.page_ids as *mut u8, nu * 8, 8) }
+                if (self.pins as usize) != 0 { pill_alloc_free(self.pins as *mut u8, nu * 4, 4) }
+                if (self.dirty as usize) != 0 { pill_alloc_free(self.dirty, nu, 1) }
+                if (self.ref_bits as usize) != 0 { pill_alloc_free(self.ref_bits, nu, 1) }
+                if (self.valid as usize) != 0 { pill_alloc_free(self.valid, nu, 1) }
+            }
+        }
+    }
+}

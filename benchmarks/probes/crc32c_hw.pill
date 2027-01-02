@@ -1,0 +1,38 @@
+// benchmarks/probes/crc32c_hw.pill: Hardware SSE4.2 CRC32C checksum (24 x 1 MiB)
+import std.crypto.crc32c { * }
+
+extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8
+
+fn crc32c_buf(buf: *u8, n: usize, seed: u32) -> u32 {
+    unsafe {
+        var acc = seed ^ 0xFFFFFFFF
+        var i: usize = 0
+        while i + 8 <= n {
+            let chunk = (((buf as usize) + i) as *u64)[0]
+            acc = crc32c_u64(acc, chunk)
+            i += 8
+        }
+        while i < n {
+            acc = crc32c_u8(acc, buf[i])
+            i += 1
+        }
+        return crc32c_finish(acc)
+    }
+}
+
+fn main() -> i32 {
+    unsafe {
+        let n: usize = 1048576
+        let buf = mmap(0, u64(n), 3, 34, -1, 0)
+        var j: usize = 0
+        while j < n { buf[j] = u8((j * 131 + 17) & 255); j += 1 }
+
+        var crc: u32 = crc32c_finish(crc32c_init())
+        var r: i64 = 0
+        while r < 24 {
+            crc = crc32c_buf(buf as *u8, n, crc)
+            r += 1
+        }
+        return i32(crc % 251)
+    }
+}

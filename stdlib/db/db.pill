@@ -1,0 +1,334 @@
+// stdlib/db/db.pill — Crash-safe embedded key-value storage engine (pilldb)
+// Single-writer CoW B+Tree + CRC32C WAL + dual ping-pong Superblock + SwissTable CLOCK BufferPool.
+
+import std.io.block { * }
+import std.db.format { * }
+import std.db.wal { * }
+import std.db.pool { * }
+import std.db.btree { * }
+import std.db.scan { * }
+
+pub struct PillDB {
+    pub ok: bool,
+    pub dev: u64,
+    pub sb: Superblock,
+    pub wal: WalWriter,
+    pub pool: BufferPool,
+    pub alloc: PageAllocator,
+    pub wal_replayed: u64,
+    pub auto_checkpoint: bool,
+}
+
+fn db_invalid() -> PillDB {
+    return PillDB {
+        ok: false,
+        dev: 0,
+        sb: sb_zero(),
+        wal: wal_init(1, 1),
+        pool: pool_new(8),
+        alloc: page_alloc_new(DATA_START_PAGE + 1),
+        wal_replayed: 0,
+        auto_checkpoint: true,
+    }
+}
+
+pub fn db_open(dev: u64, pool_frames: u32) -> PillDB / BlockDevice {
+    var sb0 = sb_zero()
+    var sb1 = sb_zero()
+    var pg = page_buf_zero()
+    let e0 = BlockDevice.read_page(dev, 0, inout pg)
+    let v0 = io_is_ok(e0) and sb_from_page(pg, inout sb0)
+    let e1 = BlockDevice.read_page(dev, 1, inout pg)
+    let v1 = io_is_ok(e1) and sb_from_page(pg, inout sb1)
+
+    var chosen = sb_zero()
+    var have_sb = false
+    if v0 and v1 {
+        if sb1.generation >= sb0.generation { chosen = sb1 } else { chosen = sb0 }
+        have_sb = true
+    } else if v0 {
+        chosen = sb0
+        have_sb = true
+    } else if v1 {
+        chosen = sb1
+        have_sb = true
+    }
+
+    if not have_sb {
+        let np = BlockDevice.num_pages(dev)
+        if np > 0 {
+            // Corrupt/unrecognized non-empty device: refuse to silently overwrite.
+            return db_invalid()
+        }
+        // Initialize brand-new empty database with root leaf page 258 and ping-pong superblocks.
+        var root_pg = page_buf_zero()
+        page_init_leaf(inout root_pg, DATA_START_PAGE, 0)
+        page_stamp_checksum(inout root_pg)
+        if not io_is_ok(BlockDevice.write_page(dev, DATA_START_PAGE, root_pg)) {
+            return db_invalid()
+        }
+        if not io_is_ok(BlockDevice.sync(dev)) {
+            return db_invalid()
+        }
+        var s = sb_zero()
+        s.generation = 1
+        s.root_page_id = DATA_START_PAGE
+        s.page_count = DATA_START_PAGE + 1
+        s.checkpoint_lsn = 0
+        s.wal_epoch = 1
+        s.key_count = 0
+        var sb_pg = page_buf_zero()
+        sb_to_page(s, inout sb_pg)
+        if not io_is_ok(BlockDevice.write_page(dev, 1, sb_pg)) {
+            return db_invalid()
+        }
+        if not io_is_ok(BlockDevice.sync(dev)) {
+            return db_invalid()
+        }
+        s.generation = 2
+        sb_to_page(s, inout sb_pg)
+        if not io_is_ok(BlockDevice.write_page(dev, 0, sb_pg)) {
+            return db_invalid()
+        }
+        if not io_is_ok(BlockDevice.sync(dev)) {
+            return db_invalid()
+        }
+        return PillDB {
+            ok: true,
+            dev: dev,
+            sb: s,
+            wal: wal_init(1, 1),
+            pool: pool_new(pool_frames),
+            alloc: page_alloc_new(s.page_count),
+            wal_replayed: 0,
+            auto_checkpoint: true,
+        }
+    }
+
+    var db = PillDB {
+        ok: true,
+        dev: dev,
+        sb: chosen,
+        wal: wal_init(chosen.checkpoint_lsn + 1, chosen.wal_epoch),
+        pool: pool_new(pool_frames),
+        alloc: page_alloc_new(chosen.page_count),
+        wal_replayed: 0,
+        auto_checkpoint: true,
+    }
+
+    // Rebuild free-page list directly from committed tree reachability.
+    let ferr = rebuild_free_list(inout db.alloc, inout db.pool, dev, db.sb.root_page_id)
+    if not io_is_ok(ferr) {
+        db.ok = false
+    } else {
+        // Two-pass WAL recovery: scan valid committed prefix, then replay PUT/DEL frames.
+        var end_pg: u64 = 0
+        var end_slot: u64 = 0
+        var last_buf = page_buf_zero()
+        let ckpt_lsn = db.sb.checkpoint_lsn
+        let wal_ep = db.sb.wal_epoch
+        var root_id = db.sb.root_page_id
+        var kc = db.sb.key_count
+        let batch = wal_scan_committed(dev, ckpt_lsn, wal_ep, inout end_pg, inout end_slot, inout last_buf)
+        var replayed: u64 = 0
+        var i: usize = 0
+        while i < batch.len and db.ok {
+            let fr = unsafe { batch.frames[i] }
+            if fr.op == WAL_OP_PUT {
+                let perr = btree_put(
+                    inout db.pool, inout db.alloc, dev,
+                    inout root_id, inout kc,
+                    ckpt_lsn, fr.lsn, fr.key, fr.val,
+                )
+                if not io_is_ok(perr) {
+                    db.ok = false
+                } else {
+                    replayed += 1
+                }
+            } else if fr.op == WAL_OP_DEL {
+                var deleted = false
+                let derr = btree_delete(
+                    inout db.pool, inout db.alloc, dev,
+                    inout root_id, inout kc,
+                    ckpt_lsn, fr.lsn, fr.key, inout deleted,
+                )
+                if not io_is_ok(derr) {
+                    db.ok = false
+                } else {
+                    replayed += 1
+                }
+            }
+            i += 1
+        }
+        db.sb.root_page_id = root_id
+        db.sb.key_count = kc
+        if db.ok {
+            db.wal.next_lsn = batch.last_commit_lsn + 1
+            db.wal.cur_page_idx = end_pg
+            db.wal.cur_slot = end_slot
+            db.wal.buf = last_buf
+            db.wal.dirty = false
+            db.wal.needs_sync = false
+            db.wal_replayed = replayed
+            if wal_needs_checkpoint(db.wal) {
+                let _ce = db_checkpoint(inout db)
+            }
+        }
+    }
+    return db
+}
+
+pub pea fn db_key_count(db: let PillDB) -> u64 {
+    return db.sb.key_count
+}
+
+pub pea fn db_generation(db: let PillDB) -> u64 {
+    return db.sb.generation
+}
+
+pub pea fn db_wal_replayed(db: let PillDB) -> u64 {
+    return db.wal_replayed
+}
+
+pub pea fn db_get_cached(db: let PillDB, key: u64, out_val: inout u64) -> i32 {
+    return btree_get_cached(db.pool, db.sb.root_page_id, key, inout out_val)
+}
+
+pub fn db_get(db: inout PillDB, key: u64, out_val: inout u64, out_found: inout bool) -> IoError / BlockDevice {
+    if not db.ok {
+        out_found = false
+        return IoError.Unknown
+    }
+    return btree_get(inout db.pool, db.dev, db.sb.root_page_id, key, inout out_val, inout out_found)
+}
+
+pub fn db_checkpoint(db: inout PillDB) -> IoError / BlockDevice {
+    if not db.ok { return IoError.Unknown }
+    // Ensure all committed WAL records are synced before advancing checkpoint_lsn.
+    let werr = wal_flush_and_sync(inout db.wal, db.dev)
+    if not io_is_ok(werr) { return werr }
+
+    // 1. Flush all dirty shadow pages (committed tree remains untouched on disk).
+    let ferr = pool_flush_all_dirty(inout db.pool, db.dev)
+    if not io_is_ok(ferr) { return ferr }
+
+    // 2. Sync data pages before updating superblock.
+    let s1 = BlockDevice.sync(db.dev)
+    if not io_is_ok(s1) { return s1 }
+
+    // 3. Write alternating superblock slot with incremented generation & wal_epoch.
+    var next_sb = db.sb
+    next_sb.generation = db.sb.generation + 1
+    next_sb.page_count = db.alloc.page_count
+    next_sb.checkpoint_lsn = db.wal.next_lsn - 1
+    next_sb.wal_epoch = db.sb.wal_epoch + 1
+    var sb_pg = page_buf_zero()
+    sb_to_page(next_sb, inout sb_pg)
+    let slot = next_sb.generation & 1
+    let wsb = BlockDevice.write_page(db.dev, slot, sb_pg)
+    if not io_is_ok(wsb) { return wsb }
+
+    // 4. Sync alternating superblock slot.
+    let s2 = BlockDevice.sync(db.dev)
+    if not io_is_ok(s2) { return s2 }
+
+    // 5. Commit new superblock state, reset WAL ring, and rotate retired pages.
+    db.sb = next_sb
+    wal_reset(inout db.wal, next_sb.wal_epoch)
+    alloc_commit_epoch(inout db.alloc)
+    return IoError.Ok
+}
+
+pub fn db_put_uncommitted(db: inout PillDB, key: u64, val: u64) -> IoError / BlockDevice {
+    if not db.ok { return IoError.Unknown }
+    if db.auto_checkpoint and wal_needs_checkpoint(db.wal) {
+        let ce = db_checkpoint(inout db)
+        if not io_is_ok(ce) { return ce }
+    }
+    let op_lsn = db.wal.next_lsn
+    let werr = wal_append_frame(inout db.wal, db.dev, WAL_OP_PUT, key, val)
+    if not io_is_ok(werr) { return werr }
+    var root_id = db.sb.root_page_id
+    var kc = db.sb.key_count
+    let ckpt_lsn = db.sb.checkpoint_lsn
+    let err = btree_put(
+        inout db.pool, inout db.alloc, db.dev,
+        inout root_id, inout kc,
+        ckpt_lsn, op_lsn, key, val,
+    )
+    db.sb.root_page_id = root_id
+    db.sb.key_count = kc
+    return err
+}
+
+pub fn db_delete_uncommitted(db: inout PillDB, key: u64) -> IoError / BlockDevice {
+    if not db.ok { return IoError.Unknown }
+    if db.auto_checkpoint and wal_needs_checkpoint(db.wal) {
+        let ce = db_checkpoint(inout db)
+        if not io_is_ok(ce) { return ce }
+    }
+    let op_lsn = db.wal.next_lsn
+    let werr = wal_append_frame(inout db.wal, db.dev, WAL_OP_DEL, key, 0)
+    if not io_is_ok(werr) { return werr }
+    var deleted = false
+    var root_id = db.sb.root_page_id
+    var kc = db.sb.key_count
+    let ckpt_lsn = db.sb.checkpoint_lsn
+    let err = btree_delete(
+        inout db.pool, inout db.alloc, db.dev,
+        inout root_id, inout kc,
+        ckpt_lsn, op_lsn, key, inout deleted,
+    )
+    db.sb.root_page_id = root_id
+    db.sb.key_count = kc
+    return err
+}
+
+pub fn db_commit(db: inout PillDB) -> IoError / BlockDevice {
+    if not db.ok { return IoError.Unknown }
+    let werr = wal_append_frame(inout db.wal, db.dev, WAL_OP_COMMIT, 0, 0)
+    if not io_is_ok(werr) { return werr }
+    let serr = wal_flush_and_sync(inout db.wal, db.dev)
+    if not io_is_ok(serr) { return serr }
+    if db.auto_checkpoint and wal_needs_checkpoint(db.wal) {
+        return db_checkpoint(inout db)
+    }
+    return IoError.Ok
+}
+
+pub fn db_put(db: inout PillDB, key: u64, val: u64) -> IoError / BlockDevice {
+    let err = db_put_uncommitted(inout db, key, val)
+    if not io_is_ok(err) { return err }
+    return db_commit(inout db)
+}
+
+pub fn db_delete(db: inout PillDB, key: u64) -> IoError / BlockDevice {
+    let err = db_delete_uncommitted(inout db, key)
+    if not io_is_ok(err) { return err }
+    return db_commit(inout db)
+}
+
+pub fn db_range_sum(db: inout PillDB, min_key: u64, max_key: u64, out_sum: inout u64) -> IoError / BlockDevice {
+    if not db.ok { out_sum = 0; return IoError.Unknown }
+    return btree_range_scan_agg(inout db.pool, db.dev, db.sb.root_page_id, min_key, max_key, 0, 0, inout out_sum)
+}
+
+pub fn db_range_count_gt(db: inout PillDB, min_key: u64, max_key: u64, threshold: u64, out_cnt: inout u64) -> IoError / BlockDevice {
+    if not db.ok { out_cnt = 0; return IoError.Unknown }
+    return btree_range_scan_agg(inout db.pool, db.dev, db.sb.root_page_id, min_key, max_key, 1, threshold, inout out_cnt)
+}
+
+pub fn db_range_sum_scalar(db: inout PillDB, min_key: u64, max_key: u64, out_sum: inout u64) -> IoError / BlockDevice {
+    if not db.ok { out_sum = 0; return IoError.Unknown }
+    return btree_range_scan_agg(inout db.pool, db.dev, db.sb.root_page_id, min_key, max_key, 2, 0, inout out_sum)
+}
+
+pub fn db_range_count_gt_scalar(db: inout PillDB, min_key: u64, max_key: u64, threshold: u64, out_cnt: inout u64) -> IoError / BlockDevice {
+    if not db.ok { out_cnt = 0; return IoError.Unknown }
+    return btree_range_scan_agg(inout db.pool, db.dev, db.sb.root_page_id, min_key, max_key, 3, threshold, inout out_cnt)
+}
+
+pub fn db_verify(db: inout PillDB) -> bool / BlockDevice {
+    if not db.ok { return false }
+    return btree_verify(inout db.pool, db.dev, db.sb.root_page_id, db.sb.key_count)
+}

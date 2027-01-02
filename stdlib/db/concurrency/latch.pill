@@ -1,0 +1,78 @@
+// stdlib/db/concurrency/latch.pill — Cache-line-isolated Optimistic Lock Coupling (OLC) version latch
+// Bit 0 = LOCKED, bit 1 = OBSOLETE, bits 2..63 = monotonic version counter (+4 per unlock).
+
+import std.sync.atomic { * }
+
+pub const OLC_LOCKED: u64 = 1
+pub const OLC_OBSOLETE: u64 = 2
+pub const OLC_LOCK_FAIL: u64 = 0xFFFFFFFFFFFFFFFF
+pub const OLC_OBS_FAIL: u64 = 0xFFFFFFFFFFFFFFFE
+
+@align(64)
+@unsafe_send
+@unsafe_sync
+pub struct OlcLatch {
+    priv version: i64,
+    priv _pad: [u8; 56],
+}
+
+pub const OLC_LATCH_SIZE_CHECK: usize = @size_of(OlcLatch)
+pub const OLC_LATCH_ALIGN_CHECK: usize = @align_of(OlcLatch)
+const ASSERT_OLC_SZ: [u8; OLC_LATCH_SIZE_CHECK - 64] = [0; 0]
+const ASSERT_OLC_SZ2: [u8; 64 - OLC_LATCH_SIZE_CHECK] = [0; 0]
+const ASSERT_OLC_AL: [u8; OLC_LATCH_ALIGN_CHECK - 64] = [0; 0]
+const ASSERT_OLC_AL2: [u8; 64 - OLC_LATCH_ALIGN_CHECK] = [0; 0]
+
+pub pea fn olc_try_read_begin(l: *mut OlcLatch) -> u64 {
+    unsafe {
+        let v = u64(atomic_i64_ptr_load(&l[0].version, ORDER_ACQUIRE()))
+        if (v & OLC_LOCKED) != 0 { return OLC_LOCK_FAIL }
+        if (v & OLC_OBSOLETE) != 0 { return OLC_OBS_FAIL }
+        return v
+    }
+}
+
+pub pea fn olc_read_validate(l: *mut OlcLatch, v1: u64) -> bool {
+    fence(ORDER_ACQUIRE())
+    unsafe {
+        let v2 = u64(atomic_i64_ptr_load(&l[0].version, ORDER_ACQUIRE()))
+        return v2 == v1
+    }
+}
+
+pub pea fn olc_try_write_upgrade(l: *mut OlcLatch, v1: u64) -> bool {
+    if (v1 & 3) != 0 { return false }
+    unsafe {
+        let old = atomic_i64_ptr_cas(&l[0].version, i64(v1), i64(v1 | OLC_LOCKED), ORDER_ACQ_REL())
+        return u64(old) == v1
+    }
+}
+
+pub pea fn olc_write_lock(l: *mut OlcLatch) {
+    unsafe {
+        while true {
+            let v = u64(atomic_i64_ptr_load(&l[0].version, ORDER_RELAXED()))
+            if (v & OLC_LOCKED) == 0 {
+                let old = atomic_i64_ptr_cas(&l[0].version, i64(v), i64(v | OLC_LOCKED), ORDER_ACQ_REL())
+                if u64(old) == v { return }
+            }
+            spin_hint()
+        }
+    }
+}
+
+pub pea fn olc_write_unlock(l: *mut OlcLatch) {
+    unsafe {
+        let v = u64(atomic_i64_ptr_load(&l[0].version, ORDER_RELAXED()))
+        let next = (v & 0xFFFFFFFFFFFFFFFE) + 4
+        atomic_i64_ptr_store(&l[0].version, i64(next), ORDER_RELEASE())
+    }
+}
+
+pub pea fn olc_write_unlock_obsolete(l: *mut OlcLatch) {
+    unsafe {
+        let v = u64(atomic_i64_ptr_load(&l[0].version, ORDER_RELAXED()))
+        let next = ((v & 0xFFFFFFFFFFFFFFFE) | OLC_OBSOLETE) + 4
+        atomic_i64_ptr_store(&l[0].version, i64(next), ORDER_RELEASE())
+    }
+}

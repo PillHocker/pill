@@ -48,6 +48,11 @@ pub struct Codegen {
     pub epilogue: i32,
     pub break_lbls: IntPool,
     pub cont_lbls: IntPool,
+    pub break_scopes: IntPool,
+    pub cont_scopes: IntPool,
+    pub defer_stmts: IntPool,
+    pub defer_scopes: IntPool,
+    pub defer_active: IntPool,
     pub ra: RegAlloc,
     pub imp: PeImports,
 }
@@ -73,6 +78,11 @@ fn cg_new() -> Codegen {
             epilogue: 0,
             break_lbls: intpool_new(16),
             cont_lbls: intpool_new(16),
+            break_scopes: intpool_new(16),
+            cont_scopes: intpool_new(16),
+            defer_stmts: intpool_new(16),
+            defer_scopes: intpool_new(16),
+            defer_active: intpool_new(16),
             ra: ra_new(),
             imp: pe_imp_new(),
         }
@@ -122,6 +132,26 @@ fn cg_ty_signed(env: let TypeEnv, tid: i32) -> bool {
         let t = env.types[usize(tid)]
         return t.kind == TY_INT() and t.signed_or_mut != 0
     }
+}
+
+fn cg_is_narrow_int(env: let TypeEnv, tid: i32) -> bool {
+    unsafe {
+        if tid < 0 or usize(tid) >= env.types_len {
+            return false
+        }
+        let t = env.types[usize(tid)]
+        return t.kind == TY_INT() and t.size > 0 and t.size < 8
+    }
+}
+
+fn cg_emit_narrow_ext_reg(cb: inout CodeBuf, env: let TypeEnv, reg: i32, tid: i32) {
+    if cg_is_narrow_int(env, tid) {
+        cb_cast_reg(inout cb, reg, cg_ty_size(env, tid), cg_ty_signed(env, tid))
+    }
+}
+
+fn cg_emit_narrow_ext_rax(cb: inout CodeBuf, env: let TypeEnv, tid: i32) {
+    cg_emit_narrow_ext_reg(inout cb, env, REG_RAX(), tid)
 }
 
 fn cg_alloc(cg: inout Codegen, size: i32) -> i32 {
@@ -580,6 +610,11 @@ fn cg_emit_fn(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, fn_idx: i32
         cg.epilogue = cb_new_label(inout cg.cb)
         cg.break_lbls.len = 0
         cg.cont_lbls.len = 0
+        cg.break_scopes.len = 0
+        cg.cont_scopes.len = 0
+        cg.defer_stmts.len = 0
+        cg.defer_scopes.len = 0
+        cg.defer_active.len = 0
 
         cb_bind_label(inout cg.cb, lbl)
         cb_push(inout cg.cb, REG_RBP())
@@ -648,6 +683,7 @@ fn cg_emit_fn(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, fn_idx: i32
                 } else {
                     cb_load(inout cg.cb, preg, REG_RBP(), 0x30 + (slot - 4) * 8, 8, false)
                 }
+                cg_emit_narrow_ext_reg(inout cg.cb, env, preg, pe.ty_id)
                 cg_push_var(inout cg, pe.name, 0, pe.ty_id, 0, preg)
             } else {
                 var slot_sz = cg_ty_size(env, pe.ty_id)
@@ -736,7 +772,7 @@ fn cg_is_var_mutated_in(ar: let AstArena, nid: i32, name: [u8]) -> bool {
             if tgt.kind == NK_IDENT() and bytes_eq(ast_name(ar, n.a), name) { return true }
             return cg_is_var_mutated_in(ar, n.a, name) or cg_is_var_mutated_in(ar, n.c, name)
         }
-        if n.kind == NK_RETURN() or n.kind == NK_EXPR_STMT() {
+        if n.kind == NK_RETURN() or n.kind == NK_EXPR_STMT() or n.kind == NK_DEFER() {
             return cg_is_var_mutated_in(ar, n.a, name)
         }
         if n.kind == NK_WHILE() {
@@ -808,6 +844,47 @@ fn cg_is_expr_invariant(cg: let Codegen, ar: let AstArena, eid: i32, loop_body: 
     }
 }
 
+fn cg_has_defers_from_scope(cg: let Codegen, min_scope: i32) -> bool {
+    unsafe {
+        if cg.defer_scopes.len == 0 { return false }
+        return cg.defer_scopes.ptr[cg.defer_scopes.len - 1] >= min_scope
+    }
+}
+
+fn cg_emit_defers_to_scope(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, min_scope: i32, diag: inout DiagBuf) {
+    unsafe {
+        if min_scope < 0 or cg.defer_stmts.len == 0 { return }
+        var i = isize(cg.defer_stmts.len) - 1
+        while i >= 0 {
+            let ui = usize(i)
+            if cg.defer_scopes.ptr[ui] < min_scope { break }
+            let d_nid = cg.defer_stmts.ptr[ui]
+            let act_off = cg.defer_active.ptr[ui]
+            let lbl_skip = cb_new_label(inout cg.cb)
+            cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -act_off, 1, false)
+            cb_test_rr(inout cg.cb, REG_RAX(), REG_RAX())
+            cb_jcc(inout cg.cb, CC_E(), lbl_skip)
+            cb_mov_ri64(inout cg.cb, REG_RAX(), 0)
+            cb_store(inout cg.cb, REG_RBP(), -act_off, REG_RAX(), 1)
+            let saved_vars = cg.vars_len
+            let saved_defers = cg.defer_stmts.len
+            let saved_stack = cg.stack_cur
+            cg.scope_depth += 1
+            let inner_sd = cg.scope_depth
+            cg_emit_stmt(inout cg, env, ar, d_nid, inout diag)
+            cg_emit_defers_to_scope(inout cg, env, ar, inner_sd, inout diag)
+            cg.scope_depth -= 1
+            cg.defer_stmts.len = saved_defers
+            cg.defer_scopes.len = saved_defers
+            cg.defer_active.len = saved_defers
+            cg.vars_len = saved_vars
+            cg.stack_cur = saved_stack
+            cb_bind_label(inout cg.cb, lbl_skip)
+            i -= 1
+        }
+    }
+}
+
 fn cg_emit_block(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, blk_id: i32, dest_off: i32, diag: inout DiagBuf) {
     unsafe {
         if blk_id <= 0 {
@@ -815,6 +892,7 @@ fn cg_emit_block(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, blk_id: 
         }
         let saved_vars = cg.vars_len
         let saved_stack = cg.stack_cur
+        let saved_defers = cg.defer_stmts.len
         cg.scope_depth += 1
 
         let blk = ar.ptr[usize(blk_id)]
@@ -827,8 +905,22 @@ fn cg_emit_block(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, blk_id: 
         if blk.c > 0 {
             cg_emit_expr(inout cg, env, ar, blk.c, dest_off, inout diag)
         }
+        if cg_has_defers_from_scope(cg, cg.scope_depth) {
+            let cur_sd = cg.scope_depth
+            if blk.c > 0 and dest_off == 0 and blk.ty_id != TID_VOID() and not cg_is_agg(env, blk.ty_id) {
+                let rtmp = cg_alloc(inout cg, 8)
+                cb_store(inout cg.cb, REG_RBP(), -rtmp, REG_RAX(), 8)
+                cg_emit_defers_to_scope(inout cg, env, ar, cur_sd, inout diag)
+                cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -rtmp, 8, false)
+            } else {
+                cg_emit_defers_to_scope(inout cg, env, ar, cur_sd, inout diag)
+            }
+        }
 
         cg.scope_depth -= 1
+        cg.defer_stmts.len = saved_defers
+        cg.defer_scopes.len = saved_defers
+        cg.defer_active.len = saved_defers
         cg.vars_len = saved_vars
         cg.stack_cur = saved_stack
     }
@@ -880,8 +972,10 @@ fn cg_emit_stmt(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, sid: i32,
                 let init_n = ar.ptr[usize(s.c)]
                 if init_n.kind == NK_INT() or init_n.kind == NK_BYTE() or init_n.kind == NK_BOOL() or (init_n.kind == NK_FLOAT() and tid != TID_F64()) {
                     cb_mov_ri64(inout cg.cb, vreg, init_n.int_val)
+                    cg_emit_narrow_ext_reg(inout cg.cb, env, vreg, tid)
                 } else {
                     cg_emit_expr(inout cg, env, ar, s.c, 0, inout diag)
+                    cg_emit_narrow_ext_rax(inout cg.cb, env, tid)
                     cb_mov_rr(inout cg.cb, vreg, REG_RAX())
                 }
                 cg_push_var(inout cg, vname, 0, tid, 0, vreg)
@@ -917,24 +1011,26 @@ fn cg_emit_stmt(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, sid: i32,
                             cb_mov_rr(inout cg.cb, treg, REG_RAX())
                         }
                     }
+                    cg_emit_narrow_ext_reg(inout cg.cb, env, treg, tid)
                     return
                 }
                 // Fast compound op: r += imm / r += ry
                 if (rhs_n.kind == NK_INT() or rhs_n.kind == NK_BYTE()) and cg_fits_i32(rhs_n.int_val) {
                     let imm = i32(rhs_n.int_val)
-                    if s.b == TK_PLUSEQ() { cb_add_ri(inout cg.cb, treg, imm); return }
-                    if s.b == TK_MINUSEQ() { cb_sub_ri(inout cg.cb, treg, imm); return }
+                    if s.b == TK_PLUSEQ() { cb_add_ri(inout cg.cb, treg, imm); cg_emit_narrow_ext_reg(inout cg.cb, env, treg, tid); return }
+                    if s.b == TK_MINUSEQ() { cb_sub_ri(inout cg.cb, treg, imm); cg_emit_narrow_ext_reg(inout cg.cb, env, treg, tid); return }
                     if s.b == TK_STAREQ() {
                         let sh = cg_pow2_shift(rhs_n.int_val)
                         if sh >= 0 { cb_shl_ri(inout cg.cb, treg, sh) } else { cb_imul_rri(inout cg.cb, treg, treg, imm) }
+                        cg_emit_narrow_ext_reg(inout cg.cb, env, treg, tid)
                         return
                     }
                 }
                 let rreg = cg_var_reg_of_expr(cg, ar, s.c)
                 if rreg >= 0 {
-                    if s.b == TK_PLUSEQ() { cb_add_rr(inout cg.cb, treg, rreg); return }
-                    if s.b == TK_MINUSEQ() { cb_sub_rr(inout cg.cb, treg, rreg); return }
-                    if s.b == TK_STAREQ() { cb_imul_rr(inout cg.cb, treg, rreg); return }
+                    if s.b == TK_PLUSEQ() { cb_add_rr(inout cg.cb, treg, rreg); cg_emit_narrow_ext_reg(inout cg.cb, env, treg, tid); return }
+                    if s.b == TK_MINUSEQ() { cb_sub_rr(inout cg.cb, treg, rreg); cg_emit_narrow_ext_reg(inout cg.cb, env, treg, tid); return }
+                    if s.b == TK_STAREQ() { cb_imul_rr(inout cg.cb, treg, rreg); cg_emit_narrow_ext_reg(inout cg.cb, env, treg, tid); return }
                 }
                 cg_emit_expr(inout cg, env, ar, s.c, 0, inout diag)
                 if s.b == TK_PLUSEQ() { cb_add_rr(inout cg.cb, treg, REG_RAX()) }
@@ -955,6 +1051,7 @@ fn cg_emit_stmt(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, sid: i32,
                 } else if s.b == TK_AMPEQ() { cb_and_rr(inout cg.cb, treg, REG_RAX()) }
                 else if s.b == TK_PIPEEQ() { cb_or_rr(inout cg.cb, treg, REG_RAX()) }
                 else if s.b == TK_CARETEQ() { cb_xor_rr(inout cg.cb, treg, REG_RAX()) }
+                cg_emit_narrow_ext_reg(inout cg.cb, env, treg, tid)
                 return
             }
             let saved = cg.stack_cur
@@ -1021,9 +1118,18 @@ fn cg_emit_stmt(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, sid: i32,
                     cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -sret_o, 8, false)
                     cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -tmp)
                     cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), rsz)
+                    cg_emit_defers_to_scope(inout cg, env, ar, 1, inout diag)
                 } else {
                     cg_emit_expr(inout cg, env, ar, s.a, 0, inout diag)
+                    if cg_has_defers_from_scope(cg, 1) {
+                        let rtmp = cg_alloc(inout cg, 8)
+                        cb_store(inout cg.cb, REG_RBP(), -rtmp, REG_RAX(), 8)
+                        cg_emit_defers_to_scope(inout cg, env, ar, 1, inout diag)
+                        cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -rtmp, 8, false)
+                    }
                 }
+            } else {
+                cg_emit_defers_to_scope(inout cg, env, ar, 1, inout diag)
             }
             let epi = cg.epilogue
             cb_jmp(inout cg.cb, epi)
@@ -1035,6 +1141,8 @@ fn cg_emit_stmt(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, sid: i32,
             let lbl_end = cb_new_label(inout cg.cb)
             intpool_push(inout cg.break_lbls, lbl_end)
             intpool_push(inout cg.cont_lbls, lbl_top)
+            intpool_push(inout cg.break_scopes, cg.scope_depth + 1)
+            intpool_push(inout cg.cont_scopes, cg.scope_depth + 2)
 
             // LICM: hoist leading pure loop-invariant `let v = expr` bindings into callee-saved regs
             let saved_vars = cg.vars_len
@@ -1070,6 +1178,7 @@ fn cg_emit_stmt(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, sid: i32,
             // Emit remaining loop body statements (skipping hoisted prefix)
             let bsaved_vars = cg.vars_len
             let bsaved_stack = cg.stack_cur
+            let bsaved_defers = cg.defer_stmts.len
             cg.scope_depth += 1
             var bi = skip_count
             while bi < body_blk.b {
@@ -1080,7 +1189,12 @@ fn cg_emit_stmt(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, sid: i32,
             if body_blk.c > 0 {
                 cg_emit_expr(inout cg, env, ar, body_blk.c, 0, inout diag)
             }
+            let b_sd = cg.scope_depth
+            cg_emit_defers_to_scope(inout cg, env, ar, b_sd, inout diag)
             cg.scope_depth -= 1
+            cg.defer_stmts.len = bsaved_defers
+            cg.defer_scopes.len = bsaved_defers
+            cg.defer_active.len = bsaved_defers
             cg.vars_len = bsaved_vars
             cg.stack_cur = bsaved_stack
 
@@ -1091,6 +1205,8 @@ fn cg_emit_stmt(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, sid: i32,
             cg.stack_cur = saved_stack
             cg.break_lbls.len -= 1
             cg.cont_lbls.len -= 1
+            cg.break_scopes.len -= 1
+            cg.cont_scopes.len -= 1
             return
         }
         if s.kind == NK_FOR() {
@@ -1099,6 +1215,8 @@ fn cg_emit_stmt(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, sid: i32,
             let lbl_end = cb_new_label(inout cg.cb)
             intpool_push(inout cg.break_lbls, lbl_end)
             intpool_push(inout cg.cont_lbls, lbl_step)
+            intpool_push(inout cg.break_scopes, cg.scope_depth + 1)
+            intpool_push(inout cg.cont_scopes, cg.scope_depth + 2)
             let saved_vars = cg.vars_len
             let saved_stack = cg.stack_cur
             cg.scope_depth += 1
@@ -1183,16 +1301,31 @@ fn cg_emit_stmt(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, sid: i32,
             cg.stack_cur = saved_stack
             cg.break_lbls.len -= 1
             cg.cont_lbls.len -= 1
+            cg.break_scopes.len -= 1
+            cg.cont_scopes.len -= 1
             return
         }
         if s.kind == NK_BREAK() {
             let lbl = cg.break_lbls.ptr[cg.break_lbls.len - 1]
+            let bsc = cg.break_scopes.ptr[cg.break_scopes.len - 1]
+            cg_emit_defers_to_scope(inout cg, env, ar, bsc, inout diag)
             cb_jmp(inout cg.cb, lbl)
             return
         }
         if s.kind == NK_CONTINUE() {
             let lbl = cg.cont_lbls.ptr[cg.cont_lbls.len - 1]
+            let csc = cg.cont_scopes.ptr[cg.cont_scopes.len - 1]
+            cg_emit_defers_to_scope(inout cg, env, ar, csc, inout diag)
             cb_jmp(inout cg.cb, lbl)
+            return
+        }
+        if s.kind == NK_DEFER() {
+            let act_off = cg_alloc(inout cg, 8)
+            cb_mov_ri64(inout cg.cb, REG_RAX(), 1)
+            cb_store(inout cg.cb, REG_RBP(), -act_off, REG_RAX(), 1)
+            intpool_push(inout cg.defer_stmts, s.a)
+            intpool_push(inout cg.defer_scopes, cg.scope_depth)
+            intpool_push(inout cg.defer_active, act_off)
             return
         }
         if s.kind == NK_EXPR_STMT() {
@@ -1440,6 +1573,7 @@ fn cg_emit_expr(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, eid: i32,
                     cb_xor_rr(inout cg.cb, REG_RAX(), REG_RCX())
                 } else {
                     cb_neg_r(inout cg.cb, REG_RAX())
+                    cg_emit_narrow_ext_rax(inout cg.cb, env, tid)
                 }
                 return
             }
@@ -1555,21 +1689,23 @@ fn cg_emit_expr(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, eid: i32,
                     } else {
                         cg_emit_expr(inout cg, env, ar, e.a, 0, inout diag)
                     }
-                    if op == TK_PLUS() { cb_add_ri(inout cg.cb, REG_RAX(), imm); return }
-                    if op == TK_MINUS() { cb_sub_ri(inout cg.cb, REG_RAX(), imm); return }
-                    if op == TK_AMP() { cb_and_ri(inout cg.cb, REG_RAX(), imm); return }
-                    if op == TK_PIPE() { cb_or_ri(inout cg.cb, REG_RAX(), imm); return }
+                    if op == TK_PLUS() { cb_add_ri(inout cg.cb, REG_RAX(), imm); cg_emit_narrow_ext_rax(inout cg.cb, env, tid); return }
+                    if op == TK_MINUS() { cb_sub_ri(inout cg.cb, REG_RAX(), imm); cg_emit_narrow_ext_rax(inout cg.cb, env, tid); return }
+                    if op == TK_AMP() { cb_and_ri(inout cg.cb, REG_RAX(), imm); cg_emit_narrow_ext_rax(inout cg.cb, env, tid); return }
+                    if op == TK_PIPE() { cb_or_ri(inout cg.cb, REG_RAX(), imm); cg_emit_narrow_ext_rax(inout cg.cb, env, tid); return }
                     if op == TK_STAR() {
-                        if rhs_n.int_val == 3 { cb_lea_mul_pow2_plus1(inout cg.cb, REG_RAX(), REG_RAX(), 1); return }
-                        if rhs_n.int_val == 5 { cb_lea_mul_pow2_plus1(inout cg.cb, REG_RAX(), REG_RAX(), 2); return }
-                        if rhs_n.int_val == 9 { cb_lea_mul_pow2_plus1(inout cg.cb, REG_RAX(), REG_RAX(), 3); return }
+                        if rhs_n.int_val == 3 { cb_lea_mul_pow2_plus1(inout cg.cb, REG_RAX(), REG_RAX(), 1); cg_emit_narrow_ext_rax(inout cg.cb, env, tid); return }
+                        if rhs_n.int_val == 5 { cb_lea_mul_pow2_plus1(inout cg.cb, REG_RAX(), REG_RAX(), 2); cg_emit_narrow_ext_rax(inout cg.cb, env, tid); return }
+                        if rhs_n.int_val == 9 { cb_lea_mul_pow2_plus1(inout cg.cb, REG_RAX(), REG_RAX(), 3); cg_emit_narrow_ext_rax(inout cg.cb, env, tid); return }
                         let sh = cg_pow2_shift(rhs_n.int_val)
                         if sh >= 0 { cb_shl_ri(inout cg.cb, REG_RAX(), sh) } else { cb_imul_rri(inout cg.cb, REG_RAX(), REG_RAX(), imm) }
+                        cg_emit_narrow_ext_rax(inout cg.cb, env, tid)
                         return
                     }
-                    if op == TK_SHL() { cb_shl_ri(inout cg.cb, REG_RAX(), imm); return }
+                    if op == TK_SHL() { cb_shl_ri(inout cg.cb, REG_RAX(), imm); cg_emit_narrow_ext_rax(inout cg.cb, env, tid); return }
                     if op == TK_SHR() {
                         if signed { cb_sar_ri(inout cg.cb, REG_RAX(), imm) } else { cb_shr_ri(inout cg.cb, REG_RAX(), imm) }
+                        cg_emit_narrow_ext_rax(inout cg.cb, env, tid)
                         return
                     }
                     cb_cmp_ri(inout cg.cb, REG_RAX(), imm)
@@ -1595,6 +1731,7 @@ fn cg_emit_expr(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, eid: i32,
                     cb_cmp_rr(inout cg.cb, REG_RAX(), rreg)
                     cb_setcc_rax(inout cg.cb, cg_cmp_cc(op, signed))
                 }
+                cg_emit_narrow_ext_rax(inout cg.cb, env, tid)
                 return
             }
             // Fast path: pure register/const RHS without nested calls — save LHS in R11 (zero stack spill!)
@@ -1613,6 +1750,7 @@ fn cg_emit_expr(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, eid: i32,
                         else if r_rhs.b == TK_AMP() { cb_and_rr(inout cg.cb, REG_RAX(), rr2) }
                         else if r_rhs.b == TK_PIPE() { cb_or_rr(inout cg.cb, REG_RAX(), rr2) }
                         else if r_rhs.b == TK_CARET() { cb_xor_rr(inout cg.cb, REG_RAX(), rr2) }
+                        cg_emit_narrow_ext_rax(inout cg.cb, env, r_rhs.ty_id)
                         cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
                         cb_mov_rr(inout cg.cb, REG_RAX(), REG_R11())
                         if op == TK_PLUS() { cb_add_rr(inout cg.cb, REG_RAX(), REG_RCX()) }
@@ -1625,6 +1763,7 @@ fn cg_emit_expr(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, eid: i32,
                             cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX())
                             cb_setcc_rax(inout cg.cb, cg_cmp_cc(op, signed))
                         }
+                        cg_emit_narrow_ext_rax(inout cg.cb, env, tid)
                         return
                     }
                 }
@@ -1668,6 +1807,7 @@ fn cg_emit_expr(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, eid: i32,
                 cb_cmp_rr(inout cg.cb, REG_RAX(), REG_RCX())
                 if signed { cb_setcc_rax(inout cg.cb, CC_GE()) } else { cb_setcc_rax(inout cg.cb, CC_AE()) }
             }
+            cg_emit_narrow_ext_rax(inout cg.cb, env, tid)
             return
         }
         if e.kind == NK_CAST() {
@@ -2141,6 +2281,7 @@ fn cg_emit_expr(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, eid: i32,
                 cb_lea_mem(inout cg.cb, REG_RCX(), REG_RBP(), -tmp + 8)
                 cg_copy_mem(inout cg.cb, REG_RAX(), REG_RCX(), pay_sz)
             }
+            cg_emit_defers_to_scope(inout cg, env, ar, 1, inout diag)
             cb_jmp(inout cg.cb, cg.epilogue)
 
             // Ok(val) / Some(val): extract payload from offset +8
@@ -2502,6 +2643,59 @@ fn cg_emit_call(cg: inout Codegen, env: let TypeEnv, ar: let AstArena, cid: i32,
                 if bytes_eq(name, "popcnt_u64") { cb_popcnt_rr(inout cg.cb, REG_RAX(), REG_RAX()) }
                 else if bytes_eq(name, "lzcnt_u64") { cb_lzcnt_rr(inout cg.cb, REG_RAX(), REG_RAX()) }
                 else { cb_tzcnt_rr(inout cg.cb, REG_RAX(), REG_RAX()) }
+                return
+            }
+            if bytes_eq(name, "crc32c_u8") or bytes_eq(name, "crc32c_u32") or bytes_eq(name, "crc32c_u64") {
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+                let a1 = ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b
+                let csaved = cg.stack_cur
+                cg_emit_expr(inout cg, env, ar, a0, 0, inout diag)
+                let ctmp = cg_alloc(inout cg, 8)
+                cb_store(inout cg.cb, REG_RBP(), -ctmp, REG_RAX(), 8)
+                cg_emit_expr(inout cg, env, ar, a1, 0, inout diag)
+                cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+                cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -ctmp, 8, false)
+                cg.stack_cur = csaved
+                if bytes_eq(name, "crc32c_u8") { cb_crc32_r64_r8(inout cg.cb, REG_RAX(), REG_RCX()) }
+                else if bytes_eq(name, "crc32c_u32") { cb_crc32_r32_r32(inout cg.cb, REG_RAX(), REG_RCX()) }
+                else { cb_crc32_r64_r64(inout cg.cb, REG_RAX(), REG_RCX()) }
+                return
+            }
+            if bytes_eq(name, "bswap_u32") or bytes_eq(name, "bswap_u64") {
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+                cg_emit_expr(inout cg, env, ar, a0, 0, inout diag)
+                if bytes_eq(name, "bswap_u32") { cb_bswap32_r(inout cg.cb, REG_RAX()) }
+                else { cb_bswap64_r(inout cg.cb, REG_RAX()) }
+                return
+            }
+            if bytes_eq(name, "prefetch_read") {
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+                cg_emit_expr(inout cg, env, ar, a0, 0, inout diag)
+                cb_prefetcht0_m(inout cg.cb, REG_RAX(), 0)
+                return
+            }
+            if bytes_eq(name, "simd_match_byte16") {
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+                let a1 = ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b
+                let ssaved = cg.stack_cur
+                cg_emit_expr(inout cg, env, ar, a0, 0, inout diag)
+                let stmp = cg_alloc(inout cg, 8)
+                cb_store(inout cg.cb, REG_RBP(), -stmp, REG_RAX(), 8)
+                cg_emit_expr(inout cg, env, ar, a1, 0, inout diag)
+                cb_mov_rr(inout cg.cb, REG_RCX(), REG_RAX())
+                cb_load(inout cg.cb, REG_RAX(), REG_RBP(), -stmp, 8, false)
+                cg.stack_cur = ssaved
+                cb_vmovd_xr(inout cg.cb, 0, REG_RCX())
+                cb_vpbroadcastb_xmm(inout cg.cb, 0, 0)
+                cb_vpcmpeqb_xmm_rm(inout cg.cb, 0, 0, REG_RAX(), 0)
+                cb_vpmovmskb_xmm(inout cg.cb, REG_RAX(), 0)
+                return
+            }
+            if bytes_eq(name, "simd_match_highbit16") {
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+                cg_emit_expr(inout cg, env, ar, a0, 0, inout diag)
+                cb_vmovdqu_xmm_load(inout cg.cb, 0, REG_RAX(), 0)
+                cb_vpmovmskb_xmm(inout cg.cb, REG_RAX(), 0)
                 return
             }
             if bytes_eq(name, "sqrt_f64") or bytes_eq(name, "sqrt_f32") {

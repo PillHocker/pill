@@ -1,0 +1,69 @@
+// stdlib/crypto/crc32c.pill — Hardware SSE4.2 Castagnoli CRC32C checksum
+// Zero-allocation (`pea fn`). Standard check value for "123456789" is 0xE3069283.
+
+pub pea fn crc32c_init() -> u32 {
+    return 0xFFFFFFFF
+}
+
+pub pea fn crc32c_finish(acc: u32) -> u32 {
+    return acc ^ 0xFFFFFFFF
+}
+
+pub pea fn crc32c_update(acc: u32, ptr: *u8, len: u64) -> u32 {
+    if (ptr as usize) == 0 or len == 0 {
+        return acc
+    }
+    var c = acc
+    var i: u64 = 0
+    // SAFETY: caller guarantees `ptr` is valid for `len` readable bytes.
+    unsafe {
+        // Align pointer to an 8-byte boundary before issuing 64-bit crc32q steps.
+        while i < len and (((ptr as usize) + usize(i)) & 7) != 0 {
+            c = crc32c_u8(c, ptr[usize(i)])
+            i += 1
+        }
+        while len - i >= 32 {
+            let base = (ptr as usize) + usize(i)
+            c = crc32c_u64(c, (base as *u64)[0])
+            c = crc32c_u64(c, ((base + 8) as *u64)[0])
+            c = crc32c_u64(c, ((base + 16) as *u64)[0])
+            c = crc32c_u64(c, ((base + 24) as *u64)[0])
+            i += 32
+        }
+        while len - i >= 8 {
+            let chunk = (((ptr as usize) + usize(i)) as *u64)[0]
+            c = crc32c_u64(c, chunk)
+            i += 8
+        }
+        while i < len {
+            c = crc32c_u8(c, ptr[usize(i)])
+            i += 1
+        }
+    }
+    return c
+}
+
+pub pea fn crc32c_update_slice(acc: u32, data: [u8]) -> u32 {
+    return crc32c_update(acc, data.ptr, u64(data.len))
+}
+
+pub pea fn crc32c_bytes(ptr: *u8, len: u64) -> u32 {
+    if (ptr as usize) == 0 or len == 0 {
+        return 0
+    }
+    return crc32c_finish(crc32c_update(crc32c_init(), ptr, len))
+}
+
+pub pea fn crc32c_slice(data: [u8]) -> u32 {
+    return crc32c_bytes(data.ptr, u64(data.len))
+}
+
+// LevelDB/RocksDB-compatible masking so embedded CRCs do not cancel out.
+pub pea fn crc32c_mask(crc: u32) -> u32 {
+    return ((crc >> 15) | (crc << 17)) + 0xA282EAD8
+}
+
+pub pea fn crc32c_unmask(masked: u32) -> u32 {
+    let rot = masked - 0xA282EAD8
+    return (rot >> 17) | (rot << 15)
+}

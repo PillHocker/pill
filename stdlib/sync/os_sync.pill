@@ -20,6 +20,8 @@ extern "C" fn InitializeSRWLock(srw: *mut u8)
 extern "C" fn AcquireSRWLockExclusive(srw: *mut u8)
 extern "C" fn TryAcquireSRWLockExclusive(srw: *mut u8) -> u8
 extern "C" fn ReleaseSRWLockExclusive(srw: *mut u8)
+extern "C" fn AcquireSRWLockShared(srw: *mut u8)
+extern "C" fn ReleaseSRWLockShared(srw: *mut u8)
 
 extern "C" fn InitializeConditionVariable(cv: *mut u8)
 extern "C" fn SleepConditionVariableSRW(cv: *mut u8, srw: *mut u8, dwMilliseconds: u32, flags: u32) -> i32
@@ -113,6 +115,31 @@ pub fn os_mutex_free(m: *mut u8) {
     if (m as usize) != 0 {
         unsafe { pill_alloc_free(m, 8, 8) }
     }
+}
+
+pub fn os_rwlock_new() -> *mut u8 {
+    // SAFETY: SRWLOCK is natively a reader-writer lock on Windows x86-64.
+    return os_mutex_new()
+}
+
+pub fn os_rwlock_rdlock(rw: *mut u8) {
+    unsafe { AcquireSRWLockShared(rw) }
+}
+
+pub fn os_rwlock_rdunlock(rw: *mut u8) {
+    unsafe { ReleaseSRWLockShared(rw) }
+}
+
+pub fn os_rwlock_wrlock(rw: *mut u8) {
+    unsafe { AcquireSRWLockExclusive(rw) }
+}
+
+pub fn os_rwlock_wrunlock(rw: *mut u8) {
+    unsafe { ReleaseSRWLockExclusive(rw) }
+}
+
+pub fn os_rwlock_free(rw: *mut u8) {
+    os_mutex_free(rw)
 }
 
 pub fn os_cond_new() -> *mut u8 {

@@ -1,0 +1,669 @@
+// stdlib/db/pgwire/extended.pill — PostgreSQL v3.0 Extended Query Protocol
+// Supports Parse ('P'), Bind ('B'), Describe ('D'), Execute ('E'), Close ('C'), Flush ('H'), Sync ('S')
+// with named/unnamed prepared statements, portals, safe $1..$16 parameter binding, and NULL support.
+
+import std.core.alloc { * }
+import std.io.wire { read_u16_be, read_u32_be }
+import std.db.sql.catalog { SqlEngine, SqlResultSet, sql_result_new }
+import std.db.query.exec_interp { sql_exec }
+import std.db.pgwire.frame { * }
+
+const PG_MAX_STMTS: usize = 16
+const PG_MAX_PORTALS: usize = 16
+const PG_MAX_PARAMS: usize = 16
+
+struct PgStmtSlot {
+    active: bool,
+    name: [u8; 64],
+    name_len: usize,
+    query: *mut u8,
+    query_len: usize,
+    param_oids: [u32; 16],
+    param_count: usize,
+}
+
+struct PgPortalSlot {
+    active: bool,
+    name: [u8; 64],
+    name_len: usize,
+    bound_sql: *mut u8,
+    bound_len: usize,
+    executed: bool,
+    next_row: usize,
+    res: SqlResultSet,
+}
+
+pub struct PgExtState {
+    stmts: *mut PgStmtSlot,
+    portals: *mut PgPortalSlot,
+    pub sync_failed: bool,
+}
+
+pub fn pg_ext_new() -> PgExtState {
+    let ssz = @size_of(PgStmtSlot)
+    let psz = @size_of(PgPortalSlot)
+    unsafe {
+        let stmts = pill_alloc_zeroed(PG_MAX_STMTS * usize(ssz), 8) as *mut PgStmtSlot
+        let portals = pill_alloc_zeroed(PG_MAX_PORTALS * usize(psz), 8) as *mut PgPortalSlot
+        var i: usize = 0
+        while i < PG_MAX_PORTALS {
+            portals[i].res = sql_result_new()
+            i += 1
+        }
+        return PgExtState { stmts: stmts, portals: portals, sync_failed: false }
+    }
+}
+
+fn pg_stmt_clear(s: *mut PgStmtSlot) {
+    unsafe {
+        if s[0].active and (s[0].query as usize) != 0 and s[0].query_len > 0 {
+            pill_alloc_free(s[0].query, s[0].query_len + 1, 1)
+        }
+        s[0].active = false
+        s[0].name_len = 0
+        s[0].query = 0 as *mut u8
+        s[0].query_len = 0
+        s[0].param_count = 0
+    }
+}
+
+fn pg_portal_clear(p: *mut PgPortalSlot) {
+    unsafe {
+        var pl = p
+        if pl[0].active and (pl[0].bound_sql as usize) != 0 and pl[0].bound_len > 0 {
+            pill_alloc_free(pl[0].bound_sql, pl[0].bound_len + 1, 1)
+        }
+        let old_res = pl[0].res
+        pl[0].res = sql_result_new()
+        let _dr = old_res
+        pl[0].active = false
+        pl[0].name_len = 0
+        pl[0].bound_sql = 0 as *mut u8
+        pl[0].bound_len = 0
+        pl[0].executed = false
+        pl[0].next_row = 0
+    }
+}
+
+pub fn pg_ext_free(ext: inout PgExtState) {
+    unsafe {
+        if (ext.stmts as usize) != 0 {
+            var i: usize = 0
+            while i < PG_MAX_STMTS {
+                pg_stmt_clear(&ext.stmts[i])
+                i += 1
+            }
+            let ssz = @size_of(PgStmtSlot)
+            pill_alloc_free(ext.stmts as *mut u8, PG_MAX_STMTS * usize(ssz), 8)
+            ext.stmts = 0 as *mut PgStmtSlot
+        }
+        if (ext.portals as usize) != 0 {
+            var i: usize = 0
+            while i < PG_MAX_PORTALS {
+                pg_portal_clear(&ext.portals[i])
+                i += 1
+            }
+            let psz = @size_of(PgPortalSlot)
+            pill_alloc_free(ext.portals as *mut u8, PG_MAX_PORTALS * usize(psz), 8)
+            ext.portals = 0 as *mut PgPortalSlot
+        }
+    }
+}
+
+fn name_eq(buf: *u8, blen: usize, s: [u8]) -> bool {
+    if blen != s.len { return false }
+    var i: usize = 0
+    unsafe {
+        while i < blen {
+            if buf[i] != s[i] { return false }
+            i += 1
+        }
+    }
+    return true
+}
+
+fn copy_name(dst: *mut u8, src: [u8]) -> usize {
+    var n = src.len
+    if n > 63 { n = 63 }
+    var i: usize = 0
+    unsafe {
+        while i < n { dst[i] = src[i]; i += 1 }
+    }
+    return n
+}
+
+fn read_cstr(body: [u8], pos: inout usize, out_start: inout usize, out_len: inout usize) -> bool {
+    if pos >= body.len { return false }
+    out_start = pos
+    var i = pos
+    while i < body.len and body[i] != 0 { i += 1 }
+    if i >= body.len { return false }
+    out_len = i - pos
+    pos = i + 1
+    return true
+}
+
+fn find_stmt(ext: let PgExtState, name: [u8]) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < PG_MAX_STMTS {
+            if ext.stmts[i].active and name_eq((&ext.stmts[i].name[0]) as *u8, ext.stmts[i].name_len, name) {
+                return i32(i)
+            }
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn alloc_stmt(ext: inout PgExtState, name: [u8]) -> i32 {
+    let existing = find_stmt(ext, name)
+    if existing >= 0 {
+        unsafe { pg_stmt_clear(&ext.stmts[usize(existing)]) }
+        return existing
+    }
+    unsafe {
+        var i: usize = 0
+        while i < PG_MAX_STMTS {
+            if not ext.stmts[i].active { return i32(i) }
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn find_portal(ext: let PgExtState, name: [u8]) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < PG_MAX_PORTALS {
+            if ext.portals[i].active and name_eq((&ext.portals[i].name[0]) as *u8, ext.portals[i].name_len, name) {
+                return i32(i)
+            }
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn alloc_portal(ext: inout PgExtState, name: [u8]) -> i32 {
+    let existing = find_portal(ext, name)
+    if existing >= 0 {
+        unsafe { pg_portal_clear(&ext.portals[usize(existing)]) }
+        return existing
+    }
+    unsafe {
+        var i: usize = 0
+        while i < PG_MAX_PORTALS {
+            if not ext.portals[i].active { return i32(i) }
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn count_placeholders(q: [u8]) -> usize {
+    var max_p: usize = 0
+    var i: usize = 0
+    var in_sq = false
+    var in_dq = false
+    while i < q.len {
+        let ch = q[i]
+        if in_sq {
+            if ch == b'\'' {
+                if i + 1 < q.len and q[i + 1] == b'\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1; continue
+        }
+        if in_dq {
+            if ch == b'"' { in_dq = false }
+            i += 1; continue
+        }
+        if ch == b'-' and i + 1 < q.len and q[i + 1] == b'-' {
+            i += 2
+            while i < q.len and q[i] != b'\n' { i += 1 }
+            continue
+        }
+        if ch == b'\'' { in_sq = true; i += 1; continue }
+        if ch == b'"' { in_dq = true; i += 1; continue }
+        if ch == b'$' and i + 1 < q.len and q[i + 1] >= b'1' and q[i + 1] <= b'9' {
+            var num: usize = 0
+            var j = i + 1
+            while j < q.len and q[j] >= b'0' and q[j] <= b'9' {
+                num = num * 10 + usize(q[j] - b'0')
+                j += 1
+            }
+            if num <= PG_MAX_PARAMS and num > max_p { max_p = num }
+            i = j; continue
+        }
+        i += 1
+    }
+    return max_p
+}
+
+fn is_valid_int_text(s: [u8]) -> bool {
+    if s.len == 0 or s.len > 20 { return false }
+    var i: usize = 0
+    if s[0] == b'-' {
+        if s.len == 1 { return false }
+        i = 1
+    }
+    if s.len - i > 1 and s[i] == b'0' { return false }
+    while i < s.len {
+        if s[i] < b'0' or s[i] > b'9' { return false }
+        i += 1
+    }
+    return true
+}
+
+fn emit_bound_param(out: inout PgBuf, val: [u8], is_null: bool, oid: u32) -> bool {
+    if is_null {
+        pgbuf_push_bytes(inout out, "NULL")
+        return true
+    }
+    if oid == PG_OID_INT8 or oid == PG_OID_INT4 or oid == PG_OID_INT2 {
+        if not is_valid_int_text(val) { return false }
+        pgbuf_push_bytes(inout out, val)
+        return true
+    }
+    if oid == 0 and is_valid_int_text(val) {
+        pgbuf_push_bytes(inout out, val)
+        return true
+    }
+    // Safe SQL string literal quoting (double every single quote)
+    pgbuf_push_u8(inout out, b'\'')
+    var i: usize = 0
+    while i < val.len {
+        if val[i] == b'\'' {
+            pgbuf_push_u8(inout out, b'\'')
+            pgbuf_push_u8(inout out, b'\'')
+        } else {
+            pgbuf_push_u8(inout out, val[i])
+        }
+        i += 1
+    }
+    pgbuf_push_u8(inout out, b'\'')
+    return true
+}
+
+fn bind_query_params(
+    q: [u8],
+    oids: *u32,
+    p_starts: *usize,
+    p_lens: *usize,
+    p_nulls: *u8,
+    p_cnt: usize,
+    out: inout PgBuf,
+) -> bool {
+    var i: usize = 0
+    var in_sq = false
+    var in_dq = false
+    unsafe {
+        while i < q.len {
+            let ch = q[i]
+            if in_sq {
+                pgbuf_push_u8(inout out, ch)
+                if ch == b'\'' {
+                    if i + 1 < q.len and q[i + 1] == b'\'' {
+                        pgbuf_push_u8(inout out, b'\'')
+                        i += 2; continue
+                    }
+                    in_sq = false
+                }
+                i += 1; continue
+            }
+            if in_dq {
+                pgbuf_push_u8(inout out, ch)
+                if ch == b'"' { in_dq = false }
+                i += 1; continue
+            }
+            if ch == b'-' and i + 1 < q.len and q[i + 1] == b'-' {
+                pgbuf_push_u8(inout out, ch)
+                pgbuf_push_u8(inout out, b'-')
+                i += 2
+                while i < q.len and q[i] != b'\n' {
+                    pgbuf_push_u8(inout out, q[i])
+                    i += 1
+                }
+                continue
+            }
+            if ch == b'\'' { in_sq = true; pgbuf_push_u8(inout out, ch); i += 1; continue }
+            if ch == b'"' { in_dq = true; pgbuf_push_u8(inout out, ch); i += 1; continue }
+            if ch == b'$' and i + 1 < q.len and q[i + 1] >= b'1' and q[i + 1] <= b'9' {
+                var num: usize = 0
+                var j = i + 1
+                while j < q.len and q[j] >= b'0' and q[j] <= b'9' {
+                    num = num * 10 + usize(q[j] - b'0')
+                    j += 1
+                }
+                if num < 1 or num > p_cnt { return false }
+                let pi = num - 1
+                let val = make_slice(p_starts[pi] as *u8, p_lens[pi])
+                if not emit_bound_param(inout out, val, p_nulls[pi] != 0, oids[pi]) {
+                    return false
+                }
+                i = j; continue
+            }
+            pgbuf_push_u8(inout out, ch)
+            i += 1
+        }
+    }
+    return true
+}
+
+fn ensure_portal_executed(eng: inout SqlEngine, p: *mut PgPortalSlot) {
+    unsafe {
+        var pl = p
+        if pl[0].executed { return }
+        let q = make_slice(pl[0].bound_sql as *u8, pl[0].bound_len)
+        let old = pl[0].res
+        pl[0].res = sql_exec(inout eng, q)
+        let _d = old
+        pl[0].executed = true
+        pl[0].next_row = 0
+    }
+}
+
+pub fn pg_ext_handle_msg(tr: inout PgTransport, mtype: u8, body: [u8], eng: inout SqlEngine, ext: inout PgExtState) -> bool {
+    if mtype == b'H' {
+        return true
+    }
+    if mtype == b'S' {
+        ext.sync_failed = false
+        var tx_st: u8 = b'I'
+        if eng.in_tx { tx_st = b'T' }
+        return pg_send_ready(inout tr, tx_st)
+    }
+    if ext.sync_failed {
+        return true
+    }
+
+    if mtype == b'P' {
+        var pos: usize = 0
+        var ns: usize = 0; var nl: usize = 0
+        var qs: usize = 0; var ql: usize = 0
+        if not read_cstr(body, inout pos, inout ns, inout nl) or not read_cstr(body, inout pos, inout qs, inout ql) {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "08P01", "malformed Parse message")
+            return true
+        }
+        if pos + 2 > body.len {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "08P01", "truncated Parse parameter count")
+            return true
+        }
+        let n_oids = usize(unsafe { read_u16_be(((body.ptr as usize) + pos) as *u8) })
+        pos += 2
+        if n_oids > PG_MAX_PARAMS or pos + n_oids * 4 > body.len {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "08P01", "invalid Parse parameter OIDs")
+            return true
+        }
+        let sname = unsafe { make_slice(((body.ptr as usize) + ns) as *u8, nl) }
+        let qstr = unsafe { make_slice(((body.ptr as usize) + qs) as *u8, ql) }
+        let slot_i = alloc_stmt(inout ext, sname)
+        if slot_i < 0 {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "54000", "prepared statement limit exceeded")
+            return true
+        }
+        unsafe {
+            var sp = &ext.stmts[usize(slot_i)]
+            sp[0].active = true
+            sp[0].name_len = copy_name((&sp[0].name[0]) as *mut u8, sname)
+            let qbuf = pill_alloc_zeroed(ql + 1, 1)
+            var i: usize = 0
+            while i < ql { qbuf[i] = qstr[i]; i += 1 }
+            sp[0].query = qbuf
+            sp[0].query_len = ql
+            var pc = count_placeholders(qstr)
+            if n_oids > pc { pc = n_oids }
+            sp[0].param_count = pc
+            i = 0
+            while i < PG_MAX_PARAMS { sp[0].param_oids[i] = 0; i += 1 }
+            i = 0
+            while i < n_oids {
+                sp[0].param_oids[i] = read_u32_be(((body.ptr as usize) + pos + i * 4) as *u8)
+                i += 1
+            }
+        }
+        return pg_send_empty_body(inout tr, b'1')
+    }
+
+    if mtype == b'B' {
+        var pos: usize = 0
+        var ps: usize = 0; var pl: usize = 0
+        var ss: usize = 0; var sl: usize = 0
+        if not read_cstr(body, inout pos, inout ps, inout pl) or not read_cstr(body, inout pos, inout ss, inout sl) {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "08P01", "malformed Bind message")
+            return true
+        }
+        let pname = unsafe { make_slice(((body.ptr as usize) + ps) as *u8, pl) }
+        let sname = unsafe { make_slice(((body.ptr as usize) + ss) as *u8, sl) }
+        let sidx_i = find_stmt(ext, sname)
+        if sidx_i < 0 {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "26000", "prepared statement does not exist")
+            return true
+        }
+        if pos + 2 > body.len {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "08P01", "truncated Bind format codes")
+            return true
+        }
+        let n_fc = usize(unsafe { read_u16_be(((body.ptr as usize) + pos) as *u8) })
+        pos += 2 + n_fc * 2
+        if pos + 2 > body.len {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "08P01", "truncated Bind param count")
+            return true
+        }
+        let n_params = usize(unsafe { read_u16_be(((body.ptr as usize) + pos) as *u8) })
+        pos += 2
+        if n_params > PG_MAX_PARAMS {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "08P01", "too many Bind parameters")
+            return true
+        }
+        var p_starts: [usize; 16] = [0; 16]
+        var p_lens: [usize; 16] = [0; 16]
+        var p_nulls: [u8; 16] = [0; 16]
+        var pi: usize = 0
+        while pi < n_params {
+            if pos + 4 > body.len {
+                ext.sync_failed = true
+                let _e = pg_send_error(inout tr, "08P01", "truncated Bind parameter length")
+                return true
+            }
+            let plen_u = unsafe { read_u32_be(((body.ptr as usize) + pos) as *u8) }
+            pos += 4
+            if plen_u == 0xFFFFFFFF {
+                p_nulls[pi] = 1
+            } else {
+                let plen = usize(plen_u)
+                if pos + plen > body.len {
+                    ext.sync_failed = true
+                    let _e = pg_send_error(inout tr, "08P01", "truncated Bind parameter body")
+                    return true
+                }
+                p_starts[pi] = (body.ptr as usize) + pos
+                p_lens[pi] = plen
+                pos += plen
+            }
+            pi += 1
+        }
+        var out_sql = pgbuf_new(256)
+        unsafe {
+            let sp = &ext.stmts[usize(sidx_i)]
+            let qstr = make_slice(sp[0].query as *u8, sp[0].query_len)
+            if not bind_query_params(
+                qstr,
+                (&sp[0].param_oids[0]) as *u32,
+                (&p_starts[0]) as *usize,
+                (&p_lens[0]) as *usize,
+                (&p_nulls[0]) as *u8,
+                n_params,
+                inout out_sql,
+            ) {
+                ext.sync_failed = true
+                let _e = pg_send_error(inout tr, "22P02", "invalid Bind parameter value or missing index")
+                return true
+            }
+        }
+        let pidx_i = alloc_portal(inout ext, pname)
+        if pidx_i < 0 {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "54000", "portal limit exceeded")
+            return true
+        }
+        unsafe {
+            var pp = &ext.portals[usize(pidx_i)]
+            pp[0].active = true
+            pp[0].name_len = copy_name((&pp[0].name[0]) as *mut u8, pname)
+            let bbuf = pill_alloc_zeroed(out_sql.len + 1, 1)
+            var bi: usize = 0
+            while bi < out_sql.len { bbuf[bi] = out_sql.ptr[bi]; bi += 1 }
+            pp[0].bound_sql = bbuf
+            pp[0].bound_len = out_sql.len
+            pp[0].executed = false
+            pp[0].next_row = 0
+        }
+        return pg_send_empty_body(inout tr, b'2')
+    }
+
+    if mtype == b'D' {
+        if body.len < 2 {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "08P01", "malformed Describe message")
+            return true
+        }
+        let kind = body[0]
+        var pos: usize = 1
+        var ns: usize = 0; var nl: usize = 0
+        if not read_cstr(body, inout pos, inout ns, inout nl) {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "08P01", "malformed Describe target name")
+            return true
+        }
+        let target = unsafe { make_slice(((body.ptr as usize) + ns) as *u8, nl) }
+        if kind == b'S' {
+            let sidx_i = find_stmt(ext, target)
+            if sidx_i < 0 {
+                ext.sync_failed = true
+                let _e = pg_send_error(inout tr, "26000", "prepared statement does not exist")
+                return true
+            }
+            var pd = pgbuf_new(64)
+            unsafe {
+                let sp = &ext.stmts[usize(sidx_i)]
+                pgbuf_push_u16_be(inout pd, u16(sp[0].param_count))
+                var i: usize = 0
+                while i < sp[0].param_count {
+                    pgbuf_push_u32_be(inout pd, sp[0].param_oids[i])
+                    i += 1
+                }
+            }
+            if not pg_send_frame(inout tr, b't', pd) { return false }
+            return pg_send_no_data(inout tr)
+        }
+        if kind == b'P' {
+            let pidx_i = find_portal(ext, target)
+            if pidx_i < 0 {
+                ext.sync_failed = true
+                let _e = pg_send_error(inout tr, "34000", "portal does not exist")
+                return true
+            }
+            unsafe {
+                var pp = &ext.portals[usize(pidx_i)]
+                ensure_portal_executed(inout eng, pp)
+                if pp[0].res.is_error {
+                    ext.sync_failed = true
+                    let emsg = make_slice((&pp[0].res.err_msg[0]) as *u8, pp[0].res.err_len)
+                    let _e = pg_send_error(inout tr, "42000", emsg)
+                    return true
+                }
+                if pp[0].res.has_rows {
+                    return pg_send_row_desc(inout tr, pp[0].res)
+                }
+                return pg_send_no_data(inout tr)
+            }
+        }
+        ext.sync_failed = true
+        let _e = pg_send_error(inout tr, "08P01", "invalid Describe target type")
+        return true
+    }
+
+    if mtype == b'E' {
+        var pos: usize = 0
+        var ps: usize = 0; var pl: usize = 0
+        if not read_cstr(body, inout pos, inout ps, inout pl) or pos + 4 > body.len {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "08P01", "malformed Execute message")
+            return true
+        }
+        let pname = unsafe { make_slice(((body.ptr as usize) + ps) as *u8, pl) }
+        let max_rows = usize(unsafe { read_u32_be(((body.ptr as usize) + pos) as *u8) })
+        let pidx_i = find_portal(ext, pname)
+        if pidx_i < 0 {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "34000", "portal does not exist")
+            return true
+        }
+        unsafe {
+            var pp = &ext.portals[usize(pidx_i)]
+            ensure_portal_executed(inout eng, pp)
+            if pp[0].res.is_error {
+                ext.sync_failed = true
+                let emsg = make_slice((&pp[0].res.err_msg[0]) as *u8, pp[0].res.err_len)
+                let _e = pg_send_error(inout tr, "42000", emsg)
+                return true
+            }
+            if pp[0].res.has_rows {
+                var sent: usize = 0
+                while pp[0].next_row < pp[0].res.row_count {
+                    if max_rows > 0 and sent >= max_rows {
+                        return pg_send_empty_body(inout tr, b's') // PortalSuspended
+                    }
+                    if not pg_send_data_row(inout tr, pp[0].res, pp[0].next_row) { return false }
+                    pp[0].next_row += 1
+                    sent += 1
+                }
+            }
+            let tag = make_slice((&pp[0].res.cmd_tag[0]) as *u8, pp[0].res.cmd_len)
+            if tag.len == 0 {
+                return pg_send_empty_query(inout tr)
+            }
+            return pg_send_cmd_complete(inout tr, tag)
+        }
+    }
+
+    if mtype == b'C' {
+        if body.len < 2 {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "08P01", "malformed Close message")
+            return true
+        }
+        let kind = body[0]
+        var pos: usize = 1
+        var ns: usize = 0; var nl: usize = 0
+        if not read_cstr(body, inout pos, inout ns, inout nl) {
+            ext.sync_failed = true
+            let _e = pg_send_error(inout tr, "08P01", "malformed Close name")
+            return true
+        }
+        let target = unsafe { make_slice(((body.ptr as usize) + ns) as *u8, nl) }
+        if kind == b'S' {
+            let idx = find_stmt(ext, target)
+            if idx >= 0 { unsafe { pg_stmt_clear(&ext.stmts[usize(idx)]) } }
+        } else if kind == b'P' {
+            let idx = find_portal(ext, target)
+            if idx >= 0 { unsafe { pg_portal_clear(&ext.portals[usize(idx)]) } }
+        }
+        return pg_send_empty_body(inout tr, b'3')
+    }
+
+    ext.sync_failed = true
+    let _e = pg_send_error(inout tr, "0A000", "unsupported PostgreSQL wire message")
+    return true
+}

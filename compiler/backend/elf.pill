@@ -25,7 +25,9 @@ pub fn elf_is_syscall_extern(name: [u8]) -> bool {
     if bytes_eq(name, "fcntl") or bytes_eq(name, "getcwd") or bytes_eq(name, "rename") or bytes_eq(name, "mkdir") or bytes_eq(name, "rmdir") { return true }
     if bytes_eq(name, "futex") or bytes_eq(name, "getdents64") or bytes_eq(name, "clock_gettime") { return true }
     if bytes_eq(name, "epoll_wait") or bytes_eq(name, "epoll_ctl") or bytes_eq(name, "epoll_create1") or bytes_eq(name, "getrandom") { return true }
-    if bytes_eq(name, "gettid") or bytes_eq(name, "pill_linux_clone") { return true }
+    if bytes_eq(name, "gettid") or bytes_eq(name, "pill_linux_clone") or bytes_eq(name, "pill_linux_heap_state") { return true }
+    if bytes_eq(name, "pread64") or bytes_eq(name, "pwrite64") or bytes_eq(name, "flock") or bytes_eq(name, "fsync") or bytes_eq(name, "fdatasync") or bytes_eq(name, "ftruncate") or bytes_eq(name, "fallocate") { return true }
+    if bytes_eq(name, "io_uring_setup") or bytes_eq(name, "io_uring_enter") or bytes_eq(name, "io_uring_register") { return true }
     return false
 }
 
@@ -303,6 +305,71 @@ pub fn elf_emit_syscall_stub(cb: inout CodeBuf, name: [u8]) -> bool {
         cb_ret(inout cb)
         return true
     }
+    if bytes_eq(name, "pread64") {
+        cb_mov_rr(inout cb, REG_R10(), REG_RCX())
+        cb_mov_ri64(inout cb, REG_RAX(), 17)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "pwrite64") {
+        cb_mov_rr(inout cb, REG_R10(), REG_RCX())
+        cb_mov_ri64(inout cb, REG_RAX(), 18)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "flock") {
+        cb_mov_ri64(inout cb, REG_RAX(), 73)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "fsync") {
+        cb_mov_ri64(inout cb, REG_RAX(), 74)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "fdatasync") {
+        cb_mov_ri64(inout cb, REG_RAX(), 75)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "ftruncate") {
+        cb_mov_ri64(inout cb, REG_RAX(), 77)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "fallocate") {
+        cb_mov_rr(inout cb, REG_R10(), REG_RCX())
+        cb_mov_ri64(inout cb, REG_RAX(), 285)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "io_uring_setup") {
+        cb_mov_ri64(inout cb, REG_RAX(), 425)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "io_uring_enter") {
+        cb_mov_rr(inout cb, REG_R10(), REG_RCX()) // kernel arg3 is R10, SysV arg3 is RCX
+        cb_mov_ri64(inout cb, REG_RAX(), 426)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
+    if bytes_eq(name, "io_uring_register") {
+        cb_mov_rr(inout cb, REG_R10(), REG_RCX()) // kernel arg3 is R10, SysV arg3 is RCX
+        cb_mov_ri64(inout cb, REG_RAX(), 427)
+        cb_emit2(inout cb, 0x0F, 0x05)
+        cb_ret(inout cb)
+        return true
+    }
     if bytes_eq(name, "pill_linux_clone") {
         // pill_linux_clone(flags=rdi, stack_top=rsi, ptid=rdx, ctid=rcx, entry=r8, arg=r9) -> i64
         // Push (entry, arg) onto 16-byte-aligned child stack; child returns via SYS_exit(60).
@@ -332,6 +399,16 @@ pub fn elf_emit_syscall_stub(cb: inout CodeBuf, name: [u8]) -> bool {
         cb_ret(inout cb)
         return true
     }
+    if bytes_eq(name, "pill_linux_heap_state") {
+        // Returns RIP-relative address of the 4 KB zero-initialized RW .bss slab allocator page.
+        cb_emit3(inout cb, 0x48, 0x8D, 0x05)
+        let patch = i32(cb.bytes.len)
+        cb_emit32(inout cb, 0)
+        let next = i32(cb.bytes.len)
+        cb_add_reloc(inout cb, patch, next, RELOC_IAT(), 0, 0)
+        cb_ret(inout cb)
+        return true
+    }
     if bytes_eq(name, "syscall") {
         // syscall(num=rdi, a0=rsi, a1=rdx, a2=rcx, a3=r8, a4=r9, a5=[rsp+8])
         cb_mov_rr(inout cb, REG_RAX(), REG_RDI())
@@ -356,6 +433,17 @@ fn elf_write_phdr(out: *mut u8, off: usize, p_type: u32, p_flags: u32, p_offset:
     write_u64_at(out, off + 24, p_vaddr)
     write_u64_at(out, off + 32, p_filesz)
     write_u64_at(out, off + 40, p_filesz)
+    write_u64_at(out, off + 48, p_align)
+}
+
+fn elf_write_phdr_memsz(out: *mut u8, off: usize, p_type: u32, p_flags: u32, p_offset: u64, p_vaddr: u64, p_filesz: u64, p_memsz: u64, p_align: u64) {
+    write_u32_at(out, off + 0, p_type)
+    write_u32_at(out, off + 4, p_flags)
+    write_u64_at(out, off + 8, p_offset)
+    write_u64_at(out, off + 16, p_vaddr)
+    write_u64_at(out, off + 24, p_vaddr)
+    write_u64_at(out, off + 32, p_filesz)
+    write_u64_at(out, off + 40, p_memsz)
     write_u64_at(out, off + 48, p_align)
 }
 
@@ -403,16 +491,19 @@ pub fn elf_write_exe_ex(
         let rdata_off = elf_align_up_u64(text_seg_sz, page_sz)
         let rdata_sz = u64(rdata.len)
 
-        // PT_LOAD[0] (headers R), PT_LOAD[1] (.text R|X), optional PT_LOAD[2] (.rodata R), PT_GNU_STACK (R|W)
-        var num_ph: u16 = 3
+        // PT_LOAD[0] (headers R), PT_LOAD[1] (.text R|X), optional PT_LOAD[2] (.rodata R),
+        // zero-file-size RW .bss PT_LOAD (4 KB slab state), PT_GNU_STACK (R|W)
+        var num_ph: u16 = 4
         var end_load = text_seg_sz
         if rdata_sz > 0 {
-            num_ph = 4
+            num_ph = 5
             end_load = rdata_off + rdata_sz
         }
+        let bss_vaddr = elf_align_up_u64(end_load, page_sz)
+        let bss_sz: u64 = 0x1000
 
         // Patch x86-64 RIP-relative relocations (no-op if code.relocs is empty, e.g. ARM64)
-        cb_patch(inout code, u32(text_off), u32(rdata_off), 0)
+        cb_patch(inout code, u32(text_off), u32(rdata_off), u32(bss_vaddr))
 
         let has_debug = dbg_line.len > 0 or fn_names.len > 0
         var shstrtab = bytebuf_new(128)
@@ -511,12 +602,14 @@ pub fn elf_write_exe_ex(
         elf_write_phdr(out, 64, 1, 4, 0, base_vaddr, text_off, page_sz)
         // PT_LOAD[1]: .text (PF_R | PF_X = 5)
         elf_write_phdr(out, 120, 1, 5, text_off, base_vaddr + text_off, text_sz, page_sz)
-        // PT_LOAD[2]: .rodata (PF_R = 4) + PT_GNU_STACK (0x6474e551, PF_R | PF_W = 6)
+        // PT_LOAD[2]: .rodata (PF_R = 4), zero-file-size RW .bss (PF_R|PF_W = 6), PT_GNU_STACK (0x6474e551, PF_R|PF_W = 6)
         if rdata_sz > 0 {
             elf_write_phdr(out, 176, 1, 4, rdata_off, base_vaddr + rdata_off, rdata_sz, page_sz)
-            elf_write_phdr(out, 232, 0x6474E551, 6, 0, 0, 0, 16)
+            elf_write_phdr_memsz(out, 232, 1, 6, 0, base_vaddr + bss_vaddr, 0, bss_sz, page_sz)
+            elf_write_phdr(out, 288, 0x6474E551, 6, 0, 0, 0, 16)
         } else {
-            elf_write_phdr(out, 176, 0x6474E551, 6, 0, 0, 0, 16)
+            elf_write_phdr_memsz(out, 176, 1, 6, 0, base_vaddr + bss_vaddr, 0, bss_sz, page_sz)
+            elf_write_phdr(out, 232, 0x6474E551, 6, 0, 0, 0, 16)
         }
 
         if text_sz > 0 {

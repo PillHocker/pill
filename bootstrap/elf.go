@@ -22,7 +22,8 @@ func isLinuxSyscallExtern(name string) bool {
 		"fcntl", "getcwd", "rename", "mkdir", "rmdir",
 		"futex", "getdents64", "clock_gettime",
 		"epoll_wait", "epoll_ctl", "epoll_create1", "getrandom",
-		"gettid", "pill_linux_clone",
+		"gettid", "pill_linux_clone", "pill_linux_heap_state",
+		"io_uring_setup", "io_uring_enter", "io_uring_register",
 		"syscall":
 		return true
 	}
@@ -223,6 +224,61 @@ func emitLinuxSyscallStub(cb *CodeBuf, name string) bool {
 		cb.emit(0x0F, 0x05)
 		cb.Ret()
 		return true
+	case "pread64":
+		cb.MovRR(R10, RCX)
+		cb.MovRI64(RAX, 17)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "pwrite64":
+		cb.MovRR(R10, RCX)
+		cb.MovRI64(RAX, 18)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "flock":
+		cb.MovRI64(RAX, 73)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "fsync":
+		cb.MovRI64(RAX, 74)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "fdatasync":
+		cb.MovRI64(RAX, 75)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "ftruncate":
+		cb.MovRI64(RAX, 77)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "fallocate":
+		cb.MovRR(R10, RCX)
+		cb.MovRI64(RAX, 285)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "io_uring_setup":
+		cb.MovRI64(RAX, 425)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "io_uring_enter":
+		cb.MovRR(R10, RCX)
+		cb.MovRI64(RAX, 426)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
+	case "io_uring_register":
+		cb.MovRR(R10, RCX)
+		cb.MovRI64(RAX, 427)
+		cb.emit(0x0F, 0x05)
+		cb.Ret()
+		return true
 	case "pill_linux_clone":
 		cb.emit(0x48, 0x83, 0xEE, 0x10) // sub rsi, 16
 		cb.emit(0x4C, 0x89, 0x06)       // mov [rsi], r8
@@ -241,6 +297,13 @@ func emitLinuxSyscallStub(cb *CodeBuf, name string) bool {
 		cb.emit(0xB8, 0x3C, 0x00, 0x00, 0x00)
 		cb.emit(0x0F, 0x05) // syscall (SYS_exit single thread)
 		cb.emit(0xF4)       // hlt
+		cb.Ret()
+		return true
+	case "pill_linux_heap_state":
+		cb.emit(0x48, 0x8D, 0x05)
+		patch := len(cb.Bytes)
+		cb.emit32(0)
+		cb.Relocs = append(cb.Relocs, Reloc{PatchOff: patch, NextOff: len(cb.Bytes), Kind: RelocIAT, Target: 0})
 		cb.Ret()
 		return true
 	case "syscall":
@@ -267,8 +330,10 @@ func WriteELF64(outPath string, code *CodeBuf, rdata []byte) error {
 	textAligned := alignUpU32(textSize, elfPageSize)
 	rdataOff := elfTextOff + textAligned
 	rdataSize := uint32(len(rdata))
+	bssVAddr := alignUpU32(rdataOff+rdataSize, elfPageSize)
+	const bssSize uint64 = 0x1000
 
-	code.Patch(elfTextOff, rdataOff, 0)
+	code.Patch(elfTextOff, rdataOff, bssVAddr)
 
 	totalSize := int(rdataOff + rdataSize)
 	buf := make([]byte, totalSize)
@@ -291,7 +356,7 @@ func WriteELF64(outPath string, code *CodeBuf, rdata []byte) error {
 	binary.LittleEndian.PutUint32(buf[48:], 0)                               // e_flags
 	binary.LittleEndian.PutUint16(buf[52:], 64)                              // e_ehsize
 	binary.LittleEndian.PutUint16(buf[54:], 56)                              // e_phentsize
-	binary.LittleEndian.PutUint16(buf[56:], 4)                               // e_phnum
+	binary.LittleEndian.PutUint16(buf[56:], 5)                               // e_phnum
 	binary.LittleEndian.PutUint16(buf[58:], 64)                              // e_shentsize
 	binary.LittleEndian.PutUint16(buf[60:], 0)                               // e_shnum
 	binary.LittleEndian.PutUint16(buf[62:], 0)                               // e_shstrndx
@@ -329,16 +394,27 @@ func WriteELF64(outPath string, code *CodeBuf, rdata []byte) error {
 	binary.LittleEndian.PutUint64(ph2[40:], uint64(rdataSize))
 	binary.LittleEndian.PutUint64(ph2[48:], uint64(elfPageSize))
 
-	// PHDR 3: PT_GNU_STACK R|W (disables READ_IMPLIES_EXEC; stack and mmap heap stay NX)
+	// PHDR 3: zero-file-size RW .bss PT_LOAD (4 KB slab allocator state, NX)
 	ph3 := buf[232 : 232+56]
-	binary.LittleEndian.PutUint32(ph3[0:], 0x6474E551) // PT_GNU_STACK
-	binary.LittleEndian.PutUint32(ph3[4:], 6)          // PF_R | PF_W
+	binary.LittleEndian.PutUint32(ph3[0:], 1) // PT_LOAD
+	binary.LittleEndian.PutUint32(ph3[4:], 6) // PF_R | PF_W
 	binary.LittleEndian.PutUint64(ph3[8:], 0)
-	binary.LittleEndian.PutUint64(ph3[16:], 0)
-	binary.LittleEndian.PutUint64(ph3[24:], 0)
+	binary.LittleEndian.PutUint64(ph3[16:], elfBaseVAddr+uint64(bssVAddr))
+	binary.LittleEndian.PutUint64(ph3[24:], elfBaseVAddr+uint64(bssVAddr))
 	binary.LittleEndian.PutUint64(ph3[32:], 0)
-	binary.LittleEndian.PutUint64(ph3[40:], 0)
-	binary.LittleEndian.PutUint64(ph3[48:], 16)
+	binary.LittleEndian.PutUint64(ph3[40:], bssSize)
+	binary.LittleEndian.PutUint64(ph3[48:], uint64(elfPageSize))
+
+	// PHDR 4: PT_GNU_STACK R|W (disables READ_IMPLIES_EXEC; stack and mmap heap stay NX)
+	ph4 := buf[288 : 288+56]
+	binary.LittleEndian.PutUint32(ph4[0:], 0x6474E551) // PT_GNU_STACK
+	binary.LittleEndian.PutUint32(ph4[4:], 6)          // PF_R | PF_W
+	binary.LittleEndian.PutUint64(ph4[8:], 0)
+	binary.LittleEndian.PutUint64(ph4[16:], 0)
+	binary.LittleEndian.PutUint64(ph4[24:], 0)
+	binary.LittleEndian.PutUint64(ph4[32:], 0)
+	binary.LittleEndian.PutUint64(ph4[40:], 0)
+	binary.LittleEndian.PutUint64(ph4[48:], 16)
 
 	copy(buf[elfTextOff:], code.Bytes)
 	copy(buf[rdataOff:], rdata)

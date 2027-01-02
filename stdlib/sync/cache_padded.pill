@@ -1,0 +1,45 @@
+// stdlib/sync/cache_padded.pill — Cache-line-isolated (`@align(64)`) wrappers to avoid false sharing
+
+import std.sync.atomic { * }
+
+@align(64)
+@unsafe_send
+@unsafe_sync
+pub struct CachePadded[T] {
+    pub value: T,
+}
+
+impl[T] CachePadded[T] {
+    pub pea fn new(v: sink T) -> CachePadded[T] {
+        return Self { value: v }
+    }
+}
+
+@align(64)
+@unsafe_send
+@unsafe_sync
+pub struct CachePaddedAtomicU64 {
+    priv val: i64,
+    priv _pad: [u8; 56],
+}
+
+impl CachePaddedAtomicU64 {
+    pub pea fn new(v: u64) -> CachePaddedAtomicU64 {
+        return Self { val: i64(v), _pad: [0; 56] }
+    }
+    pub pea fn load(inout self, order: i32) -> u64 {
+        return u64(unsafe { atomic_i64_ptr_load(&self.val, order) })
+    }
+    pub pea fn store(inout self, val: u64, order: i32) {
+        unsafe { atomic_i64_ptr_store(&self.val, i64(val), order) }
+    }
+    pub pea fn fetch_add(inout self, delta: u64, order: i32) -> u64 {
+        return u64(unsafe { atomic_i64_ptr_fetch_add(&self.val, i64(delta), order) })
+    }
+    pub pea fn compare_exchange(inout self, expected: u64, desired: u64, order: i32) -> bool {
+        return unsafe { atomic_i64_ptr_cas(&self.val, i64(expected), i64(desired), order) } == i64(expected)
+    }
+    pub pea fn as_mut_ptr(inout self) -> *mut i64 {
+        return unsafe { &self.val }
+    }
+}

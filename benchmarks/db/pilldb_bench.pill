@@ -1,0 +1,272 @@
+// benchmarks/db/pilldb_bench.pill — Head-to-head benchmark harness matching sqlite_bench.c
+// Usage: pilldb_bench <mode> <db_path> [extra]
+
+import std.core.io { * }
+import std.core.os { os_monotonic_ns }
+import std.core.fs { * }
+import std.env { * }
+import std.string { String }
+import std.io.block { * }
+import std.db.db { * }
+
+fn parse_u64(s: [u8]) -> u64 {
+    var v: u64 = 0
+    var i: usize = 0
+    while i < s.len {
+        let b = s[i]
+        if b >= 48 and b <= 57 {
+            v = v * 10 + u64(b - 48)
+        }
+        i += 1
+    }
+    return v
+}
+
+fn str_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn print_kv(ns: u64, check: u64) {
+    print("ns=")
+    print_u64_digits(ns)
+    print(" check=")
+    print_u64_digits(check)
+    println("")
+}
+
+fn run_write_batched(path: [u8], rnd: bool) -> i32 {
+    var dev = direct_file_open(path, FILE_RDWR() | FILE_CREAT() | FILE_TRUNC())
+    if not dev.is_valid() { return 2 }
+    let h = dev.handle()
+    let rc = ply BlockDevice(direct_read_page, direct_write_page, direct_sync, direct_num_pages, direct_truncate_pages) {
+        var db = db_open(h, 2048)
+        var code: i32 = 0
+        if not db.ok { code = 3 }
+        else {
+            let t0 = os_monotonic_ns()
+            var i: u64 = 0
+            while i < 100000 and code == 0 {
+                var key = i
+                if rnd { key = (i * 7919) % 100000 }
+                if not io_is_ok(db_put_uncommitted(inout db, key, key * 3 + 5)) { code = 4 }
+                if ((i + 1) % 1000) == 0 and code == 0 {
+                    if not io_is_ok(db_commit(inout db)) { code = 5 }
+                }
+                i += 1
+            }
+            if code == 0 and not io_is_ok(db_checkpoint(inout db)) { code = 6 }
+            let t1 = os_monotonic_ns()
+            if code == 0 { print_kv(t1 - t0, 100000) }
+        }
+        code
+    }
+    let _c = direct_file_close(inout dev)
+    return rc
+}
+
+fn run_write_dur_1k(path: [u8]) -> i32 {
+    var dev = direct_file_open(path, FILE_RDWR() | FILE_CREAT() | FILE_TRUNC())
+    if not dev.is_valid() { return 2 }
+    let h = dev.handle()
+    let rc = ply BlockDevice(direct_read_page, direct_write_page, direct_sync, direct_num_pages, direct_truncate_pages) {
+        var db = db_open(h, 2048)
+        var code: i32 = 0
+        if not db.ok { code = 3 }
+        else {
+            let t0 = os_monotonic_ns()
+            var i: u64 = 0
+            while i < 1000 and code == 0 {
+                if not io_is_ok(db_put(inout db, i, i * 3 + 5)) { code = 4 }
+                i += 1
+            }
+            let t1 = os_monotonic_ns()
+            if code == 0 { print_kv(t1 - t0, 1000) }
+        }
+        code
+    }
+    let _c = direct_file_close(inout dev)
+    return rc
+}
+
+fn run_read_1m(path: [u8], cache_kb: u64, use_cached: bool) -> i32 {
+    var frames = u32(cache_kb / 4)
+    if frames < 8 { frames = 8 }
+    var dev = direct_file_open(path, FILE_RDONLY())
+    if not dev.is_valid() { return 2 }
+    let h = dev.handle()
+    let rc = ply BlockDevice(direct_read_page, direct_write_page, direct_sync, direct_num_pages, direct_truncate_pages) {
+        var db = db_open(h, frames)
+        var code: i32 = 0
+        if not db.ok { code = 3 }
+        else {
+            if cache_kb >= 4096 {
+                var warm: u64 = 0
+                let _w = db_range_sum(inout db, 0, 99999, inout warm)
+            }
+            var x: u64 = 0x9E3779B97F4A7C15
+            var sum: u64 = 0
+            let t0 = os_monotonic_ns()
+            var i: u64 = 0
+            while i < 1000000 {
+                x = x * 6364136223846793005 + 1442695040888963407
+                let key = (x >> 32) % 100000
+                var v: u64 = 0
+                if use_cached {
+                    let crc = db_get_cached(db, key, inout v)
+                    if crc == 1 {
+                        sum = sum + v
+                    } else if crc == -1 {
+                        var found = false
+                        let _e = db_get(inout db, key, inout v, inout found)
+                        if found { sum = sum + v }
+                    }
+                } else {
+                    var found = false
+                    let _e = db_get(inout db, key, inout v, inout found)
+                    if found { sum = sum + v }
+                }
+                i += 1
+            }
+            let t1 = os_monotonic_ns()
+            print_kv(t1 - t0, sum)
+        }
+        code
+    }
+    let _c = direct_file_close(inout dev)
+    return rc
+}
+
+fn run_scan_prep(path: [u8]) -> i32 {
+    var dev = direct_file_open(path, FILE_RDWR() | FILE_CREAT() | FILE_TRUNC())
+    if not dev.is_valid() { return 2 }
+    let h = dev.handle()
+    let rc = ply BlockDevice(direct_read_page, direct_write_page, direct_sync, direct_num_pages, direct_truncate_pages) {
+        var db = db_open(h, 8192)
+        var code: i32 = 0
+        if not db.ok { code = 3 }
+        else {
+            var i: u64 = 0
+            while i < 500000 and code == 0 {
+                if not io_is_ok(db_put_uncommitted(inout db, i, i * 7 + 3)) { code = 4 }
+                if ((i + 1) % 2000) == 0 and code == 0 {
+                    if not io_is_ok(db_commit(inout db)) { code = 5 }
+                }
+                i += 1
+            }
+            if code == 0 and not io_is_ok(db_checkpoint(inout db)) { code = 6 }
+            if code == 0 { print_kv(0, 500000) }
+        }
+        code
+    }
+    let _c = direct_file_close(inout dev)
+    return rc
+}
+
+fn run_scan_agg(path: [u8], kind: i32) -> i32 {
+    var dev = direct_file_open(path, FILE_RDONLY())
+    if not dev.is_valid() { return 2 }
+    let h = dev.handle()
+    let rc = ply BlockDevice(direct_read_page, direct_write_page, direct_sync, direct_num_pages, direct_truncate_pages) {
+        var db = db_open(h, 8192)
+        var code: i32 = 0
+        if not db.ok { code = 3 }
+        else {
+            // Warm buffer pool once before timing pure scan aggregation.
+            var warm: u64 = 0
+            let _w = db_range_sum(inout db, 0, 499999, inout warm)
+            var res: u64 = 0
+            let t0 = os_monotonic_ns()
+            if kind == 0 { let _e = db_range_sum(inout db, 0, 499999, inout res) }
+            else if kind == 1 { let _e = db_range_sum_scalar(inout db, 0, 499999, inout res) }
+            else if kind == 2 { let _e = db_range_count_gt(inout db, 0, 499999, 1750000, inout res) }
+            else { let _e = db_range_count_gt_scalar(inout db, 0, 499999, 1750000, inout res) }
+            let t1 = os_monotonic_ns()
+            print_kv(t1 - t0, res)
+        }
+        code
+    }
+    let _c = direct_file_close(inout dev)
+    return rc
+}
+
+fn run_rec_prep(path: [u8]) -> i32 {
+    var dev = direct_file_open(path, FILE_RDWR() | FILE_CREAT() | FILE_TRUNC())
+    if not dev.is_valid() { return 2 }
+    let h = dev.handle()
+    let rc = ply BlockDevice(direct_read_page, direct_write_page, direct_sync, direct_num_pages, direct_truncate_pages) {
+        var db = db_open(h, 2048)
+        db.auto_checkpoint = false
+        var code: i32 = 0
+        if not db.ok { code = 3 }
+        else {
+            var i: u64 = 0
+            while i < 10000 and code == 0 {
+                if not io_is_ok(db_put_uncommitted(inout db, i, i * 3 + 5)) { code = 4 }
+                i += 1
+            }
+            if code == 0 and not io_is_ok(db_commit(inout db)) { code = 5 }
+            if code == 0 { print_kv(0, 10000) }
+        }
+        code
+    }
+    let _c = direct_file_close(inout dev)
+    return rc
+}
+
+fn run_rec_open(path: [u8]) -> i32 {
+    var dev = direct_file_open(path, FILE_RDWR())
+    if not dev.is_valid() { return 2 }
+    let h = dev.handle()
+    let rc = ply BlockDevice(direct_read_page, direct_write_page, direct_sync, direct_num_pages, direct_truncate_pages) {
+        let t0 = os_monotonic_ns()
+        var db = db_open(h, 2048)
+        var v: u64 = 0
+        var found = false
+        if db.ok {
+            let _e = db_get(inout db, 9999, inout v, inout found)
+        }
+        let t1 = os_monotonic_ns()
+        print_kv(t1 - t0, v)
+        var code: i32 = 0
+        if not db.ok or not found or v != 9999 * 3 + 5 or db_wal_replayed(db) != 10000 { code = 3 }
+        code
+    }
+    let _c = direct_file_close(inout dev)
+    return rc
+}
+
+fn main() -> i32 {
+    var args = env_args()
+    let argc = args.len()
+    if argc < 3 {
+        println("usage: pilldb_bench <mode> <db_path> [extra]")
+        return 1
+    }
+    let sl = args.as_slice()
+    let mode = sl[1].as_bytes()
+    let path = sl[2].as_bytes()
+    var extra: u64 = 8192
+    if argc >= 4 {
+        extra = parse_u64(sl[3].as_bytes())
+    }
+    if str_eq(mode, "write_seq_batched") { return run_write_batched(path, false) }
+    if str_eq(mode, "write_rnd_batched") { return run_write_batched(path, true) }
+    if str_eq(mode, "write_dur_1k") { return run_write_dur_1k(path) }
+    if str_eq(mode, "read_1m") { return run_read_1m(path, extra, false) }
+    if str_eq(mode, "read_1m_cached") { return run_read_1m(path, extra, true) }
+    if str_eq(mode, "scan_500k_prep") { return run_scan_prep(path) }
+    if str_eq(mode, "scan_500k_sum") { return run_scan_agg(path, 0) }
+    if str_eq(mode, "scan_500k_sum_scalar") { return run_scan_agg(path, 1) }
+    if str_eq(mode, "scan_500k_cnt") { return run_scan_agg(path, 2) }
+    if str_eq(mode, "scan_500k_cnt_scalar") { return run_scan_agg(path, 3) }
+    if str_eq(mode, "rec_prep") { return run_rec_prep(path) }
+    if str_eq(mode, "rec_open") { return run_rec_open(path) }
+    println("unknown mode")
+    return 1
+}

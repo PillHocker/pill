@@ -1,0 +1,356 @@
+// stdlib/db/query/join.pill — Hash JOIN executor backed by SwissTable
+// Supports INNER, LEFT [OUTER], RIGHT [OUTER], and FULL [OUTER] JOIN with duplicate keys & NULL padding.
+
+import std.core.alloc { * }
+import std.ds.swisstable { SwissTable, swiss_init, swiss_get, swiss_put }
+import std.db.sql.token { sql_eq_ci, sql_decode_str_span }
+import std.db.sql.ast { * }
+import std.db.sql.catalog { * }
+
+const SQL_ROW_NULL: usize = 0xFFFFFFFFFFFFFFFF
+
+fn join_resolve_col(
+    t1: *SqlTable,
+    t2: *SqlTable,
+    qual: [u8],
+    col: [u8],
+    out_side: inout u8,
+    out_ci: inout usize,
+) -> bool {
+    unsafe {
+        let t1n = make_slice((&t1[0].name[0]) as *u8, t1[0].name_len)
+        let t2n = make_slice((&t2[0].name[0]) as *u8, t2[0].name_len)
+        if qual.len > 0 {
+            if sql_eq_ci(qual, t1n) {
+                let ci = sql_find_col(t1, col)
+                if ci >= 0 { out_side = 1; out_ci = usize(ci); return true }
+                return false
+            }
+            if sql_eq_ci(qual, t2n) {
+                let ci = sql_find_col(t2, col)
+                if ci >= 0 { out_side = 2; out_ci = usize(ci); return true }
+                return false
+            }
+            return false
+        }
+        let c1 = sql_find_col(t1, col)
+        if c1 >= 0 { out_side = 1; out_ci = usize(c1); return true }
+        let c2 = sql_find_col(t2, col)
+        if c2 >= 0 { out_side = 2; out_ci = usize(c2); return true }
+    }
+    return false
+}
+
+fn join_eval_cmp_i64(a: i64, op: u8, b: i64) -> bool {
+    if op == SQL_CMP_EQ { return a == b }
+    if op == SQL_CMP_NE { return a != b }
+    if op == SQL_CMP_LT { return a < b }
+    if op == SQL_CMP_LE { return a <= b }
+    if op == SQL_CMP_GT { return a > b }
+    return a >= b
+}
+
+fn join_eval_where_3vl(
+    src: [u8],
+    stmt: let SqlStmt,
+    t1: *SqlTable,
+    r1: usize,
+    t2: *SqlTable,
+    r2: usize,
+    node_idx: i32,
+) -> i32 {
+    if node_idx < 0 { return 1 }
+    let e = stmt.exprs[usize(node_idx)]
+    if e.kind == SQL_EXPR_AND {
+        let l = join_eval_where_3vl(src, stmt, t1, r1, t2, r2, e.left)
+        let r = join_eval_where_3vl(src, stmt, t1, r1, t2, r2, e.right)
+        if l == 0 or r == 0 { return 0 }
+        if l < 0 or r < 0 { return -1 }
+        return 1
+    }
+    if e.kind == SQL_EXPR_OR {
+        let l = join_eval_where_3vl(src, stmt, t1, r1, t2, r2, e.left)
+        let r = join_eval_where_3vl(src, stmt, t1, r1, t2, r2, e.right)
+        if l == 1 or r == 1 { return 1 }
+        if l < 0 or r < 0 { return -1 }
+        return 0
+    }
+    if e.kind == SQL_EXPR_NOT {
+        let v = join_eval_where_3vl(src, stmt, t1, r1, t2, r2, e.left)
+        if v < 0 { return -1 }
+        if v == 1 { return 0 }
+        return 1
+    }
+    let q = unsafe { make_slice(((src.ptr as usize) + e.col_qual.start) as *u8, e.col_qual.len) }
+    let cn = unsafe { make_slice(((src.ptr as usize) + e.col.start) as *u8, e.col.len) }
+    var side: u8 = 0
+    var ci: usize = 0
+    if not join_resolve_col(t1, t2, q, cn, inout side, inout ci) { return 0 }
+    var tp = t1
+    var row = r1
+    if side == 2 { tp = t2; row = r2 }
+    var is_n = true
+    if row != SQL_ROW_NULL { is_n = sql_table_is_null(tp, row, ci) }
+    if e.kind == SQL_EXPR_IS_NULL { if is_n { return 1 }; return 0 }
+    if e.kind == SQL_EXPR_IS_NOT_NULL { if is_n { return 0 }; return 1 }
+    if is_n or e.rhs.is_null { return -1 }
+    unsafe {
+        if tp[0].cols[ci].col_type == SQL_COL_INT {
+            if e.rhs.is_str { return 0 }
+            if join_eval_cmp_i64(sql_table_get_int(tp, row, ci), e.op, e.rhs.int_val) { return 1 }
+            return 0
+        }
+        if not e.rhs.is_str { return 0 }
+        let cell = tp[0].cols[ci].str_chunks[row / SQL_CHUNK_ROWS][row % SQL_CHUNK_ROWS]
+        let sv = make_slice((&cell.data[0]) as *u8, usize(cell.len))
+        var ubuf: [u8; 63] = [0; 63]
+        let ulen = sql_decode_str_span(src, e.rhs.str_span.start, e.rhs.str_span.len, inout ubuf)
+        let rv = make_slice((&ubuf[0]) as *u8, ulen)
+        if e.op == SQL_CMP_EQ { if sql_eq_ci(sv, rv) { return 1 }; return 0 }
+        if e.op == SQL_CMP_NE { if not sql_eq_ci(sv, rv) { return 1 }; return 0 }
+    }
+    return 0
+}
+
+fn join_emit_pair(
+    t1: *SqlTable,
+    r1: usize,
+    t2: *SqlTable,
+    r2: usize,
+    proj_side: let [u8; 16],
+    proj_col: let [usize; 16],
+    proj_agg: let [u8; 16],
+    proj_cnt: usize,
+    any_agg: bool,
+    acc: inout [i64; 16],
+    acc_seen: inout [bool; 16],
+    res: inout SqlResultSet,
+) {
+    unsafe {
+        if any_agg {
+            var p: usize = 0
+            while p < proj_cnt {
+                let ak = proj_agg[p]
+                if ak == SQL_AGG_COUNT {
+                    if proj_side[p] == 0 {
+                        acc[p] += 1; acc_seen[p] = true
+                    } else {
+                        var tp = t1; var rw = r1
+                        if proj_side[p] == 2 { tp = t2; rw = r2 }
+                        if rw != SQL_ROW_NULL and not sql_table_is_null(tp, rw, proj_col[p]) {
+                            acc[p] += 1; acc_seen[p] = true
+                        }
+                    }
+                } else if ak != SQL_AGG_NONE {
+                    var tp = t1; var rw = r1
+                    if proj_side[p] == 2 { tp = t2; rw = r2 }
+                    if rw != SQL_ROW_NULL and not sql_table_is_null(tp, rw, proj_col[p]) {
+                        let v = sql_table_get_int(tp, rw, proj_col[p])
+                        if ak == SQL_AGG_SUM { acc[p] += v; acc_seen[p] = true }
+                        else if ak == SQL_AGG_MIN { if not acc_seen[p] or v < acc[p] { acc[p] = v; acc_seen[p] = true } }
+                        else if ak == SQL_AGG_MAX { if not acc_seen[p] or v > acc[p] { acc[p] = v; acc_seen[p] = true } }
+                    }
+                }
+                p += 1
+            }
+            return
+        }
+        let rr = sql_res_push_row(inout res)
+        var p: usize = 0
+        while p < proj_cnt {
+            var tp = t1; var rw = r1
+            if proj_side[p] == 2 { tp = t2; rw = r2 }
+            let ci = proj_col[p]
+            let is_int = tp[0].cols[ci].col_type == SQL_COL_INT
+            if rw == SQL_ROW_NULL or sql_table_is_null(tp, rw, ci) {
+                sql_res_set_null(inout res, rr, p, is_int)
+            } else if is_int {
+                sql_res_set_int(inout res, rr, p, sql_table_get_int(tp, rw, ci))
+            } else {
+                let cell = tp[0].cols[ci].str_chunks[rw / SQL_CHUNK_ROWS][rw % SQL_CHUNK_ROWS]
+                let sv = make_slice((&cell.data[0]) as *u8, usize(cell.len))
+                sql_res_set_text(inout res, rr, p, sv)
+            }
+            p += 1
+        }
+    }
+}
+
+pub fn exec_join(
+    eng: let SqlEngine,
+    src: [u8],
+    stmt: let SqlStmt,
+    t1: *SqlTable,
+    t2: *SqlTable,
+    res: inout SqlResultSet,
+) {
+    let jkind = stmt.join_kind
+    let lq = unsafe { make_slice(((src.ptr as usize) + stmt.join_left_qual.start) as *u8, stmt.join_left_qual.len) }
+    let lc = unsafe { make_slice(((src.ptr as usize) + stmt.join_left_col.start) as *u8, stmt.join_left_col.len) }
+    let rq = unsafe { make_slice(((src.ptr as usize) + stmt.join_right_qual.start) as *u8, stmt.join_right_qual.len) }
+    let rc = unsafe { make_slice(((src.ptr as usize) + stmt.join_right_col.start) as *u8, stmt.join_right_col.len) }
+
+    var ls: u8 = 0; var lci: usize = 0
+    var rs: u8 = 0; var rci: usize = 0
+    if not join_resolve_col(t1, t2, lq, lc, inout ls, inout lci) or not join_resolve_col(t1, t2, rq, rc, inout rs, inout rci) {
+        sql_res_set_err(inout res, "unknown column in JOIN ON condition")
+        return
+    }
+    var k1_ci = lci
+    var k2_ci = rci
+    if ls == 2 and rs == 1 { k1_ci = rci; k2_ci = lci }
+    else if ls == rs {
+        sql_res_set_err(inout res, "JOIN ON must reference both tables")
+        return
+    }
+    unsafe {
+        if t1[0].cols[k1_ci].col_type != SQL_COL_INT or t2[0].cols[k2_ci].col_type != SQL_COL_INT {
+            sql_res_set_err(inout res, "JOIN currently requires INT join keys")
+            return
+        }
+    }
+
+    let t2_rows = unsafe { t2[0].row_count }
+    let cap2 = t2_rows + 16
+    var ht = swiss_init(u64(cap2) * 2)
+    let n_rows = unsafe { pill_alloc_zeroed(cap2 * 8, 8) as *mut u64 }
+    let n_next = unsafe { pill_alloc_zeroed(cap2 * 8, 8) as *mut i64 }
+    let t2_matched = unsafe { pill_alloc_zeroed(t2_rows + 1, 1) }
+    var n_len: usize = 0
+    unsafe {
+        var r2: usize = 0
+        while r2 < t2_rows {
+            if sql_row_visible(eng, t2, r2) and not sql_table_is_null(t2, r2, k2_ci) {
+                let key = sql_table_get_int(t2, r2, k2_ci)
+                var hu: u64 = 0
+                var prev: i64 = -1
+                if swiss_get(ht, u64(key), inout hu) { prev = i64(hu) - 1 }
+                n_rows[n_len] = u64(r2)
+                n_next[n_len] = prev
+                let _p = swiss_put(inout ht, u64(key), u64(n_len + 1))
+                n_len += 1
+            }
+            r2 += 1
+        }
+    }
+
+    var proj_side: [u8; 16] = [0; 16]
+    var proj_col: [usize; 16] = [0; 16]
+    var proj_agg: [u8; 16] = [0; 16]
+    var proj_cnt: usize = 0
+    var any_agg = false
+    res.has_rows = true
+    var si: usize = 0
+    while si < stmt.sel_count {
+        let it = stmt.sel_items[si]
+        if it.agg != SQL_AGG_NONE { any_agg = true }
+        if it.is_star and it.agg == SQL_AGG_NONE {
+            unsafe {
+                var c: usize = 0
+                while c < t1[0].col_count and proj_cnt < SQL_MAX_COLS {
+                    let cn = make_slice((&t1[0].cols[c].name[0]) as *u8, t1[0].cols[c].name_len)
+                    let _i = sql_res_add_col(inout res, cn, t1[0].cols[c].col_type)
+                    proj_side[proj_cnt] = 1; proj_col[proj_cnt] = c; proj_cnt += 1
+                    c += 1
+                }
+                c = 0
+                while c < t2[0].col_count and proj_cnt < SQL_MAX_COLS {
+                    let cn = make_slice((&t2[0].cols[c].name[0]) as *u8, t2[0].cols[c].name_len)
+                    let _i = sql_res_add_col(inout res, cn, t2[0].cols[c].col_type)
+                    proj_side[proj_cnt] = 2; proj_col[proj_cnt] = c; proj_cnt += 1
+                    c += 1
+                }
+            }
+        } else if it.agg == SQL_AGG_COUNT and it.is_star {
+            let _i = sql_res_add_col(inout res, "count", SQL_COL_INT)
+            proj_agg[proj_cnt] = SQL_AGG_COUNT; proj_side[proj_cnt] = 0; proj_cnt += 1
+        } else {
+            let q = unsafe { make_slice(((src.ptr as usize) + it.col_qual.start) as *u8, it.col_qual.len) }
+            let cn = unsafe { make_slice(((src.ptr as usize) + it.col.start) as *u8, it.col.len) }
+            var sd: u8 = 0; var ci: usize = 0
+            if not join_resolve_col(t1, t2, q, cn, inout sd, inout ci) {
+                unsafe {
+                    pill_alloc_free(n_rows as *mut u8, cap2 * 8, 8)
+                    pill_alloc_free(n_next as *mut u8, cap2 * 8, 8)
+                    pill_alloc_free(t2_matched, t2_rows + 1, 1)
+                }
+                sql_res_set_err(inout res, "unknown column in JOIN SELECT")
+                return
+            }
+            var hname = cn
+            if it.alias.len > 0 { hname = unsafe { make_slice(((src.ptr as usize) + it.alias.start) as *u8, it.alias.len) } }
+            var ctype = SQL_COL_INT
+            if it.agg == SQL_AGG_NONE {
+                unsafe { if sd == 1 { ctype = t1[0].cols[ci].col_type } else { ctype = t2[0].cols[ci].col_type } }
+            }
+            let _i = sql_res_add_col(inout res, hname, ctype)
+            proj_side[proj_cnt] = sd; proj_col[proj_cnt] = ci; proj_agg[proj_cnt] = it.agg; proj_cnt += 1
+        }
+        si += 1
+    }
+
+    var acc: [i64; 16] = [0; 16]
+    var acc_seen: [bool; 16] = [false; 16]
+    let emit_left_unmatched = jkind == SQL_JOIN_LEFT or jkind == SQL_JOIN_FULL
+    let emit_right_unmatched = jkind == SQL_JOIN_RIGHT or jkind == SQL_JOIN_FULL
+
+    unsafe {
+        var r1: usize = 0
+        while r1 < t1[0].row_count {
+            if sql_row_visible(eng, t1, r1) {
+                var matched_any = false
+                if not sql_table_is_null(t1, r1, k1_ci) {
+                    let key = sql_table_get_int(t1, r1, k1_ci)
+                    var hu: u64 = 0
+                    if swiss_get(ht, u64(key), inout hu) and hu != 0 {
+                        var cur: i64 = i64(hu) - 1
+                        while cur >= 0 {
+                            let r2 = usize(n_rows[usize(cur)])
+                            matched_any = true
+                            t2_matched[r2] = 1
+                            if join_eval_where_3vl(src, stmt, t1, r1, t2, r2, stmt.where_root) == 1 {
+                                join_emit_pair(t1, r1, t2, r2, proj_side, proj_col, proj_agg, proj_cnt, any_agg, inout acc, inout acc_seen, inout res)
+                            }
+                            cur = n_next[usize(cur)]
+                        }
+                    }
+                }
+                if not matched_any and emit_left_unmatched {
+                    if join_eval_where_3vl(src, stmt, t1, r1, t2, SQL_ROW_NULL, stmt.where_root) == 1 {
+                        join_emit_pair(t1, r1, t2, SQL_ROW_NULL, proj_side, proj_col, proj_agg, proj_cnt, any_agg, inout acc, inout acc_seen, inout res)
+                    }
+                }
+            }
+            r1 += 1
+        }
+        if emit_right_unmatched {
+            var r2: usize = 0
+            while r2 < t2_rows {
+                if sql_row_visible(eng, t2, r2) and t2_matched[r2] == 0 {
+                    if join_eval_where_3vl(src, stmt, t1, SQL_ROW_NULL, t2, r2, stmt.where_root) == 1 {
+                        join_emit_pair(t1, SQL_ROW_NULL, t2, r2, proj_side, proj_col, proj_agg, proj_cnt, any_agg, inout acc, inout acc_seen, inout res)
+                    }
+                }
+                r2 += 1
+            }
+        }
+        pill_alloc_free(n_rows as *mut u8, cap2 * 8, 8)
+        pill_alloc_free(n_next as *mut u8, cap2 * 8, 8)
+        pill_alloc_free(t2_matched, t2_rows + 1, 1)
+    }
+
+    if any_agg {
+        let rr = sql_res_push_row(inout res)
+        var p: usize = 0
+        while p < proj_cnt {
+            if proj_agg[p] != SQL_AGG_COUNT and not acc_seen[p] {
+                sql_res_set_null(inout res, rr, p, true)
+            } else {
+                sql_res_set_int(inout res, rr, p, acc[p])
+            }
+            p += 1
+        }
+    }
+    sql_res_set_tag_u64(inout res, "SELECT ", u64(res.row_count))
+    res.rows_affected = u64(res.row_count)
+}

@@ -13,6 +13,7 @@ extern "C" fn fcntl(fd: i32, cmd: i32, arg: i64) -> i32
 extern "C" fn poll(fds: *mut u8, nfds: u64, timeout_ms: i32) -> i32
 extern "C" fn read(fd: i32, buf: *mut u8, len: usize) -> i64
 extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
+extern "C" fn sendto(fd: i32, buf: *u8, len: usize, flags: i32, addr: *u8, addrlen: u32) -> i64
 extern "C" fn close(fd: i32) -> i32
 extern "C" fn syscall(num: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64
 
@@ -392,6 +393,43 @@ pub fn tcp_connect_ipv6_timeout(addr: [u8; 16], port: u16, timeout_ms: u64) -> i
     }
 }
 
+pub fn tcp_set_nodelay(fd: i64, on: bool) -> bool {
+    var val: i32 = 0
+    if on { val = 1 }
+    // IPPROTO_TCP = 6, TCP_NODELAY = 1
+    return unsafe { setsockopt(i32(fd), 6, 1, (&val) as *u8, 4) } == 0
+}
+
+// Non-blocking accept: >= 0 client fd, -2 would-block, -1 error.
+pub fn tcp_try_accept(listen_fd: i64) -> i64 {
+    unsafe {
+        let cfd = accept(i32(listen_fd), 0 as *mut u8, 0 as *mut u32)
+        if cfd == -11 { return -2 }
+        if cfd < 0 { return -1 }
+        return i64(cfd)
+    }
+}
+
+// Non-blocking read: > 0 bytes read, 0 EOF, -2 would-block, -1 error.
+pub fn tcp_try_read(fd: i64, buf: *mut u8, n: usize) -> i64 {
+    unsafe {
+        let r = read(i32(fd), buf, n)
+        if r == -11 { return -2 }
+        if r < 0 { return -1 }
+        return r
+    }
+}
+
+// Non-blocking write with MSG_NOSIGNAL (0x4000): > 0 bytes written, -2 would-block, -1 error.
+pub fn tcp_try_write(fd: i64, buf: *u8, n: usize) -> i64 {
+    unsafe {
+        let w = sendto(i32(fd), buf, n, 0x4000, 0 as *u8, 0)
+        if w == -11 { return -2 }
+        if w < 0 { return -1 }
+        return w
+    }
+}
+
 pub fn tcp_read(fd: i32, buf: *mut u8, n: usize) -> i64 {
     return unsafe { read(fd, buf, n) }
 }
@@ -404,7 +442,8 @@ pub fn tcp_write_all(fd: i32, buf: *u8, n: usize) -> i64 {
     var sent: usize = 0
     unsafe {
         while sent < n {
-            let w = write(fd, ((buf as usize) + sent) as *u8, n - sent)
+            // MSG_NOSIGNAL = 0x4000 prevents SIGPIPE on abrupt peer disconnects.
+            let w = sendto(fd, ((buf as usize) + sent) as *u8, n - sent, 0x4000, 0 as *u8, 0)
             if w <= 0 {
                 return -1
             }

@@ -1,0 +1,220 @@
+// stdlib/db/wal.pill — CRC32C-checksummed ring WAL writer & 2-pass crash recovery scanner
+
+import std.core.alloc { * }
+import std.io.block { * }
+import std.db.format { * }
+
+pub struct WalWriter {
+    pub next_lsn: u64,
+    pub epoch: u64,
+    pub cur_page_idx: u64,
+    pub cur_slot: u64,
+    pub buf: PageBuf,
+    pub dirty: bool,
+    pub needs_sync: bool,
+}
+
+pub fn wal_init(start_lsn: u64, epoch: u64) -> WalWriter {
+    return WalWriter {
+        next_lsn: start_lsn,
+        epoch: epoch,
+        cur_page_idx: 0,
+        cur_slot: 0,
+        buf: page_buf_zero(),
+        dirty: false,
+        needs_sync: false,
+    }
+}
+
+pub pea fn wal_needs_checkpoint(w: let WalWriter) -> bool {
+    return w.cur_page_idx >= WAL_PAGES - 4
+}
+
+pub fn wal_reset(w: inout WalWriter, new_epoch: u64) {
+    w.epoch = new_epoch
+    w.cur_page_idx = 0
+    w.cur_slot = 0
+    page_buf_clear(inout w.buf)
+    w.dirty = false
+    w.needs_sync = false
+}
+
+pub fn wal_append_frame(w: inout WalWriter, dev: u64, op: u8, key: u64, val: u64) -> IoError / BlockDevice {
+    if w.cur_page_idx >= WAL_PAGES {
+        return IoError.NoSpace
+    }
+    let lsn = w.next_lsn
+    let ep = u16(w.epoch & 0xFFFF)
+    let slot = w.cur_slot
+    let pg = w.cur_page_idx
+    let off = usize(slot) * WAL_FRAME_SIZE
+    unsafe {
+        wal_encode_frame(&w.buf.data[off], lsn, key, val, op, 0, ep)
+    }
+    w.dirty = true
+    w.needs_sync = true
+    if slot + 1 == WAL_FRAMES_PER_PAGE {
+        let err = BlockDevice.write_page(dev, WAL_START_PAGE + pg, w.buf)
+        if not io_is_ok(err) {
+            return err
+        }
+        w.next_lsn = lsn + 1
+        w.cur_page_idx = pg + 1
+        w.cur_slot = 0
+        page_buf_clear(inout w.buf)
+        w.dirty = false
+        return IoError.Ok
+    }
+    w.next_lsn = lsn + 1
+    w.cur_slot = slot + 1
+    return IoError.Ok
+}
+
+pub fn wal_flush_and_sync(w: inout WalWriter, dev: u64) -> IoError / BlockDevice {
+    if w.dirty {
+        if w.cur_page_idx >= WAL_PAGES {
+            return IoError.NoSpace
+        }
+        let err = BlockDevice.write_page(dev, WAL_START_PAGE + w.cur_page_idx, w.buf)
+        if not io_is_ok(err) {
+            return err
+        }
+        w.dirty = false
+    }
+    if w.needs_sync {
+        let serr = BlockDevice.sync(dev)
+        if not io_is_ok(serr) {
+            return serr
+        }
+        w.needs_sync = false
+    }
+    return IoError.Ok
+}
+
+pub struct WalReplayBatch {
+    pub frames: *mut WalFrame,
+    pub len: usize,
+    pub cap: usize,
+    pub last_commit_lsn: u64,
+}
+
+fn wal_batch_push(b: inout WalReplayBatch, f: WalFrame) -> bool {
+    let fsz = @size_of(WalFrame)
+    unsafe {
+        if b.len >= b.cap {
+            var ncap = b.cap * 2
+            if ncap < 64 { ncap = 64 }
+            let nbuf = pill_alloc_zeroed(ncap * usize(fsz), 8) as *mut WalFrame
+            if (nbuf as usize) == 0 { return false }
+            var i: usize = 0
+            while i < b.len {
+                nbuf[i] = b.frames[i]
+                i += 1
+            }
+            if (b.frames as usize) != 0 and b.cap > 0 {
+                pill_alloc_free(b.frames as *mut u8, b.cap * usize(fsz), 8)
+            }
+            b.frames = nbuf
+            b.cap = ncap
+        }
+        b.frames[b.len] = f
+        b.len += 1
+    }
+    return true
+}
+
+impl Drop for WalReplayBatch {
+    fn drop(sink self) {
+        let fsz = @size_of(WalFrame)
+        if (self.frames as usize) != 0 and self.cap > 0 {
+            unsafe {
+                pill_alloc_free(self.frames as *mut u8, self.cap * usize(fsz), 8)
+            }
+        }
+    }
+}
+
+// Pass 1 of crash recovery: scans sequential WAL pages starting at `checkpoint_lsn + 1`,
+// stopping at the first invalid CRC, mismatched epoch, non-monotonic LSN, or EOF.
+// Truncates the returned batch at the last WAL_OP_COMMIT frame so uncommitted/torn tails are ignored.
+pub fn wal_scan_committed(
+    dev: u64,
+    checkpoint_lsn: u64,
+    epoch: u64,
+    out_end_page: inout u64,
+    out_end_slot: inout u64,
+    out_last_buf: inout PageBuf,
+) -> WalReplayBatch / BlockDevice {
+    var batch = WalReplayBatch {
+        frames: unsafe { 0 as *mut WalFrame },
+        len: 0,
+        cap: 0,
+        last_commit_lsn: checkpoint_lsn,
+    }
+    var expected_lsn = checkpoint_lsn + 1
+    let want_ep = u16(epoch & 0xFFFF)
+    var last_commit_idx: i64 = -1
+    var commit_end_page: u64 = 0
+    var commit_end_slot: u64 = 0
+    var commit_buf = page_buf_zero()
+
+    var pg_buf = page_buf_zero()
+    var pg: u64 = 0
+    var stop = false
+    while pg < WAL_PAGES and not stop {
+        let err = BlockDevice.read_page(dev, WAL_START_PAGE + pg, inout pg_buf)
+        if not io_is_ok(err) {
+            break
+        }
+        var slot: u64 = 0
+        while slot < WAL_FRAMES_PER_PAGE {
+            var fr = WalFrame { lsn: 0, key: 0, val: 0, op: 0, flags: 0, epoch: 0, crc32c: 0 }
+            let off = usize(slot) * WAL_FRAME_SIZE
+            let ok = unsafe { wal_decode_frame((&pg_buf.data[off]) as *u8, inout fr) }
+            if not ok or fr.epoch != want_ep or fr.lsn != expected_lsn {
+                stop = true
+                break
+            }
+            if not wal_batch_push(inout batch, fr) {
+                stop = true
+                break
+            }
+            expected_lsn += 1
+            if fr.op == WAL_OP_COMMIT {
+                batch.last_commit_lsn = fr.lsn
+                last_commit_idx = i64(batch.len)
+                if slot + 1 == WAL_FRAMES_PER_PAGE {
+                    commit_end_page = pg + 1
+                    commit_end_slot = 0
+                    page_buf_clear(inout commit_buf)
+                } else {
+                    commit_end_page = pg
+                    commit_end_slot = slot + 1
+                    commit_buf = pg_buf
+                    // Zero trailing slots past the last committed frame so stale/torn bytes never linger.
+                    let zstart = usize(commit_end_slot) * WAL_FRAME_SIZE
+                    var zi = zstart
+                    while zi < usize(PAGE_SIZE) {
+                        commit_buf.data[zi] = 0
+                        zi += 1
+                    }
+                }
+            }
+            slot += 1
+        }
+        pg += 1
+    }
+
+    if last_commit_idx >= 0 {
+        batch.len = usize(last_commit_idx)
+        out_end_page = commit_end_page
+        out_end_slot = commit_end_slot
+        out_last_buf = commit_buf
+    } else {
+        batch.len = 0
+        out_end_page = 0
+        out_end_slot = 0
+        page_buf_clear(inout out_last_buf)
+    }
+    return batch
+}

@@ -1,0 +1,252 @@
+// stdlib/db/scan.pill — Vectorized (`plow` AVX2) cursor-based range scans over SoA leaf pages
+
+import std.core.math { prefetch_t0 }
+import std.ds.swisstable { * }
+import std.io.block { * }
+import std.db.format { * }
+import std.db.pool { * }
+
+pub pea fn leaf_sum_vals_plow(vals: *u64, count: usize) -> u64 {
+    var acc: u64 = 0
+    // SAFETY: caller guarantees `vals` points to at least `count` readable u64 elements.
+    unsafe {
+        plow i in 0..count {
+            acc = acc + vals[i]
+        }
+    }
+    return acc
+}
+
+pub pea fn leaf_sum_vals_scalar(vals: *u64, count: usize) -> u64 {
+    var acc: u64 = 0
+    var i: usize = 0
+    unsafe {
+        while i < count {
+            acc = acc + vals[i]
+            i += 1
+        }
+    }
+    return acc
+}
+
+// Branchless unsigned `val > threshold` count vectorized with `plow` AVX2.
+pub pea fn leaf_count_gt_plow(vals: *u64, count: usize, threshold: u64) -> u64 {
+    if threshold == 0xFFFFFFFFFFFFFFFF {
+        return 0
+    }
+    let t = threshold + 1
+    var acc: u64 = 0
+    // SAFETY: caller guarantees `vals` points to at least `count` readable u64 elements.
+    unsafe {
+        plow i in 0..count {
+            let v = vals[i]
+            let nv = v ^ 0xFFFFFFFFFFFFFFFF
+            let lt = ((nv & t) | ((nv | t) & (v - t))) >> 63
+            acc = acc + (lt ^ 1)
+        }
+    }
+    return acc
+}
+
+pub pea fn leaf_count_gt_scalar(vals: *u64, count: usize, threshold: u64) -> u64 {
+    var acc: u64 = 0
+    var i: usize = 0
+    unsafe {
+        while i < count {
+            if vals[i] > threshold {
+                acc += 1
+            }
+            i += 1
+        }
+    }
+    return acc
+}
+
+// Advances cursor (path_pids, path_cidx, depth) to the next leaf sibling in-order.
+fn cursor_next_leaf(
+    pool: inout BufferPool,
+    dev: u64,
+    path_pids: inout [u64; 16],
+    path_cidx: inout [u16; 16],
+    depth: usize,
+    out_has_next: inout bool,
+) -> IoError / BlockDevice {
+    out_has_next = false
+    if depth == 0 {
+        return IoError.Ok
+    }
+    var lvl = depth
+    while lvl > 0 {
+        lvl -= 1
+        let pid = path_pids[lvl]
+        var g = guard_empty()
+        let ferr = pool_fetch_page(inout pool, dev, pid, true, inout g)
+        if not io_is_ok(ferr) {
+            return ferr
+        }
+        var has_sib = false
+        var next_child: u64 = 0
+        unsafe {
+            let fp = pool_frame_ptr(pool, g.frame_id)
+            let nk = page_get_num_keys(fp[0])
+            if path_cidx[lvl] < nk {
+                path_cidx[lvl] += 1
+                next_child = page_child_at(fp[0], path_cidx[lvl])
+                // Prefetch sibling leaf if already resident in the buffer pool.
+                if path_cidx[lvl] + 1 <= nk {
+                    let sib_id = page_child_at(fp[0], path_cidx[lvl] + 1)
+                    var sfid: u64 = 0
+                    if swiss_get(pool.table, sib_id, inout sfid) {
+                        prefetch_t0(pool_frame_ptr(pool, u32(sfid)) as *u8)
+                    }
+                }
+                has_sib = true
+            }
+        }
+        guard_unpin(inout g)
+        if has_sib {
+            // Descend leftmost down to the next leaf.
+            var d = lvl + 1
+            var cur = next_child
+            while d < depth {
+                path_pids[d] = cur
+                path_cidx[d] = 0
+                var dg = guard_empty()
+                let derr = pool_fetch_page(inout pool, dev, cur, true, inout dg)
+                if not io_is_ok(derr) {
+                    return derr
+                }
+                unsafe {
+                    let dp = pool_frame_ptr(pool, dg.frame_id)
+                    if page_get_type(dp[0]) != PAGE_INTERNAL {
+                        guard_unpin(inout dg)
+                        return IoError.Corrupt
+                    }
+                    cur = page_child_at(dp[0], 0)
+                }
+                guard_unpin(inout dg)
+                d += 1
+            }
+            path_pids[depth] = cur
+            out_has_next = true
+            return IoError.Ok
+        }
+    }
+    return IoError.Ok
+}
+
+pub fn btree_range_scan_agg(
+    pool: inout BufferPool,
+    dev: u64,
+    root_id: u64,
+    min_key: u64,
+    max_key: u64,
+    mode: i32, // 0 = sum(plow), 1 = count_gt(plow), 2 = sum(scalar), 3 = count_gt(scalar)
+    threshold: u64,
+    out_res: inout u64,
+) -> IoError / BlockDevice {
+    out_res = 0
+    if min_key > max_key {
+        return IoError.Ok
+    }
+    var path_pids: [u64; 16] = [0; 16]
+    var path_cidx: [u16; 16] = [0; 16]
+    var depth: usize = 0
+    var cur = root_id
+
+    // Descend to leaf containing `min_key`.
+    while true {
+        if depth >= 16 { return IoError.Corrupt }
+        path_pids[depth] = cur
+        var g = guard_empty()
+        let ferr = pool_fetch_page(inout pool, dev, cur, true, inout g)
+        if not io_is_ok(ferr) {
+            return ferr
+        }
+        var is_leaf = false
+        var cidx: u16 = 0
+        var next_id: u64 = 0
+        unsafe {
+            let fp = pool_frame_ptr(pool, g.frame_id)
+            let pty = page_get_type(fp[0])
+            if pty == PAGE_LEAF {
+                is_leaf = true
+            } else if pty == PAGE_INTERNAL {
+                cidx = page_internal_child_idx(fp[0], min_key)
+                next_id = page_child_at(fp[0], cidx)
+            } else {
+                guard_unpin(inout g)
+                return IoError.Corrupt
+            }
+        }
+        guard_unpin(inout g)
+        if is_leaf { break }
+        path_cidx[depth] = cidx
+        depth += 1
+        cur = next_id
+    }
+
+    var acc: u64 = 0
+    var first_leaf = true
+    while true {
+        var g = guard_empty()
+        let ferr = pool_fetch_page(inout pool, dev, path_pids[depth], true, inout g)
+        if not io_is_ok(ferr) {
+            return ferr
+        }
+        var stop_after = false
+        unsafe {
+            let fp = pool_frame_ptr(pool, g.frame_id)
+            let nk = page_get_num_keys(fp[0])
+            if nk > 0 {
+                var lo: u16 = 0
+                if first_leaf {
+                    lo = page_binary_search(fp[0], min_key)
+                }
+                if lo >= nk and not first_leaf {
+                    stop_after = false
+                } else if lo < nk {
+                    if page_key_at(fp[0], lo) > max_key {
+                        stop_after = true
+                    } else {
+                        var hi = nk
+                        if page_key_at(fp[0], nk - 1) > max_key {
+                            // Find first index with key > max_key.
+                            hi = page_internal_child_idx(fp[0], max_key)
+                            stop_after = true
+                        }
+                        if hi > lo {
+                            let vp = page_vals_ptr(fp as *PageBuf)
+                            let sub_p = ((vp as usize) + usize(lo) * 8) as *u64
+                            let cnt = usize(hi - lo)
+                            if mode == 0 {
+                                acc = acc + leaf_sum_vals_plow(sub_p, cnt)
+                            } else if mode == 1 {
+                                acc = acc + leaf_count_gt_plow(sub_p, cnt, threshold)
+                            } else if mode == 2 {
+                                acc = acc + leaf_sum_vals_scalar(sub_p, cnt)
+                            } else {
+                                acc = acc + leaf_count_gt_scalar(sub_p, cnt, threshold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        guard_unpin(inout g)
+        first_leaf = false
+        if stop_after {
+            break
+        }
+        var has_next = false
+        let nerr = cursor_next_leaf(inout pool, dev, inout path_pids, inout path_cidx, depth, inout has_next)
+        if not io_is_ok(nerr) {
+            return nerr
+        }
+        if not has_next {
+            break
+        }
+    }
+    out_res = acc
+    return IoError.Ok
+}

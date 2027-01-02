@@ -36,6 +36,12 @@ struct OsMutex {
     state: i32, // 0=unlocked, 1=locked uncontended, 2=locked contended
 }
 
+struct OsRwLock {
+    state: i32,       // -1=write-locked, 0=unlocked, >0=active readers
+    rd_waiters: i32,
+    wr_waiters: i32,
+}
+
 struct OsCond {
     seq: i32,
 }
@@ -224,6 +230,80 @@ pub fn os_mutex_unlock(m: *mut u8) {
 pub fn os_mutex_free(m: *mut u8) {
     if (m as usize) != 0 {
         unsafe { munmap(m, 64) }
+    }
+}
+
+pub fn os_rwlock_new() -> *mut u8 {
+    return os_linux_alloc_pages(64)
+}
+
+pub fn os_rwlock_rdlock(rw_p: *mut u8) {
+    unsafe {
+        let rw = rw_p as *mut OsRwLock
+        while true {
+            let st = atomic_i32_ptr_load(&rw[0].state, ORDER_ACQUIRE())
+            if st >= 0 and st < 0x3FFFFFFF and atomic_i32_ptr_load(&rw[0].wr_waiters, ORDER_ACQUIRE()) == 0 {
+                if atomic_i32_ptr_cas(&rw[0].state, st, st + 1, ORDER_ACQUIRE()) == st {
+                    return
+                }
+                continue
+            }
+            let _w = atomic_i32_ptr_fetch_add(&rw[0].rd_waiters, 1, ORDER_SEQ_CST())
+            let st2 = atomic_i32_ptr_load(&rw[0].state, ORDER_SEQ_CST())
+            let w2 = atomic_i32_ptr_load(&rw[0].wr_waiters, ORDER_SEQ_CST())
+            if st2 == -1 or (st2 > 0 and w2 > 0) {
+                let _r = futex(&rw[0].state, 128, st2, 0 as *mut u8, 0 as *mut u8, 0)
+            }
+            let _d = atomic_i32_ptr_fetch_add(&rw[0].rd_waiters, -1, ORDER_SEQ_CST())
+        }
+    }
+}
+
+pub fn os_rwlock_rdunlock(rw_p: *mut u8) {
+    unsafe {
+        let rw = rw_p as *mut OsRwLock
+        let prev = atomic_i32_ptr_fetch_add(&rw[0].state, -1, ORDER_SEQ_CST())
+        if prev == 1 {
+            if atomic_i32_ptr_load(&rw[0].wr_waiters, ORDER_SEQ_CST()) > 0 or atomic_i32_ptr_load(&rw[0].rd_waiters, ORDER_SEQ_CST()) > 0 {
+                let _r = futex(&rw[0].state, 129, 0x7FFFFFFF, 0 as *mut u8, 0 as *mut u8, 0)
+            }
+        }
+    }
+}
+
+pub fn os_rwlock_wrlock(rw_p: *mut u8) {
+    unsafe {
+        let rw = rw_p as *mut OsRwLock
+        if atomic_i32_ptr_cas(&rw[0].state, 0, -1, ORDER_ACQUIRE()) == 0 {
+            return
+        }
+        let _w = atomic_i32_ptr_fetch_add(&rw[0].wr_waiters, 1, ORDER_SEQ_CST())
+        while true {
+            if atomic_i32_ptr_cas(&rw[0].state, 0, -1, ORDER_SEQ_CST()) == 0 {
+                let _d = atomic_i32_ptr_fetch_add(&rw[0].wr_waiters, -1, ORDER_SEQ_CST())
+                return
+            }
+            let st = atomic_i32_ptr_load(&rw[0].state, ORDER_SEQ_CST())
+            if st != 0 {
+                let _r = futex(&rw[0].state, 128, st, 0 as *mut u8, 0 as *mut u8, 0)
+            }
+        }
+    }
+}
+
+pub fn os_rwlock_wrunlock(rw_p: *mut u8) {
+    unsafe {
+        let rw = rw_p as *mut OsRwLock
+        atomic_i32_ptr_store(&rw[0].state, 0, ORDER_SEQ_CST())
+        if atomic_i32_ptr_load(&rw[0].wr_waiters, ORDER_SEQ_CST()) > 0 or atomic_i32_ptr_load(&rw[0].rd_waiters, ORDER_SEQ_CST()) > 0 {
+            let _r = futex(&rw[0].state, 129, 0x7FFFFFFF, 0 as *mut u8, 0 as *mut u8, 0)
+        }
+    }
+}
+
+pub fn os_rwlock_free(rw_p: *mut u8) {
+    if (rw_p as usize) != 0 {
+        unsafe { munmap(rw_p, 64) }
     }
 }
 

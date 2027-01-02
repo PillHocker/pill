@@ -58,7 +58,7 @@ pub struct NetEvent {
     pub bytes: i64,
 }
 
-// 64 bytes: OVERLAPPED (0..31), WSABUF (32..47), kind@48, flags@52, token@56.
+// 72 bytes: OVERLAPPED (0..31), WSABUF (32..47), kind@48, flags@52, token@56, alloc_size@64.
 struct OvOp {
     internal: u64,
     internal_high: u64,
@@ -71,6 +71,7 @@ struct OvOp {
     kind: i32,
     flags: u32,
     token: u64,
+    alloc_size: usize,
 }
 
 @unsafe_send
@@ -96,23 +97,101 @@ impl Poller {
         return r != 0
     }
 
+    // Readiness-multiplexing API: 0-byte WSARecv pins zero pages while idle.
+    pub fn watch_fd(self, fd: i64, token: u64) -> bool {
+        if self.iocp == 0 or fd < 0 { return false }
+        let _nb = tcp_set_nonblocking(fd, true)
+        if not self.register_fd(fd, token) {
+            return false
+        }
+        return self.rearm_read(fd, token)
+    }
+
+    pub fn rearm_read(self, fd: i64, token: u64) -> bool {
+        if self.iocp == 0 or fd < 0 { return false }
+        unsafe {
+            let op = pill_alloc_zeroed(72, 8) as *mut OvOp
+            if (op as usize) == 0 { return false }
+            op[0].wsabuf_len = 0
+            // Non-NULL dummy pointer paired with length 0 avoids pinning user pages.
+            op[0].wsabuf_ptr = (&op[0].flags) as *mut u8
+            op[0].kind = POLL_READ()
+            op[0].flags = 0
+            op[0].token = token
+            op[0].alloc_size = 72
+            var got: u32 = 0
+            let rc = WSARecv(fd, (&op[0].wsabuf_len) as *mut u8, 1, &got, &op[0].flags, op as *mut u8, 0 as *mut u8)
+            if rc != 0 {
+                let err = WSAGetLastError()
+                if err != 997 {
+                    pill_alloc_free(op as *mut u8, 72, 8)
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    // Inline copy after OvOp header guarantees WSASend buffer outlives connection close.
+    pub fn want_write(self, fd: i64, token: u64, buf: *u8, len: usize) -> bool {
+        if self.iocp == 0 or fd < 0 { return false }
+        unsafe {
+            let total = 72 + len
+            let raw = pill_alloc_zeroed(total, 8)
+            if (raw as usize) == 0 { return false }
+            let op = raw as *mut OvOp
+            let dst = ((raw as usize) + 72) as *mut u8
+            var i: usize = 0
+            while i < len {
+                dst[i] = buf[i]
+                i += 1
+            }
+            op[0].wsabuf_len = u32(len)
+            op[0].wsabuf_ptr = dst
+            op[0].kind = POLL_WRITE()
+            op[0].flags = 0
+            op[0].token = token
+            op[0].alloc_size = total
+            var sent: u32 = 0
+            let rc = WSASend(fd, (&op[0].wsabuf_len) as *mut u8, 1, &sent, 0, raw, 0 as *mut u8)
+            if rc != 0 {
+                let err = WSAGetLastError()
+                if err != 997 {
+                    pill_alloc_free(raw, total, 8)
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    pub fn clear_write(self, fd: i64, token: u64) {
+        let _fd = fd
+        let _t = token
+    }
+
+    pub fn unwatch_fd(self, fd: i64) {
+        self.unregister_fd(fd)
+    }
+
     pub fn submit_read(self, fd: i64, token: u64, buf: *mut u8, cap: usize) -> bool {
         if self.iocp == 0 or fd < 0 { return false }
         unsafe {
-            let op = pill_alloc_zeroed(64, 8) as *mut OvOp
+            let op = pill_alloc_zeroed(72, 8) as *mut OvOp
             if (op as usize) == 0 { return false }
             op[0].wsabuf_len = u32(cap)
             op[0].wsabuf_ptr = buf
             op[0].kind = POLL_READ()
             op[0].flags = 0
             op[0].token = token
+            op[0].alloc_size = 72
             var got: u32 = 0
             let rc = WSARecv(fd, (&op[0].wsabuf_len) as *mut u8, 1, &got, &op[0].flags, op as *mut u8, 0 as *mut u8)
             if rc != 0 {
                 let err = WSAGetLastError()
                 // WSA_IO_PENDING = 997; on immediate completion (rc == 0), IOCP still receives packet.
                 if err != 997 {
-                    pill_alloc_free(op as *mut u8, 64, 8)
+                    pill_alloc_free(op as *mut u8, 72, 8)
                     return false
                 }
             }
@@ -123,19 +202,20 @@ impl Poller {
     pub fn submit_write(self, fd: i64, token: u64, buf: *u8, len: usize) -> bool {
         if self.iocp == 0 or fd < 0 { return false }
         unsafe {
-            let op = pill_alloc_zeroed(64, 8) as *mut OvOp
+            let op = pill_alloc_zeroed(72, 8) as *mut OvOp
             if (op as usize) == 0 { return false }
             op[0].wsabuf_len = u32(len)
             op[0].wsabuf_ptr = (buf as usize) as *mut u8
             op[0].kind = POLL_WRITE()
             op[0].flags = 0
             op[0].token = token
+            op[0].alloc_size = 72
             var sent: u32 = 0
             let rc = WSASend(fd, (&op[0].wsabuf_len) as *mut u8, 1, &sent, 0, op as *mut u8, 0 as *mut u8)
             if rc != 0 {
                 let err = WSAGetLastError()
                 if err != 997 {
-                    pill_alloc_free(op as *mut u8, 64, 8)
+                    pill_alloc_free(op as *mut u8, 72, 8)
                     return false
                 }
             }
@@ -169,7 +249,8 @@ impl Poller {
             let op = ov_ptr as *mut OvOp
             let kind = op[0].kind
             let tok = op[0].token
-            pill_alloc_free(ov_ptr, 64, 8)
+            let asz = op[0].alloc_size
+            pill_alloc_free(ov_ptr, asz, 8)
             if ok == 0 {
                 out_ev = NetEvent { kind: POLL_ERR(), err: -1, token: tok, bytes: i64(bytes) }
                 return true
@@ -177,6 +258,24 @@ impl Poller {
             out_ev = NetEvent { kind: kind, err: 0, token: tok, bytes: i64(bytes) }
             return true
         }
+    }
+
+    pub fn wait_ready_batch(self, timeout_ms: u64, out_buf: *mut NetEvent, max_events: usize) -> usize {
+        if self.iocp == 0 or max_events == 0 { return 0 }
+        var ev = NetEvent { kind: 0, err: 0, token: 0, bytes: 0 }
+        if not self.wait_one(timeout_ms, inout ev) {
+            return 0
+        }
+        unsafe { out_buf[0] = ev }
+        var count: usize = 1
+        while count < max_events {
+            if not self.wait_one(0, inout ev) {
+                break
+            }
+            unsafe { out_buf[count] = ev }
+            count += 1
+        }
+        return count
     }
 
     pub fn unregister_fd(self, fd: i64) {

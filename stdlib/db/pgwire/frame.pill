@@ -1,0 +1,284 @@
+// stdlib/db/pgwire/frame.pill — PostgreSQL v3.0 wire buffer & framing helpers
+
+import std.core.alloc { * }
+import std.io.wire { write_u16_be, write_u32_be }
+import std.net.tcp { tcp_read_fd, tcp_write_all_fd }
+import std.net.tls13.handshake { Tls13Conn, tls13_conn_empty, tls13_read_exact, tls13_write_all, tls13_send_close_notify, tls13_free }
+import std.db.sql.ast { SQL_COL_INT }
+import std.db.sql.catalog { SqlResultSet }
+
+pub const PG_PROTO_V3: u32 = 196608
+pub const PG_SSL_REQUEST: u32 = 80877103
+pub const PG_CANCEL_REQ: u32 = 80877102
+pub const PG_MAX_MSG_LEN: usize = 1048576
+
+pub const PG_OID_INT8: u32 = 20
+pub const PG_OID_INT2: u32 = 21
+pub const PG_OID_INT4: u32 = 23
+pub const PG_OID_TEXT: u32 = 25
+pub const PG_OID_VARCHAR: u32 = 1043
+
+pub struct PgBuf {
+    pub ptr: *mut u8,
+    pub len: usize,
+    pub cap: usize,
+}
+
+pub fn pgbuf_new(cap_in: usize) -> PgBuf {
+    var cap = cap_in
+    if cap < 256 { cap = 256 }
+    let p = unsafe { pill_alloc_zeroed(cap, 8) }
+    return PgBuf { ptr: p, len: 0, cap: cap }
+}
+
+impl Drop for PgBuf {
+    fn drop(sink self) {
+        if (self.ptr as usize) != 0 and self.cap > 0 {
+            unsafe { pill_alloc_free(self.ptr, self.cap, 8) }
+        }
+        self.ptr = unsafe { 0 as *mut u8 }
+        self.len = 0
+        self.cap = 0
+    }
+}
+
+pub fn pgbuf_reserve(b: inout PgBuf, extra: usize) {
+    if b.len + extra <= b.cap { return }
+    var ncap = b.cap * 2
+    while ncap < b.len + extra { ncap = ncap * 2 }
+    unsafe {
+        let np = pill_alloc_zeroed(ncap, 8)
+        var i: usize = 0
+        while i < b.len { np[i] = b.ptr[i]; i += 1 }
+        if (b.ptr as usize) != 0 and b.cap > 0 {
+            pill_alloc_free(b.ptr, b.cap, 8)
+        }
+        b.ptr = np
+        b.cap = ncap
+    }
+}
+
+pub fn pgbuf_push_u8(b: inout PgBuf, v: u8) {
+    pgbuf_reserve(inout b, 1)
+    unsafe { b.ptr[b.len] = v }
+    b.len += 1
+}
+
+pub fn pgbuf_push_u16_be(b: inout PgBuf, v: u16) {
+    pgbuf_reserve(inout b, 2)
+    unsafe { write_u16_be(((b.ptr as usize) + b.len) as *mut u8, v) }
+    b.len += 2
+}
+
+pub fn pgbuf_push_u32_be(b: inout PgBuf, v: u32) {
+    pgbuf_reserve(inout b, 4)
+    unsafe { write_u32_be(((b.ptr as usize) + b.len) as *mut u8, v) }
+    b.len += 4
+}
+
+pub fn pgbuf_push_bytes(b: inout PgBuf, s: [u8]) {
+    if s.len == 0 { return }
+    pgbuf_reserve(inout b, s.len)
+    unsafe {
+        var i: usize = 0
+        while i < s.len {
+            b.ptr[b.len + i] = s[i]
+            i += 1
+        }
+    }
+    b.len += s.len
+}
+
+pub fn pgbuf_push_cstr(b: inout PgBuf, s: [u8]) {
+    pgbuf_push_bytes(inout b, s)
+    pgbuf_push_u8(inout b, 0)
+}
+
+pub struct PgTransport {
+    pub fd: i64,
+    pub use_tls: bool,
+    pub tls: Tls13Conn,
+}
+
+pub fn pg_transport_plain(fd: i64) -> PgTransport {
+    return PgTransport {
+        fd: fd,
+        use_tls: false,
+        tls: tls13_conn_empty(fd),
+    }
+}
+
+pub fn pg_transport_close(tr: inout PgTransport) {
+    if tr.use_tls {
+        tls13_send_close_notify(inout tr.tls)
+        tls13_free(inout tr.tls)
+        tr.use_tls = false
+    }
+}
+
+pub fn pg_read_exact(tr: inout PgTransport, dst: *mut u8, n: usize) -> bool {
+    if tr.use_tls {
+        return tls13_read_exact(inout tr.tls, dst, n)
+    }
+    var got: usize = 0
+    unsafe {
+        while got < n {
+            let r = tcp_read_fd(tr.fd, ((dst as usize) + got) as *mut u8, n - got)
+            if r <= 0 { return false }
+            got += usize(r)
+        }
+    }
+    return true
+}
+
+pub fn pg_write_all(tr: inout PgTransport, src: *u8, n: usize) -> bool {
+    if tr.use_tls {
+        return tls13_write_all(inout tr.tls, src, n)
+    }
+    return tcp_write_all_fd(tr.fd, src, n) == i64(n)
+}
+
+pub fn pg_send_frame(tr: inout PgTransport, msg_type: u8, payload: let PgBuf) -> bool {
+    var hdr: [u8; 5] = [0; 5]
+    hdr[0] = msg_type
+    unsafe { write_u32_be((&hdr[1]) as *mut u8, u32(4 + payload.len)) }
+    if not pg_write_all(inout tr, (&hdr[0]) as *u8, 5) { return false }
+    if payload.len > 0 and not pg_write_all(inout tr, payload.ptr as *u8, payload.len) {
+        return false
+    }
+    return true
+}
+
+pub fn pg_send_empty_body(tr: inout PgTransport, msg_type: u8) -> bool {
+    var hdr: [u8; 5] = [msg_type, 0, 0, 0, 4]
+    return pg_write_all(inout tr, (&hdr[0]) as *u8, 5)
+}
+
+pub fn pg_send_param_status(tr: inout PgTransport, k: [u8], v: [u8]) -> bool {
+    var p = pgbuf_new(k.len + v.len + 4)
+    pgbuf_push_cstr(inout p, k)
+    pgbuf_push_cstr(inout p, v)
+    return pg_send_frame(inout tr, b'S', p)
+}
+
+pub fn pg_send_ready(tr: inout PgTransport, tx_status: u8) -> bool {
+    var p = pgbuf_new(8)
+    pgbuf_push_u8(inout p, tx_status)
+    return pg_send_frame(inout tr, b'Z', p)
+}
+
+pub fn pg_send_error(tr: inout PgTransport, sqlstate: [u8], msg: [u8]) -> bool {
+    var p = pgbuf_new(msg.len + 32)
+    pgbuf_push_u8(inout p, b'S')
+    pgbuf_push_cstr(inout p, "ERROR")
+    pgbuf_push_u8(inout p, b'V')
+    pgbuf_push_cstr(inout p, "ERROR")
+    pgbuf_push_u8(inout p, b'C')
+    pgbuf_push_cstr(inout p, sqlstate)
+    pgbuf_push_u8(inout p, b'M')
+    pgbuf_push_cstr(inout p, msg)
+    pgbuf_push_u8(inout p, 0)
+    return pg_send_frame(inout tr, b'E', p)
+}
+
+pub fn pg_send_empty_query(tr: inout PgTransport) -> bool {
+    return pg_send_empty_body(inout tr, b'I')
+}
+
+pub fn pg_send_no_data(tr: inout PgTransport) -> bool {
+    return pg_send_empty_body(inout tr, b'n')
+}
+
+pub fn pg_send_cmd_complete(tr: inout PgTransport, tag: [u8]) -> bool {
+    var p = pgbuf_new(tag.len + 4)
+    pgbuf_push_cstr(inout p, tag)
+    return pg_send_frame(inout tr, b'C', p)
+}
+
+fn format_i64_dec(v: i64, out: inout [u8; 32]) -> usize {
+    if v == 0 {
+        out[0] = b'0'
+        return 1
+    }
+    var neg = false
+    var uv: u64 = 0
+    if v < 0 {
+        neg = true
+        uv = 0 - u64(v)
+    } else {
+        uv = u64(v)
+    }
+    var tmp: [u8; 24] = [0; 24]
+    var tl: usize = 0
+    while uv > 0 {
+        tmp[tl] = b'0' + u8(uv % 10)
+        uv = uv / 10
+        tl += 1
+    }
+    var pos: usize = 0
+    if neg {
+        out[0] = b'-'
+        pos = 1
+    }
+    while tl > 0 {
+        tl -= 1
+        out[pos] = tmp[tl]
+        pos += 1
+    }
+    return pos
+}
+
+pub fn pg_send_row_desc(tr: inout PgTransport, res: let SqlResultSet) -> bool {
+    var td = pgbuf_new(64 + res.col_count * 48)
+    pgbuf_push_u16_be(inout td, u16(res.col_count))
+    var c: usize = 0
+    while c < res.col_count {
+        let cname = unsafe { make_slice((&res.col_names[c * 32]) as *u8, res.col_name_lens[c]) }
+        pgbuf_push_cstr(inout td, cname)
+        pgbuf_push_u32_be(inout td, 0)
+        pgbuf_push_u16_be(inout td, 0)
+        if res.col_types[c] == SQL_COL_INT {
+            pgbuf_push_u32_be(inout td, PG_OID_INT8)
+            pgbuf_push_u16_be(inout td, 8)
+        } else {
+            pgbuf_push_u32_be(inout td, PG_OID_TEXT)
+            pgbuf_push_u16_be(inout td, 0xFFFF)
+        }
+        pgbuf_push_u32_be(inout td, 0xFFFFFFFF)
+        pgbuf_push_u16_be(inout td, 0)
+        c += 1
+    }
+    return pg_send_frame(inout tr, b'T', td)
+}
+
+pub fn pg_send_data_row(tr: inout PgTransport, res: let SqlResultSet, r: usize) -> bool {
+    var dr = pgbuf_new(32 + res.col_count * 32)
+    pgbuf_push_u16_be(inout dr, u16(res.col_count))
+    var num_buf: [u8; 32] = [0; 32]
+    var c: usize = 0
+    while c < res.col_count {
+        let cell = unsafe { res.rows[r * res.col_count + c] }
+        if cell.is_null {
+            pgbuf_push_u32_be(inout dr, 0xFFFFFFFF) // SQL NULL = -1 length
+        } else if cell.is_int {
+            let nlen = format_i64_dec(cell.int_val, inout num_buf)
+            pgbuf_push_u32_be(inout dr, u32(nlen))
+            pgbuf_push_bytes(inout dr, unsafe { make_slice((&num_buf[0]) as *u8, nlen) })
+        } else {
+            pgbuf_push_u32_be(inout dr, u32(cell.text_len))
+            pgbuf_push_bytes(inout dr, unsafe { make_slice((&cell.text[0]) as *u8, cell.text_len) })
+        }
+        c += 1
+    }
+    return pg_send_frame(inout tr, b'D', dr)
+}
+
+pub fn pg_send_result_rows(tr: inout PgTransport, res: let SqlResultSet) -> bool {
+    if not pg_send_row_desc(inout tr, res) { return false }
+    var r: usize = 0
+    while r < res.row_count {
+        if not pg_send_data_row(inout tr, res, r) { return false }
+        r += 1
+    }
+    return true
+}

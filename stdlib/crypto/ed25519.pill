@@ -1,0 +1,345 @@
+// stdlib/crypto/ed25519.pill — Pure-Pill RFC 8032 Ed25519 keygen, signing & verification
+// Reuses std.crypto.sha512 and std.crypto.x25519 GF(2^255-19) arithmetic. Zero dependencies.
+// Note: Scalar reduction/muladd use branchless constant-time ops and @noinline ct_zero scrubbing;
+// NOT independently audited by an external third party.
+
+import std.core.alloc { pill_alloc_zeroed, pill_alloc_free }
+import std.crypto.ct { ct_zero, ct_eq }
+import std.crypto.sha512 { sha512_digest }
+import std.crypto.x25519 { Fe, fe_zero, fe_one, fe_add, fe_sub, fe_neg, fe_mul, fe_sq, fe_inv, fe_pow22523, fe_cmov, fe_from_bytes, fe_to_bytes, fe_is_negative, fe_is_nonzero }
+
+pub struct GeP3 {
+    pub x: Fe,
+    pub y: Fe,
+    pub z: Fe,
+    pub t: Fe,
+}
+
+fn ge_zero() -> GeP3 {
+    return GeP3 { x: fe_zero(), y: fe_one(), z: fe_one(), t: fe_zero() }
+}
+
+fn ge_cmov(dst: inout GeP3, src: let GeP3, cond: i64) {
+    fe_cmov(inout dst.x, src.x, cond)
+    fe_cmov(inout dst.y, src.y, cond)
+    fe_cmov(inout dst.z, src.z, cond)
+    fe_cmov(inout dst.t, src.t, cond)
+}
+
+fn ed_d() -> Fe / no_alloc {
+    // d = -121665 / 121666 mod (2^255 - 19)
+    var n = fe_zero()
+    n.v[0] = -121665
+    var den = fe_zero()
+    den.v[0] = 121666
+    return fe_mul(n, fe_inv(den))
+}
+
+fn ed_d2() -> Fe / no_alloc {
+    let d = ed_d()
+    return fe_add(d, d)
+}
+
+fn ed_sqrtm1() -> Fe / no_alloc {
+    // sqrt(-1) mod p = 2^((p-1)/4)
+    var b: [u8; 32] = [
+        0xb0, 0xa0, 0x0e, 0x4a, 0x27, 0x1b, 0xee, 0xc4,
+        0x78, 0xe4, 0x2f, 0xad, 0x06, 0x18, 0x43, 0x2f,
+        0xa7, 0xd7, 0xfb, 0x3d, 0x99, 0x00, 0x4d, 0x2b,
+        0x0b, 0xdf, 0xc1, 0x4f, 0x80, 0x24, 0x83, 0x2b,
+    ]
+    return fe_from_bytes((&b[0]) as *u8)
+}
+
+pub fn ed_basepoint() -> GeP3 / no_alloc {
+    var four = fe_zero(); four.v[0] = 4
+    var five = fe_zero(); five.v[0] = 5
+    let y = fe_mul(four, fe_inv(five))
+    let bx_bytes: [u8; 32] = [
+        0x1a, 0xd5, 0x25, 0x8f, 0x60, 0x2d, 0x56, 0xc9,
+        0xb2, 0xa7, 0x25, 0x95, 0x60, 0xc7, 0x2c, 0x69,
+        0x5c, 0xdc, 0xd6, 0xfd, 0x31, 0xe2, 0xa4, 0xc0,
+        0xfe, 0x53, 0x6e, 0xcd, 0xd3, 0x36, 0x69, 0x21,
+    ]
+    let x = fe_from_bytes((&bx_bytes[0]) as *u8)
+    let t = fe_mul(x, y)
+    return GeP3 { x: x, y: y, z: fe_one(), t: t }
+}
+
+// RFC 8032 Section 5.1.4 unified extended twisted Edwards addition (also valid for P == Q).
+fn ge_add_d2(p: let GeP3, q: let GeP3, d2: let Fe) -> GeP3 / no_alloc {
+    let a = fe_mul(fe_sub(p.y, p.x), fe_sub(q.y, q.x))
+    let b = fe_mul(fe_add(p.y, p.x), fe_add(q.y, q.x))
+    let c = fe_mul(fe_mul(p.t, d2), q.t)
+    let dz = fe_mul(p.z, q.z)
+    let d = fe_add(dz, dz)
+    let e = fe_sub(b, a)
+    let f = fe_sub(d, c)
+    let g = fe_add(d, c)
+    let h = fe_add(b, a)
+    return GeP3 {
+        x: fe_mul(e, f),
+        y: fe_mul(g, h),
+        z: fe_mul(f, g),
+        t: fe_mul(e, h),
+    }
+}
+
+fn ge_scalarmult(s32: *u8, p: let GeP3) -> GeP3 / no_alloc {
+    let d2 = ed_d2()
+    var r = ge_zero()
+    var i: i32 = 255
+    while i >= 0 {
+        r = ge_add_d2(r, r, d2)
+        let bit = i64((unsafe { s32[usize(i >> 3)] } >> u64(i & 7)) & 1)
+        var added = ge_add_d2(r, p, d2)
+        ge_cmov(inout r, added, bit)
+        i -= 1
+    }
+    return r
+}
+
+fn ge_tobytes(p: let GeP3, out32: *mut u8) / no_alloc {
+    let zi = fe_inv(p.z)
+    let x = fe_mul(p.x, zi)
+    let y = fe_mul(p.y, zi)
+    fe_to_bytes(y, out32)
+    let sign = u8(fe_is_negative(x) << 7)
+    unsafe { out32[31] = out32[31] | sign }
+}
+
+fn bytes32_eq(a: *u8, b: *u8) -> bool / no_alloc {
+    return ct_eq(a, b, 32)
+}
+
+// Decodes 32-byte compressed point (rejecting non-canonical y >= p or invalid sign bit on x == 0).
+fn ge_frombytes(s32: *u8, out: inout GeP3) -> bool / no_alloc {
+    var y_bytes: [u8; 32] = [0; 32]
+    var i: usize = 0
+    unsafe { while i < 32 { y_bytes[i] = s32[i]; i += 1 } }
+    let x_sign = i64((y_bytes[31] >> 7) & 1)
+    y_bytes[31] = y_bytes[31] & 0x7F
+
+    let y = fe_from_bytes((&y_bytes[0]) as *u8)
+    // Verify canonical encoding: y_bytes == fe_to_bytes(y)
+    var y_check: [u8; 32] = [0; 32]
+    fe_to_bytes(y, (&y_check[0]) as *mut u8)
+    if not bytes32_eq((&y_bytes[0]) as *u8, (&y_check[0]) as *u8) { return false }
+
+    let y2 = fe_sq(y)
+    let u = fe_sub(y2, fe_one())
+    let v = fe_add(fe_mul(ed_d(), y2), fe_one())
+    let v3 = fe_mul(fe_sq(v), v)
+    let v7 = fe_mul(fe_sq(v3), v)
+    var x = fe_mul(fe_mul(u, v3), fe_pow22523(fe_mul(u, v7)))
+    var vxx = fe_mul(v, fe_sq(x))
+    var check = fe_sub(vxx, u)
+    if fe_is_nonzero(check) {
+        check = fe_add(vxx, u)
+        if fe_is_nonzero(check) { return false }
+        x = fe_mul(x, ed_sqrtm1())
+    }
+    if not fe_is_nonzero(x) and x_sign == 1 { return false }
+    if fe_is_negative(x) != x_sign {
+        x = fe_neg(x)
+    }
+    out = GeP3 { x: x, y: y, z: fe_one(), t: fe_mul(x, y) }
+    return true
+}
+
+// Group order L = 2^252 + 27742317777372353535851937790883648493 (32-byte LE)
+fn sc_order_l(out: inout [u8; 32]) / no_alloc {
+    let l: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+        0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    ]
+    out = l
+}
+
+fn sc_ge_l_ct(a: let [u8; 32], l: let [u8; 32]) -> u64 / no_alloc {
+    var borrow: i64 = 0
+    var i: usize = 0
+    while i < 32 {
+        let d = i64(a[i]) - i64(l[i]) - borrow
+        borrow = (d >> 63) & 1
+        i += 1
+    }
+    return u64(1 - borrow)
+}
+
+fn sc_csub_l(a: inout [u8; 32], l: let [u8; 32], cond: u64) / no_alloc {
+    let mask8 = u8((0 - (cond & 1)) & 0xFF)
+    var borrow: i64 = 0
+    var i: usize = 0
+    while i < 32 {
+        let d = i64(a[i]) - i64(l[i]) - borrow
+        borrow = (d >> 63) & 1
+        let sub_b = u8(d & 0xFF)
+        a[i] = a[i] ^ (mask8 & (a[i] ^ sub_b))
+        i += 1
+    }
+}
+
+// Reduces arbitrary 64-byte LE integer modulo L via constant-time shift-and-conditional-subtract (512 steps).
+pub fn sc_reduce64(s64: *u8, out32: *mut u8) / no_alloc {
+    var l: [u8; 32] = [0; 32]
+    sc_order_l(inout l)
+    var r: [u8; 32] = [0; 32]
+    var i: i32 = 511
+    while i >= 0 {
+        // r = (r << 1) | bit_i(s64)
+        var carry: u64 = u64((unsafe { s64[usize(i >> 3)] } >> u64(i & 7)) & 1)
+        var j: usize = 0
+        while j < 32 {
+            let v = (u64(r[j]) << 1) | carry
+            r[j] = u8(v & 0xFF)
+            carry = v >> 8
+            j += 1
+        }
+        let cond = (carry | sc_ge_l_ct(r, l)) & 1
+        sc_csub_l(inout r, l, cond)
+        i -= 1
+    }
+    var k: usize = 0
+    unsafe { while k < 32 { out32[k] = r[k]; k += 1 } }
+    ct_zero((&r[0]) as *mut u8, 32)
+}
+
+// Computes (a * b + c) mod L for 32-byte LE scalars with fixed-bound carry propagation.
+fn sc_muladd(a32: *u8, b32: *u8, c32: *u8, out32: *mut u8) / no_alloc {
+    var prod: [u8; 64] = [0; 64]
+    var i: usize = 0
+    unsafe {
+        while i < 32 { prod[i] = c32[i]; i += 1 }
+        i = 0
+        while i < 32 {
+            var carry: u64 = 0
+            let ai = u64(a32[i])
+            var j: usize = 0
+            while j < 32 {
+                let cur = u64(prod[i + j]) + ai * u64(b32[j]) + carry
+                prod[i + j] = u8(cur & 0xFF)
+                carry = cur >> 8
+                j += 1
+            }
+            var k = i + 32
+            while k < 64 {
+                let cur = u64(prod[k]) + carry
+                prod[k] = u8(cur & 0xFF)
+                carry = cur >> 8
+                k += 1
+            }
+            i += 1
+        }
+    }
+    sc_reduce64((&prod[0]) as *u8, out32)
+    ct_zero((&prod[0]) as *mut u8, 64)
+}
+
+fn ed_clamp_scalar(az: inout [u8; 64]) / no_alloc {
+    az[0] = az[0] & 248
+    az[31] = az[31] & 127
+    az[31] = az[31] | 64
+}
+
+pub fn ed25519_public_key(seed32: *u8, pub32: *mut u8) / no_alloc {
+    var az: [u8; 64] = [0; 64]
+    sha512_digest(unsafe { make_slice(seed32, 32) }, (&az[0]) as *mut u8)
+    ed_clamp_scalar(inout az)
+    let a_pt = ge_scalarmult((&az[0]) as *u8, ed_basepoint())
+    ge_tobytes(a_pt, pub32)
+    ct_zero((&az[0]) as *mut u8, 64)
+}
+
+pub fn ed25519_sign(seed32: *u8, msg: [u8], sig64: *mut u8) {
+    var az: [u8; 64] = [0; 64]
+    sha512_digest(unsafe { make_slice(seed32, 32) }, (&az[0]) as *mut u8)
+    ed_clamp_scalar(inout az)
+    let bp = ed_basepoint()
+    var pub32: [u8; 32] = [0; 32]
+    ge_tobytes(ge_scalarmult((&az[0]) as *u8, bp), (&pub32[0]) as *mut u8)
+
+    // r = SHA-512(prefix || msg) mod L
+    let r_len = 32 + msg.len
+    var r_hash: [u8; 64] = [0; 64]
+    unsafe {
+        let rbuf = pill_alloc_zeroed(r_len, 1)
+        var i: usize = 0
+        while i < 32 { rbuf[i] = az[32 + i]; i += 1 }
+        i = 0
+        while i < msg.len { rbuf[32 + i] = msg[i]; i += 1 }
+        sha512_digest(make_slice(rbuf as *u8, r_len), (&r_hash[0]) as *mut u8)
+        ct_zero(rbuf, r_len)
+        pill_alloc_free(rbuf, r_len, 1)
+    }
+    var r_sc: [u8; 32] = [0; 32]
+    sc_reduce64((&r_hash[0]) as *u8, (&r_sc[0]) as *mut u8)
+    ge_tobytes(ge_scalarmult((&r_sc[0]) as *u8, bp), sig64) // R -> sig[0..32]
+
+    // h = SHA-512(R || pub || msg) mod L
+    let h_len = 64 + msg.len
+    var h_hash: [u8; 64] = [0; 64]
+    unsafe {
+        let hbuf = pill_alloc_zeroed(h_len, 1)
+        var i: usize = 0
+        while i < 32 { hbuf[i] = sig64[i]; i += 1 }
+        i = 0
+        while i < 32 { hbuf[32 + i] = pub32[i]; i += 1 }
+        i = 0
+        while i < msg.len { hbuf[64 + i] = msg[i]; i += 1 }
+        sha512_digest(make_slice(hbuf as *u8, h_len), (&h_hash[0]) as *mut u8)
+        pill_alloc_free(hbuf, h_len, 1)
+    }
+    var h_sc: [u8; 32] = [0; 32]
+    sc_reduce64((&h_hash[0]) as *u8, (&h_sc[0]) as *mut u8)
+    sc_muladd((&h_sc[0]) as *u8, (&az[0]) as *u8, (&r_sc[0]) as *u8, unsafe { ((sig64 as usize) + 32) as *mut u8 })
+    ct_zero((&az[0]) as *mut u8, 64)
+    ct_zero((&r_hash[0]) as *mut u8, 64)
+    ct_zero((&r_sc[0]) as *mut u8, 32)
+    ct_zero((&h_hash[0]) as *mut u8, 64)
+    ct_zero((&h_sc[0]) as *mut u8, 32)
+}
+
+pub fn ed25519_verify(pub32: *u8, msg: [u8], sig64: *u8) -> bool {
+    var l: [u8; 32] = [0; 32]
+    sc_order_l(inout l)
+    var s_bytes: [u8; 32] = [0; 32]
+    unsafe {
+        var i: usize = 0
+        while i < 32 { s_bytes[i] = sig64[32 + i]; i += 1 }
+    }
+    if sc_ge_l_ct(s_bytes, l) != 0 { return false }
+
+    var a_pt = ge_zero()
+    if not ge_frombytes(pub32, inout a_pt) { return false }
+    var r_pt = ge_zero()
+    if not ge_frombytes(sig64, inout r_pt) { return false }
+
+    let h_len = 64 + msg.len
+    var h_hash: [u8; 64] = [0; 64]
+    unsafe {
+        let hbuf = pill_alloc_zeroed(h_len, 1)
+        var i: usize = 0
+        while i < 32 { hbuf[i] = sig64[i]; i += 1 }
+        i = 0
+        while i < 32 { hbuf[32 + i] = pub32[i]; i += 1 }
+        i = 0
+        while i < msg.len { hbuf[64 + i] = msg[i]; i += 1 }
+        sha512_digest(make_slice(hbuf as *u8, h_len), (&h_hash[0]) as *mut u8)
+        pill_alloc_free(hbuf, h_len, 1)
+    }
+    var h_sc: [u8; 32] = [0; 32]
+    sc_reduce64((&h_hash[0]) as *u8, (&h_sc[0]) as *mut u8)
+
+    // Verify [S]B == R + [h]A
+    let d2 = ed_d2()
+    let lhs = ge_scalarmult((&s_bytes[0]) as *u8, ed_basepoint())
+    let rhs = ge_add_d2(r_pt, ge_scalarmult((&h_sc[0]) as *u8, a_pt), d2)
+    var lb: [u8; 32] = [0; 32]
+    var rb: [u8; 32] = [0; 32]
+    ge_tobytes(lhs, (&lb[0]) as *mut u8)
+    ge_tobytes(rhs, (&rb[0]) as *mut u8)
+    return bytes32_eq((&lb[0]) as *u8, (&rb[0]) as *u8)
+}

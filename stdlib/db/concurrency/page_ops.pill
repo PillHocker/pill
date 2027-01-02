@@ -1,0 +1,223 @@
+// stdlib/db/concurrency/page_ops.pill — Single-page B+Tree search, insert, and split helpers for OLC
+
+import std.io.block { * }
+import std.db.format { * }
+
+pub pea fn cdb_copy_page(dst: *mut PageBuf, src: *PageBuf) {
+    unsafe {
+        let dq = dst as *mut u64
+        let sq = src as *u64
+        var i: usize = 0
+        while i < 512 {
+            dq[i] = sq[i]
+            i += 1
+        }
+    }
+}
+
+pub pea fn cdb_bsearch_leaf(fp: *PageBuf, nk: u16, key: u64) -> u16 {
+    var lo: u16 = 0
+    var hi = nk
+    unsafe {
+        let kp = ((fp as usize) + PAGE_KEYS_OFF) as *u64
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if kp[usize(mid)] < key {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+    }
+    return lo
+}
+
+pub pea fn cdb_bsearch_internal(fp: *PageBuf, nk: u16, key: u64) -> u16 {
+    var lo: u16 = 0
+    var hi = nk
+    unsafe {
+        let kp = ((fp as usize) + PAGE_KEYS_OFF) as *u64
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if key >= kp[usize(mid)] {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+    }
+    return lo
+}
+
+// Non-splitting leaf insert/update helper; caller holds exclusive write latch on `fp`.
+// Returns: 1 = updated existing, 2 = inserted new, 0 = leaf full (caller must split).
+pub pea fn cdb_leaf_try_put(fp: *mut PageBuf, key: u64, val: u64) -> i32 {
+    unsafe {
+        var p = fp
+        let nk = page_get_num_keys(p[0])
+        let idx = cdb_bsearch_leaf(p, nk, key)
+        if idx < nk and page_key_at(p[0], idx) == key {
+            page_set_val_at(inout p[0], idx, val)
+            return 1
+        }
+        if nk >= LEAF_MAX_KEYS {
+            return 0
+        }
+        var j = nk
+        while j > idx {
+            page_set_key_at(inout p[0], j, page_key_at(p[0], j - 1))
+            page_set_val_at(inout p[0], j, page_val_at(p[0], j - 1))
+            j -= 1
+        }
+        page_set_key_at(inout p[0], idx, key)
+        page_set_val_at(inout p[0], idx, val)
+        page_set_num_keys(inout p[0], nk + 1)
+        return 2
+    }
+}
+
+// Caller holds exclusive write latches on both leaf frames + `struct_mtx`.
+// Splits full leaf into (left_fp, right_fp) and inserts (key, val); returns promoted separator key.
+pub pea fn cdb_split_leaf_locked(
+    left_fp: *mut PageBuf,
+    right_fp: *mut PageBuf,
+    right_pid: u64,
+    key: u64,
+    val: u64,
+    inserted: inout bool,
+) -> u64 {
+    unsafe {
+        var lp = left_fp
+        var rp = right_fp
+        var tmp_k: [u64; 251] = [0; 251]
+        var tmp_v: [u64; 251] = [0; 251]
+        let nk = page_get_num_keys(lp[0])
+        let ins = cdb_bsearch_leaf(lp, nk, key)
+        let dup = ins < nk and page_key_at(lp[0], ins) == key
+        if dup {
+            page_set_val_at(inout lp[0], ins, val)
+            inserted = false
+            return 0
+        }
+        var i: u16 = 0
+        while i < ins {
+            tmp_k[usize(i)] = page_key_at(lp[0], i)
+            tmp_v[usize(i)] = page_val_at(lp[0], i)
+            i += 1
+        }
+        tmp_k[usize(ins)] = key
+        tmp_v[usize(ins)] = val
+        i = ins
+        while i < nk {
+            tmp_k[usize(i + 1)] = page_key_at(lp[0], i)
+            tmp_v[usize(i + 1)] = page_val_at(lp[0], i)
+            i += 1
+        }
+        let total = nk + 1
+        let mid = total / 2
+        let old_next = page_get_next_leaf(lp[0])
+        page_init_leaf(inout rp[0], right_pid, 0)
+        page_set_next_leaf(inout rp[0], old_next)
+        page_set_next_leaf(inout lp[0], right_pid)
+        i = 0
+        while i < mid {
+            page_set_key_at(inout lp[0], i, tmp_k[usize(i)])
+            page_set_val_at(inout lp[0], i, tmp_v[usize(i)])
+            i += 1
+        }
+        page_set_num_keys(inout lp[0], mid)
+        var rnk: u16 = 0
+        i = mid
+        while i < total {
+            page_set_key_at(inout rp[0], rnk, tmp_k[usize(i)])
+            page_set_val_at(inout rp[0], rnk, tmp_v[usize(i)])
+            rnk += 1
+            i += 1
+        }
+        page_set_num_keys(inout rp[0], rnk)
+        inserted = true
+        return tmp_k[usize(mid)]
+    }
+}
+
+// Caller holds exclusive write latch on `fp`. Returns true if inserted without split.
+pub pea fn cdb_internal_try_insert(fp: *mut PageBuf, sep_key: u64, right_pid: u64) -> bool {
+    unsafe {
+        var p = fp
+        let nk = page_get_num_keys(p[0])
+        if nk >= INTERNAL_MAX_KEYS { return false }
+        let idx = cdb_bsearch_internal(p, nk, sep_key)
+        var j = nk
+        while j > idx {
+            page_set_key_at(inout p[0], j, page_key_at(p[0], j - 1))
+            page_set_child_at(inout p[0], j + 1, page_child_at(p[0], j))
+            j -= 1
+        }
+        page_set_key_at(inout p[0], idx, sep_key)
+        page_set_child_at(inout p[0], idx + 1, right_pid)
+        page_set_num_keys(inout p[0], nk + 1)
+        return true
+    }
+}
+
+pub pea fn cdb_split_internal_locked(
+    left_fp: *mut PageBuf,
+    right_fp: *mut PageBuf,
+    right_pid: u64,
+    sep_key: u64,
+    new_child_pid: u64,
+) -> u64 {
+    unsafe {
+        var lp = left_fp
+        var rp = right_fp
+        var tmp_k: [u64; 251] = [0; 251]
+        var tmp_c: [u64; 252] = [0; 252]
+        let nk = page_get_num_keys(lp[0])
+        let idx = cdb_bsearch_internal(lp, nk, sep_key)
+        var i: u16 = 0
+        while i <= idx {
+            tmp_c[usize(i)] = page_child_at(lp[0], i)
+            i += 1
+        }
+        tmp_c[usize(idx + 1)] = new_child_pid
+        i = idx + 1
+        while i <= nk {
+            tmp_c[usize(i + 1)] = page_child_at(lp[0], i)
+            i += 1
+        }
+        i = 0
+        while i < idx {
+            tmp_k[usize(i)] = page_key_at(lp[0], i)
+            i += 1
+        }
+        tmp_k[usize(idx)] = sep_key
+        i = idx
+        while i < nk {
+            tmp_k[usize(i + 1)] = page_key_at(lp[0], i)
+            i += 1
+        }
+        let total = nk + 1
+        let mid = total / 2
+        let promo = tmp_k[usize(mid)]
+        page_init_internal(inout rp[0], right_pid, 0)
+        i = 0
+        while i < mid {
+            page_set_key_at(inout lp[0], i, tmp_k[usize(i)])
+            page_set_child_at(inout lp[0], i, tmp_c[usize(i)])
+            i += 1
+        }
+        page_set_child_at(inout lp[0], mid, tmp_c[usize(mid)])
+        page_set_num_keys(inout lp[0], mid)
+        var rnk: u16 = 0
+        i = mid + 1
+        while i < total {
+            page_set_key_at(inout rp[0], rnk, tmp_k[usize(i)])
+            page_set_child_at(inout rp[0], rnk, tmp_c[usize(i)])
+            rnk += 1
+            i += 1
+        }
+        page_set_child_at(inout rp[0], rnk, tmp_c[usize(total)])
+        page_set_num_keys(inout rp[0], rnk)
+        return promo
+    }
+}

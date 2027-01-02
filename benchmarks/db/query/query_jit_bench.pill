@@ -1,0 +1,145 @@
+// benchmarks/db/query/query_jit_bench.pill — 10,000,000-row Native AVX2 JIT vs Scalar JIT vs Interpreter
+// Mode arg: avx2 | scalar | interp
+
+import std.core.io { * }
+import std.core.os { os_monotonic_ns }
+import std.env { env_args }
+import std.db.metrics { metrics_new }
+import std.db.mvcc.tx { mvcc_commit_ts }
+import std.db.sql.ast { sql_stmt_empty }
+import std.db.sql.parser { sql_parse }
+import std.db.sql.catalog { * }
+import std.db.query.plan { query_plan_empty, plan_build_select }
+import std.db.query.codegen { JitExecResult, jit_compile_and_exec, jit_exec_result_free }
+import std.db.query.exec_interp { sql_exec, exec_select_interpreted }
+
+fn eq_str(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len { if a[i] != b[i] { return false }; i += 1 }
+    return true
+}
+
+fn main() -> i32 {
+    var args = env_args()
+    var mode = "avx2"
+    if args.len >= 2 { mode = args.as_slice()[1].as_bytes() }
+
+    let total_rows: usize = 10000000
+    var metrics = metrics_new()
+    var eng = sql_engine_new(metrics.handle())
+    let _c = sql_exec(inout eng, "CREATE TABLE sales (grp INT, price INT, amt INT)")
+    let tidx = usize(sql_find_table(eng, "sales"))
+
+    var x: u64 = 0x123456789ABCDEF0
+    var i: usize = 0
+    while i < total_rows {
+        let ri = usize(sql_table_alloc_row(inout eng, tidx))
+        unsafe {
+            let tp = &eng.tables[tidx]
+            x = x * 6364136223846793005 + 1442695040888963407
+            sql_table_set_int(tp, ri, 0, i64((x >> 40) & 63))
+            sql_table_set_int(tp, ri, 1, i64((x >> 20) % 1000))
+            sql_table_set_int(tp, ri, 2, i64((x >> 8) % 500) - 100)
+        }
+        i += 1
+    }
+
+    let q1 = "SELECT SUM(amt), COUNT(*) FROM sales WHERE price > 750"
+    let q2 = "SELECT grp, SUM(amt), COUNT(*) FROM sales WHERE price > 750 GROUP BY grp"
+    var s1 = sql_stmt_empty()
+    var s2 = sql_stmt_empty()
+    let _p1 = sql_parse(q1, inout s1)
+    let _p2 = sql_parse(q2, inout s2)
+    let tp = unsafe { &eng.tables[tidx] }
+    var pl1 = query_plan_empty()
+    var pl2 = query_plan_empty()
+    if not plan_build_select(q1, s1, tidx, tp, inout pl1) { return 2 }
+    if not plan_build_select(q2, s2, tidx, tp, inout pl2) { return 3 }
+
+    var q1_compile_ns: u64 = 0
+    var q1_exec_ns: u64 = 0
+    var q2_compile_ns: u64 = 0
+    var q2_exec_ns: u64 = 0
+    var sum_v: i64 = 0
+    var cnt_v: i64 = 0
+    var g_xor: u64 = 0
+
+    if eq_str(mode, "interp") {
+        var r1 = sql_result_new()
+        let t0 = os_monotonic_ns()
+        exec_select_interpreted(eng, q1, s1, tp, pl1, inout r1)
+        let t1 = os_monotonic_ns()
+        q1_exec_ns = t1 - t0
+        unsafe { sum_v = r1.rows[0].int_val; cnt_v = r1.rows[1].int_val }
+
+        var r2 = sql_result_new()
+        let t2 = os_monotonic_ns()
+        exec_select_interpreted(eng, q2, s2, tp, pl2, inout r2)
+        let t3 = os_monotonic_ns()
+        q2_exec_ns = t3 - t2
+        unsafe {
+            var ri: usize = 0
+            while ri < r2.row_count {
+                let gk = u64(r2.rows[ri * 3].int_val)
+                let gs = u64(r2.rows[ri * 3 + 1].int_val)
+                let gc = u64(r2.rows[ri * 3 + 2].int_val)
+                g_xor = g_xor ^ (gk * 1000003 + gs * 131 + gc)
+                ri += 1
+            }
+        }
+    } else {
+        let use_avx2 = eq_str(mode, "avx2")
+        let read_ts = mvcc_commit_ts(eng.mvcc)
+        var j1 = JitExecResult {
+            ok: false, compile_ns: 0, exec_ns: 0, agg_out: [0; 8],
+            gb_keys: unsafe { 0 as *mut i64 }, gb_vals: unsafe { 0 as *mut i64 },
+            gb_used: unsafe { 0 as *mut u8 }, gb_cap: 0, gb_count: 0,
+        }
+        if not jit_compile_and_exec(tp, pl1, read_ts, use_avx2, inout j1) { return 4 }
+        q1_compile_ns = j1.compile_ns
+        q1_exec_ns = j1.exec_ns
+        sum_v = j1.agg_out[0]
+        cnt_v = j1.agg_out[1]
+        jit_exec_result_free(inout j1)
+
+        var j2 = JitExecResult {
+            ok: false, compile_ns: 0, exec_ns: 0, agg_out: [0; 8],
+            gb_keys: unsafe { 0 as *mut i64 }, gb_vals: unsafe { 0 as *mut i64 },
+            gb_used: unsafe { 0 as *mut u8 }, gb_cap: 0, gb_count: 0,
+        }
+        if not jit_compile_and_exec(tp, pl2, read_ts, use_avx2, inout j2) { return 5 }
+        q2_compile_ns = j2.compile_ns
+        q2_exec_ns = j2.exec_ns
+        unsafe {
+            var bi: usize = 0
+            while bi < j2.gb_cap {
+                if j2.gb_used[bi] != 0 {
+                    let gk = u64(j2.gb_keys[bi])
+                    let gs = u64(j2.gb_vals[bi * 8])
+                    let gc = u64(j2.gb_vals[bi * 8 + 1])
+                    g_xor = g_xor ^ (gk * 1000003 + gs * 131 + gc)
+                }
+                bi += 1
+            }
+        }
+        jit_exec_result_free(inout j2)
+    }
+
+    print("sum=")
+    print_i64(sum_v)
+    print(" cnt=")
+    print_i64(cnt_v)
+    print(" gxor=")
+    print_u64_digits(g_xor)
+    print(" q1_c_ns=")
+    print_u64_digits(q1_compile_ns)
+    print(" q1_e_ns=")
+    print_u64_digits(q1_exec_ns)
+    print(" q2_c_ns=")
+    print_u64_digits(q2_compile_ns)
+    print(" q2_e_ns=")
+    print_u64_digits(q2_exec_ns)
+    println("")
+    return 0
+}

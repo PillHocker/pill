@@ -1,0 +1,100 @@
+// benchmarks/db/olap/olap_bench.pill — 10,000,000-row @soa ColumnBatch + plow AVX2 OLAP benchmark
+// Queries:
+//   1) SELECT SUM(amount) FROM t WHERE price > 750
+//   2) SELECT group_id, SUM(amount) FROM t WHERE price > 750 GROUP BY group_id
+
+import std.core.alloc { * }
+import std.core.io { * }
+import std.core.os { os_monotonic_ns }
+import std.db.olap.selection { * }
+import std.db.olap.column { * }
+import std.db.olap.filter { * }
+import std.db.olap.aggregate { * }
+
+const TOTAL_ROWS: usize = 10000000
+const NUM_BATCHES: usize = 4883 // ceil(10_000_000 / 2048)
+
+fn main() -> i32 {
+    unsafe {
+        let bsz = usize(@size_of(ColumnBatch))
+        let batches = pill_alloc_zeroed(NUM_BATCHES * bsz, 32) as *mut ColumnBatch
+        if (batches as usize) == 0 { return 1 }
+
+        var x: u64 = 0x123456789ABCDEF0
+        var rem = TOTAL_ROWS
+        var bi: usize = 0
+        while bi < NUM_BATCHES {
+            let bp = ((batches as usize) + bi * bsz) as *mut ColumnBatch
+            var n = rem
+            if n > 2048 { n = 2048 }
+            bp[0].len = n
+            bp[0].col_group.has_nulls = false
+            bp[0].col_price.has_nulls = false
+            bp[0].col_amount.has_nulls = false
+            var r: usize = 0
+            while r < n {
+                x = x * 6364136223846793005 + 1442695040888963407
+                bp[0].col_group.data[r] = (x >> 40) & 63
+                bp[0].col_price.data[r] = i64((x >> 20) % 1000)
+                bp[0].col_amount.data[r] = i64((x >> 8) % 500) - 100
+                r += 1
+            }
+            rem -= n
+            bi += 1
+        }
+
+        let thresh: i64 = 750
+        var sel = sel_empty()
+
+        // Query 1: filtered SUM(amount)
+        let t0 = os_monotonic_ns()
+        var matched: u64 = 0
+        var total_sum: i64 = 0
+        bi = 0
+        while bi < NUM_BATCHES {
+            let bp = ((batches as usize) + bi * bsz) as *mut ColumnBatch
+            vec_filter_gt_i64(&bp[0].col_price, bp[0].len, thresh, inout sel)
+            matched += u64(sel.count)
+            total_sum = total_sum + vec_sum_selected_i64(&bp[0].col_amount, sel)
+            bi += 1
+        }
+        let t1 = os_monotonic_ns()
+
+        // Query 2: filtered GROUP BY group_id SUM(amount)
+        var gb = group_by_new(64)
+        let t2 = os_monotonic_ns()
+        bi = 0
+        while bi < NUM_BATCHES {
+            let bp = ((batches as usize) + bi * bsz) as *mut ColumnBatch
+            vec_filter_gt_i64(&bp[0].col_price, bp[0].len, thresh, inout sel)
+            vec_hash_group_by_sum(inout gb, &bp[0].col_group, &bp[0].col_amount, sel)
+            bi += 1
+        }
+        let t3 = os_monotonic_ns()
+
+        var g_xor: u64 = 0
+        var gi: u64 = 0
+        while gi < 64 {
+            var gs: i64 = 0
+            var gc: u64 = 0
+            if not group_by_get_sum(gb, gi, inout gs, inout gc) { return 2 }
+            g_xor = g_xor ^ (u64(gs) * 131 + gc)
+            gi += 1
+        }
+
+        print("matched=")
+        print_u64_digits(matched)
+        print(" total_sum=")
+        print_i64(total_sum)
+        print(" group_xor=")
+        print_u64_digits(g_xor)
+        print(" sum_ns=")
+        print_u64_digits(t1 - t0)
+        print(" gb_ns=")
+        print_u64_digits(t3 - t2)
+        println("")
+
+        pill_alloc_free(batches as *mut u8, NUM_BATCHES * bsz, 32)
+        return 0
+    }
+}

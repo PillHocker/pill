@@ -1,0 +1,282 @@
+// stdlib/db/sql/token.pill — Zero-allocation case-insensitive SQL lexer
+
+pub const SQL_TOK_EOF: i32 = 0
+pub const SQL_TOK_IDENT: i32 = 1
+pub const SQL_TOK_INT: i32 = 2
+pub const SQL_TOK_STR: i32 = 3
+pub const SQL_TOK_STAR: i32 = 4
+pub const SQL_TOK_COMMA: i32 = 5
+pub const SQL_TOK_SEMI: i32 = 6
+pub const SQL_TOK_LPAREN: i32 = 7
+pub const SQL_TOK_RPAREN: i32 = 8
+pub const SQL_TOK_EQ: i32 = 9
+pub const SQL_TOK_NE: i32 = 10
+pub const SQL_TOK_LT: i32 = 11
+pub const SQL_TOK_LE: i32 = 12
+pub const SQL_TOK_GT: i32 = 13
+pub const SQL_TOK_GE: i32 = 14
+pub const SQL_TOK_MINUS: i32 = 15
+pub const SQL_TOK_DOT: i32 = 16
+pub const SQL_TOK_ERR: i32 = 17
+
+// Keywords
+pub const SQL_KW_CREATE: i32 = 100
+pub const SQL_KW_TABLE: i32 = 101
+pub const SQL_KW_IF: i32 = 102
+pub const SQL_KW_EXISTS: i32 = 103
+pub const SQL_KW_INSERT: i32 = 104
+pub const SQL_KW_INTO: i32 = 105
+pub const SQL_KW_VALUES: i32 = 106
+pub const SQL_KW_SELECT: i32 = 107
+pub const SQL_KW_FROM: i32 = 108
+pub const SQL_KW_WHERE: i32 = 109
+pub const SQL_KW_GROUP: i32 = 110
+pub const SQL_KW_BY: i32 = 111
+pub const SQL_KW_ORDER: i32 = 112
+pub const SQL_KW_ASC: i32 = 113
+pub const SQL_KW_DESC: i32 = 114
+pub const SQL_KW_LIMIT: i32 = 115
+pub const SQL_KW_UPDATE: i32 = 116
+pub const SQL_KW_SET: i32 = 117
+pub const SQL_KW_DELETE: i32 = 118
+pub const SQL_KW_BEGIN: i32 = 119
+pub const SQL_KW_COMMIT: i32 = 120
+pub const SQL_KW_ROLLBACK: i32 = 121
+pub const SQL_KW_TRANSACTION: i32 = 122
+pub const SQL_KW_AND: i32 = 123
+pub const SQL_KW_OR: i32 = 124
+pub const SQL_KW_NOT: i32 = 125
+pub const SQL_KW_AS: i32 = 126
+pub const SQL_KW_SUM: i32 = 127
+pub const SQL_KW_COUNT: i32 = 128
+pub const SQL_KW_MIN: i32 = 129
+pub const SQL_KW_MAX: i32 = 130
+pub const SQL_KW_INT: i32 = 131
+pub const SQL_KW_TEXT: i32 = 132
+pub const SQL_KW_NULL: i32 = 133
+pub const SQL_KW_IS: i32 = 134
+pub const SQL_KW_INDEX: i32 = 135
+pub const SQL_KW_ON: i32 = 136
+pub const SQL_KW_JOIN: i32 = 137
+pub const SQL_KW_INNER: i32 = 138
+pub const SQL_KW_SHOW: i32 = 139
+pub const SQL_KW_LEFT: i32 = 140
+pub const SQL_KW_RIGHT: i32 = 141
+pub const SQL_KW_FULL: i32 = 142
+pub const SQL_KW_OUTER: i32 = 143
+pub const SQL_KW_HAVING: i32 = 144
+
+pub struct SqlToken {
+    pub kind: i32,
+    pub start: usize,
+    pub len: usize,
+    pub int_val: i64,
+}
+
+pub struct SqlLexer {
+    pub src: [u8],
+    pub pos: usize,
+}
+
+pub pea fn sql_lower(b: u8) -> u8 {
+    if b >= b'A' and b <= b'Z' { return b + 32 }
+    return b
+}
+
+pub pea fn sql_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        if sql_lower(a[i]) != sql_lower(b[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+pub pea fn sql_span_eq_ci(src: [u8], start: usize, len: usize, lit: [u8]) -> bool {
+    if len != lit.len or start + len > src.len { return false }
+    var i: usize = 0
+    while i < len {
+        if sql_lower(src[start + i]) != sql_lower(lit[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+pea fn sql_is_ident_start(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b == b'_'
+}
+
+pea fn sql_is_ident_cont(b: u8) -> bool {
+    return sql_is_ident_start(b) or (b >= b'0' and b <= b'9')
+}
+
+pea fn sql_kw_lookup(src: [u8], start: usize, len: usize) -> i32 {
+    if sql_span_eq_ci(src, start, len, "create") { return SQL_KW_CREATE }
+    if sql_span_eq_ci(src, start, len, "table") { return SQL_KW_TABLE }
+    if sql_span_eq_ci(src, start, len, "if") { return SQL_KW_IF }
+    if sql_span_eq_ci(src, start, len, "exists") { return SQL_KW_EXISTS }
+    if sql_span_eq_ci(src, start, len, "insert") { return SQL_KW_INSERT }
+    if sql_span_eq_ci(src, start, len, "into") { return SQL_KW_INTO }
+    if sql_span_eq_ci(src, start, len, "values") { return SQL_KW_VALUES }
+    if sql_span_eq_ci(src, start, len, "select") { return SQL_KW_SELECT }
+    if sql_span_eq_ci(src, start, len, "from") { return SQL_KW_FROM }
+    if sql_span_eq_ci(src, start, len, "where") { return SQL_KW_WHERE }
+    if sql_span_eq_ci(src, start, len, "group") { return SQL_KW_GROUP }
+    if sql_span_eq_ci(src, start, len, "by") { return SQL_KW_BY }
+    if sql_span_eq_ci(src, start, len, "order") { return SQL_KW_ORDER }
+    if sql_span_eq_ci(src, start, len, "asc") { return SQL_KW_ASC }
+    if sql_span_eq_ci(src, start, len, "desc") { return SQL_KW_DESC }
+    if sql_span_eq_ci(src, start, len, "limit") { return SQL_KW_LIMIT }
+    if sql_span_eq_ci(src, start, len, "update") { return SQL_KW_UPDATE }
+    if sql_span_eq_ci(src, start, len, "set") { return SQL_KW_SET }
+    if sql_span_eq_ci(src, start, len, "delete") { return SQL_KW_DELETE }
+    if sql_span_eq_ci(src, start, len, "begin") { return SQL_KW_BEGIN }
+    if sql_span_eq_ci(src, start, len, "commit") { return SQL_KW_COMMIT }
+    if sql_span_eq_ci(src, start, len, "rollback") { return SQL_KW_ROLLBACK }
+    if sql_span_eq_ci(src, start, len, "transaction") { return SQL_KW_TRANSACTION }
+    if sql_span_eq_ci(src, start, len, "and") { return SQL_KW_AND }
+    if sql_span_eq_ci(src, start, len, "or") { return SQL_KW_OR }
+    if sql_span_eq_ci(src, start, len, "not") { return SQL_KW_NOT }
+    if sql_span_eq_ci(src, start, len, "as") { return SQL_KW_AS }
+    if sql_span_eq_ci(src, start, len, "sum") { return SQL_KW_SUM }
+    if sql_span_eq_ci(src, start, len, "count") { return SQL_KW_COUNT }
+    if sql_span_eq_ci(src, start, len, "min") { return SQL_KW_MIN }
+    if sql_span_eq_ci(src, start, len, "max") { return SQL_KW_MAX }
+    if sql_span_eq_ci(src, start, len, "int") or sql_span_eq_ci(src, start, len, "integer") or sql_span_eq_ci(src, start, len, "bigint") { return SQL_KW_INT }
+    if sql_span_eq_ci(src, start, len, "text") or sql_span_eq_ci(src, start, len, "varchar") { return SQL_KW_TEXT }
+    if sql_span_eq_ci(src, start, len, "null") { return SQL_KW_NULL }
+    if sql_span_eq_ci(src, start, len, "is") { return SQL_KW_IS }
+    if sql_span_eq_ci(src, start, len, "index") { return SQL_KW_INDEX }
+    if sql_span_eq_ci(src, start, len, "on") { return SQL_KW_ON }
+    if sql_span_eq_ci(src, start, len, "join") { return SQL_KW_JOIN }
+    if sql_span_eq_ci(src, start, len, "inner") { return SQL_KW_INNER }
+    if sql_span_eq_ci(src, start, len, "show") { return SQL_KW_SHOW }
+    if sql_span_eq_ci(src, start, len, "left") { return SQL_KW_LEFT }
+    if sql_span_eq_ci(src, start, len, "right") { return SQL_KW_RIGHT }
+    if sql_span_eq_ci(src, start, len, "full") { return SQL_KW_FULL }
+    if sql_span_eq_ci(src, start, len, "outer") { return SQL_KW_OUTER }
+    if sql_span_eq_ci(src, start, len, "having") { return SQL_KW_HAVING }
+    return SQL_TOK_IDENT
+}
+
+pub pea fn sql_decode_str_span(src: [u8], start: usize, len: usize, out: inout [u8; 63]) -> usize {
+    var i: usize = 0
+    var o: usize = 0
+    while i < len and o < 63 {
+        let ch = src[start + i]
+        if ch == b'\'' and i + 1 < len and src[start + i + 1] == b'\'' {
+            out[o] = b'\''
+            o += 1
+            i += 2
+        } else {
+            out[o] = ch
+            o += 1
+            i += 1
+        }
+    }
+    return o
+}
+
+pub pea fn sql_lexer_new(src: [u8]) -> SqlLexer {
+    return SqlLexer { src: src, pos: 0 }
+}
+
+pub pea fn sql_next_token(lx: inout SqlLexer) -> SqlToken {
+    let n = lx.src.len
+    while lx.pos < n {
+        let ch = lx.src[lx.pos]
+        if ch == b' ' or ch == b'\t' or ch == b'\r' or ch == b'\n' {
+            lx.pos += 1
+            continue
+        }
+        if ch == b'-' and lx.pos + 1 < n and lx.src[lx.pos + 1] == b'-' {
+            lx.pos += 2
+            while lx.pos < n and lx.src[lx.pos] != b'\n' {
+                lx.pos += 1
+            }
+            continue
+        }
+        break
+    }
+    if lx.pos >= n {
+        return SqlToken { kind: SQL_TOK_EOF, start: n, len: 0, int_val: 0 }
+    }
+    let st = lx.pos
+    let ch = lx.src[st]
+    if ch == b'*' { lx.pos += 1; return SqlToken { kind: SQL_TOK_STAR, start: st, len: 1, int_val: 0 } }
+    if ch == b',' { lx.pos += 1; return SqlToken { kind: SQL_TOK_COMMA, start: st, len: 1, int_val: 0 } }
+    if ch == b';' { lx.pos += 1; return SqlToken { kind: SQL_TOK_SEMI, start: st, len: 1, int_val: 0 } }
+    if ch == b'(' { lx.pos += 1; return SqlToken { kind: SQL_TOK_LPAREN, start: st, len: 1, int_val: 0 } }
+    if ch == b')' { lx.pos += 1; return SqlToken { kind: SQL_TOK_RPAREN, start: st, len: 1, int_val: 0 } }
+    if ch == b'.' { lx.pos += 1; return SqlToken { kind: SQL_TOK_DOT, start: st, len: 1, int_val: 0 } }
+    if ch == b'-' { lx.pos += 1; return SqlToken { kind: SQL_TOK_MINUS, start: st, len: 1, int_val: 0 } }
+    if ch == b'=' { lx.pos += 1; return SqlToken { kind: SQL_TOK_EQ, start: st, len: 1, int_val: 0 } }
+    if ch == b'!' and st + 1 < n and lx.src[st + 1] == b'=' {
+        lx.pos += 2; return SqlToken { kind: SQL_TOK_NE, start: st, len: 2, int_val: 0 }
+    }
+    if ch == b'<' {
+        if st + 1 < n and lx.src[st + 1] == b'=' { lx.pos += 2; return SqlToken { kind: SQL_TOK_LE, start: st, len: 2, int_val: 0 } }
+        if st + 1 < n and lx.src[st + 1] == b'>' { lx.pos += 2; return SqlToken { kind: SQL_TOK_NE, start: st, len: 2, int_val: 0 } }
+        lx.pos += 1; return SqlToken { kind: SQL_TOK_LT, start: st, len: 1, int_val: 0 }
+    }
+    if ch == b'>' {
+        if st + 1 < n and lx.src[st + 1] == b'=' { lx.pos += 2; return SqlToken { kind: SQL_TOK_GE, start: st, len: 2, int_val: 0 } }
+        lx.pos += 1; return SqlToken { kind: SQL_TOK_GT, start: st, len: 1, int_val: 0 }
+    }
+    if ch == b'\'' {
+        lx.pos += 1
+        let cstart = lx.pos
+        while lx.pos < n {
+            if lx.src[lx.pos] == b'\'' {
+                if lx.pos + 1 < n and lx.src[lx.pos + 1] == b'\'' {
+                    lx.pos += 2
+                    continue
+                }
+                let clen = lx.pos - cstart
+                lx.pos += 1
+                return SqlToken { kind: SQL_TOK_STR, start: cstart, len: clen, int_val: 0 }
+            }
+            lx.pos += 1
+        }
+        return SqlToken { kind: SQL_TOK_ERR, start: st, len: lx.pos - st, int_val: 0 }
+    }
+    if ch == b'"' {
+        lx.pos += 1
+        let cstart = lx.pos
+        while lx.pos < n and lx.src[lx.pos] != b'"' {
+            lx.pos += 1
+        }
+        if lx.pos >= n { return SqlToken { kind: SQL_TOK_ERR, start: st, len: lx.pos - st, int_val: 0 } }
+        let clen = lx.pos - cstart
+        lx.pos += 1
+        return SqlToken { kind: SQL_TOK_IDENT, start: cstart, len: clen, int_val: 0 }
+    }
+    if ch >= b'0' and ch <= b'9' {
+        var uv: u64 = 0
+        while lx.pos < n and lx.src[lx.pos] >= b'0' and lx.src[lx.pos] <= b'9' {
+            let d = u64(lx.src[lx.pos] - b'0')
+            if uv > (u64(0x7FFFFFFFFFFFFFFF) / 10) {
+                return SqlToken { kind: SQL_TOK_ERR, start: st, len: lx.pos - st + 1, int_val: 0 }
+            }
+            let nxt = uv * 10 + d
+            if nxt > u64(0x8000000000000000) {
+                return SqlToken { kind: SQL_TOK_ERR, start: st, len: lx.pos - st + 1, int_val: 0 }
+            }
+            uv = nxt
+            lx.pos += 1
+        }
+        return SqlToken { kind: SQL_TOK_INT, start: st, len: lx.pos - st, int_val: i64(uv) }
+    }
+    if sql_is_ident_start(ch) {
+        lx.pos += 1
+        while lx.pos < n and sql_is_ident_cont(lx.src[lx.pos]) {
+            lx.pos += 1
+        }
+        let ilen = lx.pos - st
+        let k = sql_kw_lookup(lx.src, st, ilen)
+        return SqlToken { kind: k, start: st, len: ilen, int_val: 0 }
+    }
+    lx.pos += 1
+    return SqlToken { kind: SQL_TOK_ERR, start: st, len: 1, int_val: 0 }
+}

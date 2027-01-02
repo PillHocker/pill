@@ -72,6 +72,22 @@ pub fn MOP_ATOMIC_XADD() -> i32   { return 59 }  // dst=old, ty_id=i32/i64, a=pt
 pub fn MOP_ATOMIC_XCHG() -> i32   { return 60 }  // dst=old, ty_id=i32/i64, a=ptr, b=val, c=-1, int_val=order
 pub fn MOP_ATOMIC_CMPXCHG() -> i32 { return 61 } // dst=old, ty_id=i32/i64, a=ptr, b=expected, c=desired, int_val=order
 pub fn MOP_FENCE() -> i32         { return 62 }  // dst=-1, ty_id=void, a=-1, b=-1, c=-1, int_val=order (99=cpu_pause)
+pub fn MOP_CRC32_U8() -> i32      { return 63 }  // dst=u32, a=crc(u32), b=byte(u8)
+pub fn MOP_CRC32_U32() -> i32     { return 64 }  // dst=u32, a=crc(u32), b=word(u32)
+pub fn MOP_CRC32_U64() -> i32     { return 65 }  // dst=u32, a=crc(u32), b=qword(u64)
+pub fn MOP_BSWAP_U32() -> i32     { return 66 }  // dst=u32, a=u32
+pub fn MOP_BSWAP_U64() -> i32     { return 67 }  // dst=u64, a=u64
+pub fn MOP_PREFETCH_T0() -> i32   { return 68 }  // dst=-1, ty_id=void, a=ptr(*u8)
+pub fn MOP_SIMD_EQ_U8X16() -> i32 { return 69 }  // dst=u32, a=ptr(*u8), b=tag(u8)
+pub fn MOP_SIMD_MSB_U8X16() -> i32 { return 70 } // dst=u32, a=ptr(*u8)
+
+pub fn mir_is_crc32_op(op: i32) -> bool {
+    return op >= MOP_CRC32_U8() and op <= MOP_CRC32_U64()
+}
+
+pub fn mir_is_bswap_op(op: i32) -> bool {
+    return op == MOP_BSWAP_U32() or op == MOP_BSWAP_U64()
+}
 
 pub fn mir_is_atomic_op(op: i32) -> bool {
     return op >= MOP_ATOMIC_LOAD() and op <= MOP_FENCE()
@@ -81,6 +97,7 @@ pub fn VOP_MIN() -> i32           { return 100 }
 pub fn VOP_MAX() -> i32           { return 101 }
 pub fn VOP_SADBW() -> i32         { return 102 }
 pub fn VOP_MUL_LO32() -> i32      { return 103 }
+pub fn VOP_MOVMASK() -> i32       { return 104 }
 
 pub fn mir_is_vec_op(op: i32) -> bool {
     return op >= MOP_VLOAD() and op <= MOP_VZEROUPPER()
@@ -99,7 +116,7 @@ pub fn mir_is_bitcount(op: i32) -> bool {
 }
 
 pub fn mir_is_unary_pure(op: i32) -> bool {
-    return op == MOP_NEG() or op == MOP_NOT() or mir_is_bitcount(op) or op == MOP_SQRT()
+    return op == MOP_NEG() or op == MOP_NOT() or mir_is_bitcount(op) or mir_is_bswap_op(op) or op == MOP_SQRT()
 }
 
 fn mir_is_int_tid(tid: i32) -> bool {
@@ -300,6 +317,15 @@ pub fn mir_ty_size(env: let TypeEnv, tid: i32) -> i32 {
         let s = env.types[usize(tid)].size
         if s < 1 { return 8 }
         return s
+    }
+}
+
+pub fn mir_ty_align(env: let TypeEnv, tid: i32) -> i32 {
+    unsafe {
+        if tid < 0 or usize(tid) >= env.types_len { return 8 }
+        let a = env.types[usize(tid)].align
+        if a < 1 { return 1 }
+        return a
     }
 }
 
@@ -854,18 +880,68 @@ fn mir_emit_drop_var(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv,
     }
 }
 
-fn mir_emit_drops_to_scope(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, min_scope: i32) {
+fn mir_emit_drops_to_scope(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar: let AstArena, min_scope: i32) {
     unsafe {
         if min_scope < 0 or mb_blk_has_term(m, mb.cur_blk) {
             return
         }
         var i = isize(mb.vars_len) - 1
         while i >= 0 {
-            if mb.vars[usize(i)].scope_depth < min_scope {
+            let ui = usize(i)
+            if mb.vars[ui].scope_depth < min_scope {
                 break
             }
-            if mb.vars[usize(i)].drop_flag >= 0 {
-                mir_emit_drop_var(inout m, inout mb, env, usize(i))
+            if mb.vars[ui].ty_id == -99 {
+                let d_nid = mb.vars[ui].slot_val
+                let d_flag = mb.vars[ui].drop_flag
+                if d_flag >= 0 and not mb_blk_has_term(m, mb.cur_blk) {
+                    let fn_id = mb.cur_fn
+                    let fv = mir_emit_load(inout m, fn_id, mb.cur_blk, d_flag, TID_BOOL())
+                    let do_b = mir_add_block(inout m, fn_id)
+                    let after_b = mir_add_block(inout m, fn_id)
+                    mir_emit_br_cond(inout m, mb.cur_blk, fv, do_b, after_b)
+                    mb.cur_blk = do_b
+                    let c0 = mir_emit_const(inout m, fn_id, do_b, TID_BOOL(), 0)
+                    mir_emit_store(inout m, do_b, d_flag, c0, TID_BOOL())
+                    // Snapshot & hide vars declared at or after this defer so shadowing/overwrite cannot happen
+                    let saved_len = mb.vars_len
+                    let tail_cnt = saved_len - ui
+                    let tail_buf = mem_alloc(tail_cnt * mir_var_slot_bytes()) as *mut MirVarSlot
+                    var tk: usize = 0
+                    while tk < tail_cnt {
+                        tail_buf[tk] = mb.vars[ui + tk]
+                        tk += 1
+                    }
+                    mb.vars_len = ui
+                    mb.scope_depth += 1
+                    mir_lower_stmt(inout m, inout mb, env, ar, d_nid)
+                    let d_sc = mb.scope_depth
+                    if not mb_blk_has_term(m, mb.cur_blk) {
+                        mir_emit_drops_to_scope(inout m, inout mb, env, ar, d_sc)
+                    }
+                    mb_pop_scope(inout mb)
+                    while ui + tail_cnt > mb.vars_cap {
+                        let ncap = mb.vars_cap * 2
+                        let np = mem_alloc(ncap * mir_var_slot_bytes()) as *mut MirVarSlot
+                        mem_copy(np as *mut u8, mb.vars as *u8, mb.vars_len * mir_var_slot_bytes())
+                        mem_free(mb.vars as *mut u8)
+                        mb.vars = np
+                        mb.vars_cap = ncap
+                    }
+                    tk = 0
+                    while tk < tail_cnt {
+                        mb.vars[ui + tk] = tail_buf[tk]
+                        tk += 1
+                    }
+                    mem_free(tail_buf as *mut u8)
+                    mb.vars_len = saved_len
+                    if not mb_blk_has_term(m, mb.cur_blk) {
+                        mir_emit_br(inout m, mb.cur_blk, after_b)
+                    }
+                    mb.cur_blk = after_b
+                }
+            } else if mb.vars[ui].drop_flag >= 0 {
+                mir_emit_drop_var(inout m, inout mb, env, ui)
             }
             i -= 1
         }
@@ -1136,7 +1212,7 @@ pub fn mir_lower_program(m: inout MirModule, env: let TypeEnv, ar: let AstArena)
                             })
                             arg_idx += 1
                         }
-                        let slot = mir_emit_alloca(inout m, fn_id, entry, pe.ty_id, sz, 8)
+                        let slot = mir_emit_alloca(inout m, fn_id, entry, pe.ty_id, sz, mir_ty_align(env, pe.ty_id))
                         mir_emit_store(inout m, entry, slot, pv0, w0_ty)
                         if sz > 8 {
                             let p1 = mir_emit_gep_const(inout m, fn_id, entry, slot, 8, TID_USIZE())
@@ -1166,7 +1242,7 @@ pub fn mir_lower_program(m: inout MirModule, env: let TypeEnv, ar: let AstArena)
                         arg_idx += 1
                         var sz = mir_ty_size(env, pe.ty_id)
                         if is_ind { sz = 8 }
-                        let slot = mir_emit_alloca(inout m, fn_id, entry, pty, sz, 8)
+                        let slot = mir_emit_alloca(inout m, fn_id, entry, pty, sz, mir_ty_align(env, pty))
                         mir_emit_store(inout m, entry, slot, pv, pty)
                         var ind: i32 = 0
                         if is_ind { ind = 1 }
@@ -1227,13 +1303,13 @@ pub fn mir_lower_program(m: inout MirModule, env: let TypeEnv, ar: let AstArena)
                 let tail_v = mir_lower_block(inout m, inout mb, env, ar, fn_node.d)
                 if not mb_blk_has_term(m, mb.cur_blk) {
                     if fe.ret_ty_id == TID_VOID() {
-                        mir_emit_drops_to_scope(inout m, inout mb, env, 1)
+                        mir_emit_drops_to_scope(inout m, inout mb, env, ar, 1)
                         mir_emit_ret(inout m, mb.cur_blk, -1, TID_VOID())
                     } else if mir_is_agg(env, fe.ret_ty_id) and tail_v >= 0 {
                         let rsz = mir_ty_size(env, fe.ret_ty_id)
                         if mb.ret_in_regs == 0 {
                             mir_emit_memcopy(inout m, mb.cur_blk, mb.sret_val, tail_v, rsz)
-                            mir_emit_drops_to_scope(inout m, inout mb, env, 1)
+                            mir_emit_drops_to_scope(inout m, inout mb, env, ar, 1)
                             mir_emit_ret(inout m, mb.cur_blk, -1, TID_VOID())
                         } else {
                             let w0_ty = mir_reg_agg_w0_ty(rsz)
@@ -1243,7 +1319,7 @@ pub fn mir_lower_program(m: inout MirModule, env: let TypeEnv, ar: let AstArena)
                                 let p1 = mir_emit_gep_const(inout m, mb.cur_fn, mb.cur_blk, tail_v, 8, TID_USIZE())
                                 w1 = mir_emit_load(inout m, mb.cur_fn, mb.cur_blk, p1, mir_reg_agg_w1_ty(rsz))
                             }
-                            mir_emit_drops_to_scope(inout m, inout mb, env, 1)
+                            mir_emit_drops_to_scope(inout m, inout mb, env, ar, 1)
                             if rsz <= 8 {
                                 mir_emit_ret(inout m, mb.cur_blk, w0, w0_ty)
                             } else {
@@ -1251,10 +1327,10 @@ pub fn mir_lower_program(m: inout MirModule, env: let TypeEnv, ar: let AstArena)
                             }
                         }
                     } else if mir_is_agg(env, fe.ret_ty_id) {
-                        mir_emit_drops_to_scope(inout m, inout mb, env, 1)
+                        mir_emit_drops_to_scope(inout m, inout mb, env, ar, 1)
                         mir_emit_ret(inout m, mb.cur_blk, -1, TID_VOID())
                     } else {
-                        mir_emit_drops_to_scope(inout m, inout mb, env, 1)
+                        mir_emit_drops_to_scope(inout m, inout mb, env, ar, 1)
                         mir_emit_ret(inout m, mb.cur_blk, tail_v, fe.ret_ty_id)
                     }
                 }
@@ -1295,7 +1371,7 @@ fn mir_lower_block(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, a
         }
         if not mb_blk_has_term(m, mb.cur_blk) {
             let cur_sc = mb.scope_depth
-            mir_emit_drops_to_scope(inout m, inout mb, env, cur_sc)
+            mir_emit_drops_to_scope(inout m, inout mb, env, ar, cur_sc)
         }
         mb_pop_scope(inout mb)
         return res
@@ -1331,7 +1407,7 @@ fn mir_node_writes_name(ar: let AstArena, nid: i32, name: [u8]) -> bool {
         if n.kind == NK_IF() {
             return mir_node_writes_name(ar, n.a, name) or mir_node_writes_name(ar, n.b, name) or mir_node_writes_name(ar, n.c, name)
         }
-        if n.kind == NK_RETURN() or n.kind == NK_EXPR_STMT() or n.kind == NK_FSTRING() {
+        if n.kind == NK_RETURN() or n.kind == NK_EXPR_STMT() or n.kind == NK_FSTRING() or n.kind == NK_DEFER() {
             return mir_node_writes_name(ar, n.a, name)
         }
         if n.kind == NK_CALL() or n.kind == NK_WITH() or n.kind == NK_MATCH() or n.kind == NK_CLOSURE() {
@@ -1386,9 +1462,11 @@ fn mir_lower_stmt(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                 mir_disarm_drop_expr(inout m, inout mb, ar, s.c)
             }
             let raw_sz = env.types[usize(tid)].size
+            var var_al = mir_ty_align(env, tid)
+            if s.int_val > 0 and i32(s.int_val) > var_al { var_al = i32(s.int_val) }
             let cur_fn = mb.cur_fn
             let cur_blk = mb.cur_blk
-            let slot = mir_emit_alloca(inout m, cur_fn, cur_blk, tid, raw_sz, 8)
+            let slot = mir_emit_alloca(inout m, cur_fn, cur_blk, tid, raw_sz, var_al)
             if init_v >= 0 and raw_sz > 0 {
                 let tk = env.types[usize(tid)].kind
                 if tk == TY_STRUCT() or tk == TY_ENUM() or tk == TY_SLICE() or tk == TY_ARRAY() or tk == TY_FN() {
@@ -1454,7 +1532,7 @@ fn mir_lower_stmt(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                     let rsz = mir_ty_size(env, mb.cur_ret_ty)
                     if mb.ret_in_regs == 0 {
                         mir_emit_memcopy(inout m, mb.cur_blk, mb.sret_val, rv, rsz)
-                        mir_emit_drops_to_scope(inout m, inout mb, env, 1)
+                        mir_emit_drops_to_scope(inout m, inout mb, env, ar, 1)
                         mir_emit_ret(inout m, mb.cur_blk, -1, TID_VOID())
                     } else {
                         let w0_ty = mir_reg_agg_w0_ty(rsz)
@@ -1464,7 +1542,7 @@ fn mir_lower_stmt(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                             let p1 = mir_emit_gep_const(inout m, mb.cur_fn, mb.cur_blk, rv, 8, TID_USIZE())
                             w1 = mir_emit_load(inout m, mb.cur_fn, mb.cur_blk, p1, mir_reg_agg_w1_ty(rsz))
                         }
-                        mir_emit_drops_to_scope(inout m, inout mb, env, 1)
+                        mir_emit_drops_to_scope(inout m, inout mb, env, ar, 1)
                         if rsz <= 8 {
                             mir_emit_ret(inout m, mb.cur_blk, w0, w0_ty)
                         } else {
@@ -1472,11 +1550,11 @@ fn mir_lower_stmt(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                         }
                     }
                 } else {
-                    mir_emit_drops_to_scope(inout m, inout mb, env, 1)
+                    mir_emit_drops_to_scope(inout m, inout mb, env, ar, 1)
                     mir_emit_ret(inout m, mb.cur_blk, rv, ar.ptr[usize(s.a)].ty_id)
                 }
             } else {
-                mir_emit_drops_to_scope(inout m, inout mb, env, 1)
+                mir_emit_drops_to_scope(inout m, inout mb, env, ar, 1)
                 mir_emit_ret(inout m, mb.cur_blk, -1, TID_VOID())
             }
             return
@@ -1524,7 +1602,7 @@ fn mir_lower_stmt(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
             }
             if not mb_blk_has_term(m, mb.cur_blk) {
                 let w_sc = mb.scope_depth
-                mir_emit_drops_to_scope(inout m, inout mb, env, w_sc)
+                mir_emit_drops_to_scope(inout m, inout mb, env, ar, w_sc)
             }
             mb_pop_scope(inout mb)
             if not mb_blk_has_term(m, mb.cur_blk) {
@@ -1690,7 +1768,7 @@ fn mir_lower_stmt(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
             if mb.break_blk >= 0 {
                 let brk_sc = mb.break_scope
                 let brk_b = mb.break_blk
-                mir_emit_drops_to_scope(inout m, inout mb, env, brk_sc)
+                mir_emit_drops_to_scope(inout m, inout mb, env, ar, brk_sc)
                 mir_emit_br(inout m, mb.cur_blk, brk_b)
             }
             return
@@ -1699,9 +1777,17 @@ fn mir_lower_stmt(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
             if mb.cont_blk >= 0 {
                 let cont_sc = mb.cont_scope
                 let cont_b = mb.cont_blk
-                mir_emit_drops_to_scope(inout m, inout mb, env, cont_sc)
+                mir_emit_drops_to_scope(inout m, inout mb, env, ar, cont_sc)
                 mir_emit_br(inout m, mb.cur_blk, cont_b)
             }
+            return
+        }
+        if s.kind == NK_DEFER() {
+            let fn_id = mb.cur_fn
+            let df = mir_emit_alloca(inout m, fn_id, mb.cur_blk, TID_BOOL(), 1, 1)
+            let c1 = mir_emit_const(inout m, fn_id, mb.cur_blk, TID_BOOL(), 1)
+            mir_emit_store(inout m, mb.cur_blk, df, c1, TID_BOOL())
+            mb_push_var_drop(inout mb, "$defer", s.a, -99, 0, df)
             return
         }
         if s.kind == NK_EXPR_STMT() {
@@ -1961,7 +2047,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
         }
         if e.kind == NK_FN_REF() {
             let sz = mir_ty_size(env, tid)
-            let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, 8)
+            let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, mir_ty_align(env, tid))
             let wname = env.funcs[usize(e.a)].name
             let fn_addr = mir_fresh_val(inout m, fn_id)
             mir_emit(inout m, mb.cur_blk, MirInst {
@@ -2013,7 +2099,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
             let ce = env.closures[cid]
             let sz = mir_ty_size(env, tid)
             let res_owned = env.fn_sigs[usize(env.types[usize(tid)].elem_or_sym)].is_owned != 0
-            let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, 8)
+            let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, mir_ty_align(env, tid))
             let lname = env.funcs[usize(ce.lifted_fn_idx)].name
             let fn_addr = mir_fresh_val(inout m, fn_id)
             mir_emit(inout m, mb.cur_blk, MirInst {
@@ -2185,7 +2271,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
             if vidx >= 0 {
                 let ve = env.variants[usize(vidx)]
                 let sz = mir_ty_size(env, tid)
-                let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, 8)
+                let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, mir_ty_align(env, tid))
                 mir_emit_memzero(inout m, mb.cur_blk, slot, sz)
                 let tv = mir_emit_const(inout m, fn_id, mb.cur_blk, TID_I64(), u64(ve.tag))
                 mir_emit_store(inout m, mb.cur_blk, slot, tv, TID_I64())
@@ -2364,6 +2450,62 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                 return dst
             }
 
+            // CRC32C, bswap, and prefetch hardware intrinsics
+            if callee.kind == NK_IDENT() and e.c == 2 and (bytes_eq(name, "crc32c_u8") or bytes_eq(name, "crc32c_u32") or bytes_eq(name, "crc32c_u64")) {
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(e.b)])].b
+                let a1 = ar.ptr[usize(ar.extra.ptr[usize(e.b + 1)])].b
+                let cv = mir_lower_expr(inout m, inout mb, env, ar, a0)
+                let dv = mir_lower_expr(inout m, inout mb, env, ar, a1)
+                let dst = mir_fresh_val(inout m, fn_id)
+                var cop = MOP_CRC32_U64()
+                if bytes_eq(name, "crc32c_u8") { cop = MOP_CRC32_U8() }
+                else if bytes_eq(name, "crc32c_u32") { cop = MOP_CRC32_U32() }
+                mir_emit(inout m, mb.cur_blk, MirInst {
+                    op: cop, dst: dst, ty_id: TID_U32(), a: cv, b: dv, c: 0, dead: 0, pad: 0, sym: "", int_val: 0,
+                })
+                return dst
+            }
+            if callee.kind == NK_IDENT() and e.c == 1 and (bytes_eq(name, "bswap_u32") or bytes_eq(name, "bswap_u64")) {
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(e.b)])].b
+                let ov = mir_lower_expr(inout m, inout mb, env, ar, a0)
+                let dst = mir_fresh_val(inout m, fn_id)
+                var bop = MOP_BSWAP_U64()
+                var bty = TID_U64()
+                if bytes_eq(name, "bswap_u32") { bop = MOP_BSWAP_U32(); bty = TID_U32() }
+                mir_emit(inout m, mb.cur_blk, MirInst {
+                    op: bop, dst: dst, ty_id: bty, a: ov, b: 0, c: 0, dead: 0, pad: 0, sym: "", int_val: 0,
+                })
+                return dst
+            }
+            if callee.kind == NK_IDENT() and e.c == 1 and bytes_eq(name, "prefetch_read") {
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(e.b)])].b
+                let pv = mir_lower_expr(inout m, inout mb, env, ar, a0)
+                mir_emit(inout m, mb.cur_blk, MirInst {
+                    op: MOP_PREFETCH_T0(), dst: -1, ty_id: TID_VOID(), a: pv, b: -1, c: -1, dead: 0, pad: 0, sym: "", int_val: 0,
+                })
+                return -1
+            }
+            if callee.kind == NK_IDENT() and e.c == 2 and bytes_eq(name, "simd_match_byte16") {
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(e.b)])].b
+                let a1 = ar.ptr[usize(ar.extra.ptr[usize(e.b + 1)])].b
+                let pv = mir_lower_expr(inout m, inout mb, env, ar, a0)
+                let tv = mir_lower_expr(inout m, inout mb, env, ar, a1)
+                let dst = mir_fresh_val(inout m, fn_id)
+                mir_emit(inout m, mb.cur_blk, MirInst {
+                    op: MOP_SIMD_EQ_U8X16(), dst: dst, ty_id: TID_U32(), a: pv, b: tv, c: 0, dead: 0, pad: 0, sym: "", int_val: 0,
+                })
+                return dst
+            }
+            if callee.kind == NK_IDENT() and e.c == 1 and bytes_eq(name, "simd_match_highbit16") {
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(e.b)])].b
+                let pv = mir_lower_expr(inout m, inout mb, env, ar, a0)
+                let dst = mir_fresh_val(inout m, fn_id)
+                mir_emit(inout m, mb.cur_blk, MirInst {
+                    op: MOP_SIMD_MSB_U8X16(), dst: dst, ty_id: TID_U32(), a: pv, b: -1, c: 0, dead: 0, pad: 0, sym: "", int_val: 0,
+                })
+                return dst
+            }
+
             // Square root hardware intrinsics (sqrt_f64, sqrt_f32)
             if callee.kind == NK_IDENT() and e.c == 1 and (bytes_eq(name, "sqrt_f64") or bytes_eq(name, "sqrt_f32")) {
                 let a0 = ar.ptr[usize(ar.extra.ptr[usize(e.b)])].b
@@ -2501,7 +2643,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                 var sret_buf: i32 = -1
                 var tmp = intpool_new(8)
                 if has_sret {
-                    sret_buf = mir_emit_alloca(inout m, fn_id, mb.cur_blk, op.ret_ty_id, mir_ty_size(env, op.ret_ty_id), 8)
+                    sret_buf = mir_emit_alloca(inout m, fn_id, mb.cur_blk, op.ret_ty_id, mir_ty_size(env, op.ret_ty_id), mir_ty_align(env, op.ret_ty_id))
                     intpool_push(inout tmp, sret_buf)
                 }
                 var ai: i32 = 0
@@ -2625,7 +2767,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                 var sret_buf: i32 = -1
                 var tmp = intpool_new(8)
                 if has_sret {
-                    sret_buf = mir_emit_alloca(inout m, fn_id, mb.cur_blk, sig.ret_ty_id, mir_ty_size(env, sig.ret_ty_id), 8)
+                    sret_buf = mir_emit_alloca(inout m, fn_id, mb.cur_blk, sig.ret_ty_id, mir_ty_size(env, sig.ret_ty_id), mir_ty_align(env, sig.ret_ty_id))
                     intpool_push(inout tmp, sret_buf)
                 }
                 intpool_push(inout tmp, env_p)
@@ -2678,7 +2820,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                     var sret_buf: i32 = -1
                     var tmp = intpool_new(8)
                     if has_sret {
-                        sret_buf = mir_emit_alloca(inout m, fn_id, mb.cur_blk, fe.ret_ty_id, mir_ty_size(env, fe.ret_ty_id), 8)
+                        sret_buf = mir_emit_alloca(inout m, fn_id, mb.cur_blk, fe.ret_ty_id, mir_ty_size(env, fe.ret_ty_id), mir_ty_align(env, fe.ret_ty_id))
                         intpool_push(inout tmp, sret_buf)
                     }
                     var ai: i32 = 0
@@ -2731,7 +2873,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                                 a: dst, b: 0, c: 0, dead: 0, pad: 0, sym: "", int_val: 0,
                             })
                         }
-                        let res_buf = mir_emit_alloca(inout m, fn_id, mb.cur_blk, fe.ret_ty_id, rsz, 8)
+                        let res_buf = mir_emit_alloca(inout m, fn_id, mb.cur_blk, fe.ret_ty_id, rsz, mir_ty_align(env, fe.ret_ty_id))
                         mir_emit_store(inout m, mb.cur_blk, res_buf, dst, mir_reg_agg_w0_ty(rsz))
                         if rsz > 8 {
                             let p1 = mir_emit_gep_const(inout m, fn_id, mb.cur_blk, res_buf, 8, TID_USIZE())
@@ -2747,7 +2889,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                 if vidx >= 0 {
                     let ve = env.variants[usize(vidx)]
                     let sz = mir_ty_size(env, tid)
-                    let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, 8)
+                    let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, mir_ty_align(env, tid))
                     mir_emit_memzero(inout m, mb.cur_blk, slot, sz)
                     let tv = mir_emit_const(inout m, fn_id, mb.cur_blk, TID_I64(), u64(ve.tag))
                     mir_emit_store(inout m, mb.cur_blk, slot, tv, TID_I64())
@@ -2782,7 +2924,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                         let ve = env.variants[usize(ee.vars_start + vi)]
                         if bytes_eq(ve.name, vname) {
                             let sz = mir_ty_size(env, tid)
-                            let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, 8)
+                            let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, mir_ty_align(env, tid))
                             mir_emit_memzero(inout m, mb.cur_blk, slot, sz)
                             let tv = mir_emit_const(inout m, fn_id, mb.cur_blk, TID_I64(), u64(ve.tag))
                             mir_emit_store(inout m, mb.cur_blk, slot, tv, TID_I64())
@@ -2844,7 +2986,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                         let ve = env.variants[usize(ee.vars_start + vi)]
                         if bytes_eq(ve.name, vname) {
                             let sz = mir_ty_size(env, tid)
-                            let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, 8)
+                            let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, mir_ty_align(env, tid))
                             mir_emit_memzero(inout m, mb.cur_blk, slot, sz)
                             let tv = mir_emit_const(inout m, fn_id, mb.cur_blk, TID_I64(), u64(ve.tag))
                             mir_emit_store(inout m, mb.cur_blk, slot, tv, TID_I64())
@@ -2874,7 +3016,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
             let ret_sz = mir_ty_size(env, mb.cur_ret_ty)
             var err_dst = mb.sret_val
             if mb.ret_in_regs != 0 {
-                err_dst = mir_emit_alloca(inout m, fn_id, err_b, mb.cur_ret_ty, ret_sz, 8)
+                err_dst = mir_emit_alloca(inout m, fn_id, err_b, mb.cur_ret_ty, ret_sz, mir_ty_align(env, mb.cur_ret_ty))
             }
             mir_emit_memzero(inout m, err_b, err_dst, ret_sz)
             let one = mir_emit_const(inout m, fn_id, err_b, TID_I64(), 1)
@@ -2895,14 +3037,14 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                     let p1 = mir_emit_gep_const(inout m, fn_id, err_b, err_dst, 8, TID_USIZE())
                     w1 = mir_emit_load(inout m, fn_id, err_b, p1, mir_reg_agg_w1_ty(ret_sz))
                 }
-                mir_emit_drops_to_scope(inout m, inout mb, env, 1)
+                mir_emit_drops_to_scope(inout m, inout mb, env, ar, 1)
                 if ret_sz <= 8 {
                     mir_emit_ret(inout m, mb.cur_blk, w0, w0_ty)
                 } else {
                     mir_emit_ret2(inout m, mb.cur_blk, w0, w1, w0_ty)
                 }
             } else {
-                mir_emit_drops_to_scope(inout m, inout mb, env, 1)
+                mir_emit_drops_to_scope(inout m, inout mb, env, ar, 1)
                 mir_emit_ret(inout m, mb.cur_blk, -1, TID_VOID())
             }
 
@@ -3066,7 +3208,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
         }
         if e.kind == NK_STRUCT_LIT() {
             let sz = mir_ty_size(env, tid)
-            let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, 8)
+            let slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, sz, mir_ty_align(env, tid))
             mir_emit_memzero(inout m, mb.cur_blk, slot, sz)
             let se = env.structs[usize(env.types[usize(tid)].elem_or_sym)]
             var fi: i32 = 0
@@ -3107,7 +3249,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
             if is_agg { rsz = mir_ty_size(env, tid) }
             var res_slot: i32 = -1
             if tid != TID_VOID() {
-                res_slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, rsz, 8)
+                res_slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, rsz, mir_ty_align(env, tid))
             }
             let then_b = mir_add_block(inout m, fn_id)
             let else_b = mir_add_block(inout m, fn_id)
@@ -3153,7 +3295,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
             if is_agg { rsz = mir_ty_size(env, tid) }
             var res_slot: i32 = -1
             if tid != TID_VOID() {
-                res_slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, rsz, 8)
+                res_slot = mir_emit_alloca(inout m, fn_id, mb.cur_blk, tid, rsz, mir_ty_align(env, tid))
             }
             var ai: i32 = 0
             while ai < e.c {
@@ -3181,7 +3323,7 @@ fn mir_lower_expr(m: inout MirModule, mb: inout MirBuilder, env: let TypeEnv, ar
                         else { mir_emit_store(inout m, mb.cur_blk, res_slot, av, tid) }
                     }
                     let asc = mb.scope_depth
-                    mir_emit_drops_to_scope(inout m, inout mb, env, asc)
+                    mir_emit_drops_to_scope(inout m, inout mb, env, ar, asc)
                     mir_emit_br(inout m, mb.cur_blk, merge_b)
                 }
                 mb_pop_scope(inout mb)
@@ -3211,7 +3353,7 @@ fn mir_prealloc_pat_binds(m: inout MirModule, mb: inout MirBuilder, env: let Typ
             var bty = pn.ty_id
             if bty < 0 { bty = TID_I64() }
             let bsz = mir_ty_size(env, bty)
-            let slot = mir_emit_alloca(inout m, mb.cur_fn, mb.cur_blk, bty, bsz, 8)
+            let slot = mir_emit_alloca(inout m, mb.cur_fn, mb.cur_blk, bty, bsz, mir_ty_align(env, bty))
             mb_push_var(inout mb, ast_name(ar, pat_id), slot, bty, 0)
             return
         }
@@ -3571,10 +3713,10 @@ pub fn mir_const_fold_impl(m: inout MirModule, only_touched: bool) {
                                     if rbi != 0 { ro_kind[usize(rins.a)] = 0 }
                                 }
                                 if rins.b >= 0 and usize(rins.b) < nv { ro_kind[usize(rins.b)] = 0 }
-                            } else if mir_is_unary_pure(rop) or rop == MOP_CAST() or rop == MOP_COPY() or rop == MOP_RET() or rop == MOP_RET_HI() or rop == MOP_EV_LOAD() or rop == MOP_BR_COND() or rop == MOP_MEMZERO() {
+                            } else if mir_is_unary_pure(rop) or rop == MOP_PREFETCH_T0() or rop == MOP_SIMD_MSB_U8X16() or rop == MOP_CAST() or rop == MOP_COPY() or rop == MOP_RET() or rop == MOP_RET_HI() or rop == MOP_EV_LOAD() or rop == MOP_BR_COND() or rop == MOP_MEMZERO() {
                                 if rins.a >= 0 and usize(rins.a) < nv { ro_kind[usize(rins.a)] = 0 }
                                 if rop == MOP_RET() and rins.c == 1 and rins.b >= 0 and usize(rins.b) < nv { ro_kind[usize(rins.b)] = 0 }
-                            } else if rop == MOP_MEMCOPY() or rop == MOP_BOUNDS_CHECK() or mir_is_binop(rop) or rop == MOP_GEP() {
+                            } else if rop == MOP_MEMCOPY() or rop == MOP_BOUNDS_CHECK() or mir_is_binop(rop) or mir_is_crc32_op(rop) or rop == MOP_SIMD_EQ_U8X16() or rop == MOP_GEP() {
                                 if rins.a >= 0 and usize(rins.a) < nv { ro_kind[usize(rins.a)] = 0 }
                                 if rins.b >= 0 and usize(rins.b) < nv { ro_kind[usize(rins.b)] = 0 }
                             } else if mir_is_atomic_op(rop) {
@@ -3869,10 +4011,10 @@ pub fn mir_copy_prop_impl(m: inout MirModule, only_touched: bool) {
                     cur = ins.pad
                     if ins.dead != 0 { continue }
                     let op = ins.op
-                    if op == MOP_LOAD() or mir_is_unary_pure(op) or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
+                    if op == MOP_LOAD() or mir_is_unary_pure(op) or op == MOP_PREFETCH_T0() or op == MOP_SIMD_MSB_U8X16() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
                         if ins.a >= 0 and ins.a < nv { m.insts[idx].a = mir_copy_root(copy_of, ins.a, nv) }
                         if op == MOP_RET() and ins.c == 1 and ins.b >= 0 and ins.b < nv { m.insts[idx].b = mir_copy_root(copy_of, ins.b, nv) }
-                    } else if op == MOP_STORE() or op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) {
+                    } else if op == MOP_STORE() or op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) or mir_is_crc32_op(op) or op == MOP_SIMD_EQ_U8X16() {
                         if ins.a >= 0 and ins.a < nv { m.insts[idx].a = mir_copy_root(copy_of, ins.a, nv) }
                         if ins.b >= 0 and ins.b < nv { m.insts[idx].b = mir_copy_root(copy_of, ins.b, nv) }
                     } else if op == MOP_GEP() {
@@ -4174,10 +4316,10 @@ pub fn mir_mem_opt_impl(m: inout MirModule, only_touched: bool) {
                         if ins.dst >= 0 and ins.dst < nv { is_load_val[usize(ins.dst)] = 1 }
                     } else if op == MOP_STORE() {
                         if ins.b >= 0 and ins.b < nv { pure_local[usize(ins.b)] = 0 }
-                    } else if mir_is_unary_pure(op) or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
+                    } else if mir_is_unary_pure(op) or op == MOP_PREFETCH_T0() or op == MOP_SIMD_MSB_U8X16() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
                         if ins.a >= 0 and ins.a < nv { pure_local[usize(ins.a)] = 0 }
                         if op == MOP_RET() and ins.c == 1 and ins.b >= 0 and ins.b < nv { pure_local[usize(ins.b)] = 0 }
-                    } else if op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) or op == MOP_GEP() {
+                    } else if op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) or mir_is_crc32_op(op) or op == MOP_SIMD_EQ_U8X16() or op == MOP_GEP() {
                         if ins.a >= 0 and ins.a < nv { pure_local[usize(ins.a)] = 0 }
                         if ins.b >= 0 and ins.b < nv { pure_local[usize(ins.b)] = 0 }
                     } else if mir_is_atomic_op(op) {
@@ -4362,10 +4504,10 @@ pub fn mir_dead_store_elim(m: inout MirModule) {
                     } else if op == MOP_STORE() {
                         // Using ins.b as the stored value escapes the pointer!
                         if ins.b >= 0 and ins.b < nv { escaped[usize(ins.b)] = 1 }
-                    } else if mir_is_unary_pure(op) or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
+                    } else if mir_is_unary_pure(op) or op == MOP_PREFETCH_T0() or op == MOP_SIMD_MSB_U8X16() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
                         if ins.a >= 0 and ins.a < nv { escaped[usize(ins.a)] = 1 }
                         if op == MOP_RET() and ins.c == 1 and ins.b >= 0 and ins.b < nv { escaped[usize(ins.b)] = 1 }
-                    } else if op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) or op == MOP_GEP() {
+                    } else if op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) or mir_is_crc32_op(op) or op == MOP_SIMD_EQ_U8X16() or op == MOP_GEP() {
                         if ins.a >= 0 and ins.a < nv { escaped[usize(ins.a)] = 1 }
                         if ins.b >= 0 and ins.b < nv { escaped[usize(ins.b)] = 1 }
                     } else if mir_is_atomic_op(op) {
@@ -4635,7 +4777,7 @@ pub fn mir_sroa_impl(m: inout MirModule, only_touched: bool) {
                 while cur >= 0 {
                     let ins = m.insts[usize(cur)]
                     if ins.dead == 0 {
-                        if ins.op == MOP_ALLOCA() and ins.a >= 2 and ins.a <= 64 {
+                        if ins.op == MOP_ALLOCA() and ins.a >= 2 and ins.a <= 64 and ins.b <= 16 {
                             has_agg_alloca = true
                         } else if ins.op == MOP_GEP() and ins.b < 0 {
                             has_sroa_op = true
@@ -4673,7 +4815,7 @@ pub fn mir_sroa_impl(m: inout MirModule, only_touched: bool) {
                 while cur >= 0 {
                     let ins = m.insts[usize(cur)]
                     if ins.dead == 0 and ins.op == MOP_ALLOCA() and ins.dst >= 0 and ins.dst < nv {
-                        if ins.a >= 2 and ins.a <= 64 {
+                        if ins.a >= 2 and ins.a <= 64 and ins.b <= 16 {
                             let ud = usize(ins.dst)
                             alloca_sz[ud] = ins.a
                             alloca_inst[ud] = cur
@@ -4799,10 +4941,10 @@ pub fn mir_sroa_impl(m: inout MirModule, only_touched: bool) {
                         continue
                     }
                     // Any other use of a candidate pointer or derived GEP escapes it!
-                    if mir_is_unary_pure(op) or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() {
+                    if mir_is_unary_pure(op) or op == MOP_PREFETCH_T0() or op == MOP_SIMD_MSB_U8X16() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() {
                         if ins.a >= 0 and ins.a < nv and ptr_base[usize(ins.a)] >= 0 { escaped[usize(ptr_base[usize(ins.a)])] = 1 }
                         if op == MOP_RET() and ins.c == 1 and ins.b >= 0 and ins.b < nv and ptr_base[usize(ins.b)] >= 0 { escaped[usize(ptr_base[usize(ins.b)])] = 1 }
-                    } else if mir_is_binop(op) or op == MOP_BOUNDS_CHECK() {
+                    } else if mir_is_binop(op) or mir_is_crc32_op(op) or op == MOP_SIMD_EQ_U8X16() or op == MOP_BOUNDS_CHECK() {
                         if ins.a >= 0 and ins.a < nv and ptr_base[usize(ins.a)] >= 0 { escaped[usize(ptr_base[usize(ins.a)])] = 1 }
                         if ins.b >= 0 and ins.b < nv and ptr_base[usize(ins.b)] >= 0 { escaped[usize(ptr_base[usize(ins.b)])] = 1 }
                     } else if mir_is_atomic_op(op) {
@@ -5315,9 +5457,9 @@ fn mir_remap_val(vmap: *mut i32, nv: i32, v: i32) -> i32 {
 fn mir_remap_inst_operands(m: inout MirModule, clone: inout MirInst, vmap: *mut i32, gnv: i32) {
     unsafe {
         let cop = clone.op
-        if cop == MOP_LOAD() or mir_is_unary_pure(cop) or cop == MOP_CAST() or cop == MOP_COPY() or cop == MOP_RET_HI() or cop == MOP_EV_LOAD() or cop == MOP_BR_COND() or cop == MOP_MEMZERO() {
+        if cop == MOP_LOAD() or mir_is_unary_pure(cop) or cop == MOP_PREFETCH_T0() or cop == MOP_SIMD_MSB_U8X16() or cop == MOP_CAST() or cop == MOP_COPY() or cop == MOP_RET_HI() or cop == MOP_EV_LOAD() or cop == MOP_BR_COND() or cop == MOP_MEMZERO() {
             clone.a = mir_remap_val(vmap, gnv, clone.a)
-        } else if cop == MOP_STORE() or cop == MOP_MEMCOPY() or cop == MOP_BOUNDS_CHECK() or mir_is_binop(cop) {
+        } else if cop == MOP_STORE() or cop == MOP_MEMCOPY() or cop == MOP_BOUNDS_CHECK() or mir_is_binop(cop) or mir_is_crc32_op(cop) or cop == MOP_SIMD_EQ_U8X16() {
             clone.a = mir_remap_val(vmap, gnv, clone.a)
             clone.b = mir_remap_val(vmap, gnv, clone.b)
         } else if cop == MOP_GEP() {
@@ -6265,10 +6407,10 @@ pub fn mir_ipcp(m: inout MirModule) {
                                 ic = ins.pad
                                 if ins.dead != 0 { continue }
                                 let op = ins.op
-                                if op == MOP_LOAD() or mir_is_unary_pure(op) or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
+                                if op == MOP_LOAD() or mir_is_unary_pure(op) or op == MOP_PREFETCH_T0() or op == MOP_SIMD_MSB_U8X16() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
                                     if ins.a >= 0 and ins.a < nv { m.insts[ii].a = rep[usize(ins.a)] }
                                     if op == MOP_RET() and ins.c == 1 and ins.b >= 0 and ins.b < nv { m.insts[ii].b = rep[usize(ins.b)] }
-                                } else if op == MOP_STORE() or op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) {
+                                } else if op == MOP_STORE() or op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) or mir_is_crc32_op(op) or op == MOP_SIMD_EQ_U8X16() {
                                     if ins.a >= 0 and ins.a < nv { m.insts[ii].a = rep[usize(ins.a)] }
                                     if ins.b >= 0 and ins.b < nv { m.insts[ii].b = rep[usize(ins.b)] }
                                 } else if op == MOP_GEP() {
@@ -6466,10 +6608,10 @@ pub fn mir_count_uses(m: let MirModule, fe: let MirFunc, uses: *mut i32, local: 
                         if av >= 0 and av < nv { local[usize(av)] = 0 }
                         ai += 1
                     }
-                } else if op == MOP_GEP() or op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) {
+                } else if op == MOP_GEP() or op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) or mir_is_crc32_op(op) or op == MOP_SIMD_EQ_U8X16() {
                     esc_a = true
                     esc_b = op != MOP_NEG() and op != MOP_NOT()
-                } else if mir_is_bitcount(op) or op == MOP_SQRT() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
+                } else if mir_is_bitcount(op) or mir_is_bswap_op(op) or op == MOP_PREFETCH_T0() or op == MOP_SIMD_MSB_U8X16() or op == MOP_SQRT() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
                     esc_a = true
                     if op == MOP_RET() and ins.c == 1 { esc_b = true }
                 }
@@ -6739,7 +6881,7 @@ fn is_pure_op(op: i32) -> bool {
     if op == MOP_VSPLAT() or op == MOP_VBIN() or op == MOP_VFMA() or op == MOP_VSELECT() or op == MOP_VCAST() or op == MOP_VREDUCE() or op == MOP_VZERO() or op == MOP_VSTEP() {
         return true
     }
-    if mir_is_binop(op) or mir_is_unary_pure(op) {
+    if mir_is_binop(op) or mir_is_unary_pure(op) or mir_is_crc32_op(op) {
         return true
     }
     return false
@@ -6755,7 +6897,7 @@ fn mark_use(uses: *mut i32, nv: i32, v: i32) {
 
 fn mir_is_dce_removable(m: let MirModule, def_i: *mut i32, nv: i32, ins: let MirInst) -> bool {
     unsafe {
-        if mir_is_atomic_op(ins.op) { return false }
+        if mir_is_atomic_op(ins.op) or ins.op == MOP_PREFETCH_T0() or ins.op == MOP_SIMD_EQ_U8X16() or ins.op == MOP_SIMD_MSB_U8X16() { return false }
         if is_pure_op(ins.op) { return true }
         if ins.op == MOP_LOAD() and ins.a >= 0 and ins.a < nv {
             let da = def_i[usize(ins.a)]
@@ -6821,10 +6963,10 @@ pub fn mir_dce(m: inout MirModule) {
                             def_i[usize(ins.dst)] = idx
                         }
                         let op = ins.op
-                        if op == MOP_LOAD() or mir_is_unary_pure(op) or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() {
+                        if op == MOP_LOAD() or mir_is_unary_pure(op) or op == MOP_PREFETCH_T0() or op == MOP_SIMD_MSB_U8X16() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() {
                             mark_use(uses, nv, ins.a)
                             if op == MOP_RET() and ins.c == 1 { mark_use(uses, nv, ins.b) }
-                        } else if op == MOP_STORE() or mir_is_binop(op) {
+                        } else if op == MOP_STORE() or mir_is_binop(op) or mir_is_crc32_op(op) or op == MOP_SIMD_EQ_U8X16() {
                             mark_use(uses, nv, ins.a)
                             mark_use(uses, nv, ins.b)
                         } else if op == MOP_GEP() {
@@ -6895,7 +7037,7 @@ pub fn mir_dce(m: inout MirModule) {
                 let op = ins.op
                 if mir_is_unary_pure(op) or op == MOP_LOAD() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET_HI() or op == MOP_EV_LOAD() {
                     dce_dec_use(m, uses, def_i, nv, ins.a, inout work)
-                } else if mir_is_binop(op) {
+                } else if mir_is_binop(op) or mir_is_crc32_op(op) {
                     dce_dec_use(m, uses, def_i, nv, ins.a, inout work)
                     dce_dec_use(m, uses, def_i, nv, ins.b, inout work)
                 } else if op == MOP_GEP() {
@@ -7395,7 +7537,7 @@ fn mir_br_count_fn_uses(m: let MirModule, fe: let MirFunc, uses: *mut i32, alloc
                     }
                 } else if op == MOP_BR() {
                     // Pill MIR reuses MOP_BR() in-place from folded MOP_BR_COND(), leaving b/c stale; no br args are used.
-                } else if op == MOP_BR_COND() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_MEMZERO() or mir_is_unary_pure(op) {
+                } else if op == MOP_BR_COND() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_MEMZERO() or op == MOP_PREFETCH_T0() or op == MOP_SIMD_MSB_U8X16() or mir_is_unary_pure(op) {
                     mir_br_mark_use(uses, nv, ins.a)
                     if ins.a >= 0 and ins.a < nv { alloca_escaped[usize(ins.a)] = 1 }
                     if op == MOP_RET() and ins.c == 1 {
@@ -7409,7 +7551,7 @@ fn mir_br_count_fn_uses(m: let MirModule, fe: let MirFunc, uses: *mut i32, alloc
                         mir_br_mark_use(uses, nv, ins.b)
                         if ins.b < nv { alloca_escaped[usize(ins.b)] = 1 }
                     }
-                } else if op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) {
+                } else if op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) or mir_is_crc32_op(op) or op == MOP_SIMD_EQ_U8X16() {
                     mir_br_mark_use(uses, nv, ins.a)
                     mir_br_mark_use(uses, nv, ins.b)
                     if ins.a >= 0 and ins.a < nv { alloca_escaped[usize(ins.a)] = 1 }
@@ -7562,7 +7704,7 @@ fn mir_br_blk_is_pure_and_local(
             cur = ins.pad
             if ins.dead != 0 { continue }
             let op = ins.op
-            if op == MOP_STORE() or op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_MEMCOPY() or op == MOP_MEMZERO() or op == MOP_BOUNDS_CHECK() or op == MOP_DIV() or op == MOP_MOD() or op == MOP_RET() or op == MOP_AVX2() or op == MOP_ALLOCA() or op == MOP_BLOCK_PARAM() or op == MOP_BR() or mir_is_vec_op(op) or mir_is_atomic_op(op) {
+            if op == MOP_STORE() or op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_MEMCOPY() or op == MOP_MEMZERO() or op == MOP_BOUNDS_CHECK() or op == MOP_DIV() or op == MOP_MOD() or op == MOP_RET() or op == MOP_AVX2() or op == MOP_ALLOCA() or op == MOP_BLOCK_PARAM() or op == MOP_BR() or op == MOP_PREFETCH_T0() or op == MOP_SIMD_EQ_U8X16() or op == MOP_SIMD_MSB_U8X16() or mir_is_vec_op(op) or mir_is_atomic_op(op) {
                 return false
             }
             if ins.dst >= 0 and ins.dst < nv {
@@ -7581,7 +7723,7 @@ fn mir_br_blk_is_pure_and_local(
             } else if ins.op == MOP_GEP() {
                 if ins.a >= 0 and ins.a < nv { int_uses[usize(ins.a)] += 1 }
                 if ins.b >= 0 and ins.b < nv { int_uses[usize(ins.b)] += 1 }
-            } else if mir_is_binop(ins.op) {
+            } else if mir_is_binop(ins.op) or mir_is_crc32_op(ins.op) {
                 if ins.a >= 0 and ins.a < nv { int_uses[usize(ins.a)] += 1 }
                 if ins.b >= 0 and ins.b < nv { int_uses[usize(ins.b)] += 1 }
             }
@@ -7657,7 +7799,7 @@ fn mir_br_b1_mem_clean_after(m: let MirModule, fe: let MirFunc, b1: i32, x1_idx:
                 seen = true
             } else if seen and ins.dead == 0 {
                 let op = ins.op
-                if op == MOP_STORE() or op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_MEMCOPY() or op == MOP_MEMZERO() or op == MOP_AVX2() or mir_is_atomic_op(op) {
+                if op == MOP_STORE() or op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_MEMCOPY() or op == MOP_MEMZERO() or op == MOP_AVX2() or op == MOP_PREFETCH_T0() or op == MOP_SIMD_EQ_U8X16() or op == MOP_SIMD_MSB_U8X16() or mir_is_atomic_op(op) {
                     return false
                 }
             }
@@ -8469,6 +8611,18 @@ pub fn mir_verify(m: inout MirModule) -> i32 {
                             defined[usize(ins.dst)] = 1
                         }
                     }
+                    if mir_is_crc32_op(ins.op) or ins.op == MOP_SIMD_EQ_U8X16() {
+                        if ins.a < 0 or ins.a >= nv or ins.b < 0 or ins.b >= nv {
+                            err_str("mir verify error: crc32 operand out of range\n")
+                            errs += 1
+                        }
+                    }
+                    if mir_is_bswap_op(ins.op) or ins.op == MOP_PREFETCH_T0() or ins.op == MOP_SIMD_MSB_U8X16() {
+                        if ins.a < 0 or ins.a >= nv {
+                            err_str("mir verify error: unary intrinsic operand out of range\n")
+                            errs += 1
+                        }
+                    }
                     if mir_is_atomic_op(ins.op) {
                         if ins.op != MOP_FENCE() and (ins.a < 0 or ins.a >= nv) {
                             err_str("mir verify error: atomic ptr operand out of range\n")
@@ -8546,6 +8700,14 @@ fn mir_op_name(op: i32) -> [u8] {
     if op == MOP_POPCNT() { return "popcnt" }
     if op == MOP_LZCNT() { return "lzcnt" }
     if op == MOP_TZCNT() { return "tzcnt" }
+    if op == MOP_CRC32_U8() { return "crc32_u8" }
+    if op == MOP_CRC32_U32() { return "crc32_u32" }
+    if op == MOP_CRC32_U64() { return "crc32_u64" }
+    if op == MOP_BSWAP_U32() { return "bswap_u32" }
+    if op == MOP_BSWAP_U64() { return "bswap_u64" }
+    if op == MOP_PREFETCH_T0() { return "prefetch_t0" }
+    if op == MOP_SIMD_EQ_U8X16() { return "simd_eq_u8x16" }
+    if op == MOP_SIMD_MSB_U8X16() { return "simd_msb_u8x16" }
     if op == MOP_SQRT() { return "sqrt" }
     if op == MOP_RET_HI() { return "ret_hi" }
     if op == MOP_VLOAD() { return "vload" }
@@ -8670,7 +8832,7 @@ pub fn mir_dump(m: let MirModule) {
                                     out_i64(i64(ins.b))
                                 }
                             }
-                        } else if mir_is_binop(ins.op) {
+                        } else if mir_is_binop(ins.op) or mir_is_crc32_op(ins.op) or ins.op == MOP_SIMD_EQ_U8X16() {
                             out_str(" %")
                             out_i64(i64(ins.a))
                             out_str(", %")

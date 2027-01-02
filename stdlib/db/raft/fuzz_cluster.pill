@@ -1,0 +1,351 @@
+// stdlib/db/raft/fuzz_cluster.pill — Multi-node deterministic Raft cluster DST & safety oracle
+// Combines FaultSimNetwork (drops, dups, reordering, partitions) + per-node FaultSimDevice (torn writes, crashes)
+// with Pre-Vote and periodic log compaction + InstallSnapshot enabled.
+
+import std.core.alloc { * }
+import std.io.block { BlockDevice }
+import std.net.effect_net { Network }
+import std.sim.disk { FaultConfig, FaultSimDevice, sim_disk_init, sim_disk_crash, sim_read_page, sim_write_page, sim_sync, sim_num_pages, sim_truncate_pages }
+import std.sim.net { NetFaultConfig, FaultSimNetwork, SimPacket, sim_net_new, sim_net_set_node, sim_net_advance_ms, sim_net_partition_node, sim_net_heal_all, sim_net_pop_due, sim_packet_free, sim_net_send, sim_net_now_ms, sim_net_random_u64 }
+import std.db.metrics { metrics_handle_none }
+import std.db.mvcc.tx { MvccStore, mvcc_new }
+import std.db.raft.wire { RAFT_OP_PUT, RaftLogEntry }
+import std.db.raft.node { RaftNode, RAFT_LEADER, raft_node_new, raft_recover, raft_tick, raft_propose, raft_handle_msg, raft_log_term_at, raft_log_entry_at }
+
+pub struct ClusterDstResult {
+    pub seeds_run: u64,
+    pub total_committed_ops: u64,
+    pub total_crashes: u64,
+    pub total_partitions: u64,
+    pub total_snapshots: u64,
+    pub election_violations: u64,
+    pub log_match_violations: u64,
+    pub state_machine_violations: u64,
+    pub linearizability_violations: u64,
+    pub failed_seed: u64,
+}
+
+fn cdst_rng(st: inout u64) -> u64 {
+    st = st + 0x9E3779B97F4A7C15
+    var z = st
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    return z ^ (z >> 31)
+}
+
+fn cdst_entry_eq(a: RaftLogEntry, b: RaftLogEntry) -> bool {
+    return a.term == b.term and a.op == b.op and a.key == b.key and a.val == b.val
+}
+
+// Runs one deterministic N-node Raft cluster simulation seed (N = 3 or 5).
+pub fn raft_cluster_dst_seed(
+    seed: u64,
+    num_nodes: u32,
+    steps: u32,
+    fault_drops_ppm: u32,
+    res: inout ClusterDstResult,
+) -> bool {
+    var nn = num_nodes
+    if nn != 3 and nn != 5 { nn = 3 }
+    let nnu = usize(nn)
+    var rng = seed ^ 0xD1B54A32D192ED03
+
+    let net_cfg = NetFaultConfig {
+        drop_ppm: fault_drops_ppm,
+        dup_ppm: 50000,
+        reorder_ppm: 150000,
+        min_latency_ms: 1,
+        max_latency_ms: 12,
+    }
+    var net = sim_net_new(seed, nn, net_cfg)
+    let net_id = net.handle()
+
+    let disk_cfg = FaultConfig {
+        read_error_ppm: 0,
+        write_error_ppm: 0,
+        bitflip_ppm: 0,
+        torn_write_ppm: 250000,
+        sync_error_ppm: 0,
+    }
+
+    var term_leader_seen: [i64; 128] = [-1; 128]
+    var committed_max: u64 = 0
+    var committed_entries = unsafe { pill_alloc_zeroed(512 * usize(@size_of(RaftLogEntry)), 8) as *mut RaftLogEntry }
+    var acked_keys: [u64; 64] = [0; 64]
+    var acked_vals: [u64; 64] = [0; 64]
+    var acked_idxs: [u64; 64] = [0; 64]
+    var acked_len: usize = 0
+
+    var disks: [FaultSimDevice; 5] = [
+        sim_disk_init(seed + 1, disk_cfg),
+        sim_disk_init(seed + 2, disk_cfg),
+        sim_disk_init(seed + 3, disk_cfg),
+        sim_disk_init(seed + 4, disk_cfg),
+        sim_disk_init(seed + 5, disk_cfg),
+    ]
+    var stores: [MvccStore; 5] = [
+        mvcc_new(64, metrics_handle_none()),
+        mvcc_new(64, metrics_handle_none()),
+        mvcc_new(64, metrics_handle_none()),
+        mvcc_new(64, metrics_handle_none()),
+        mvcc_new(64, metrics_handle_none()),
+    ]
+    var nodes: [RaftNode; 5] = [
+        raft_node_new(0, nn, 512, disks[0].handle(), net_id, stores[0].handle(), metrics_handle_none()),
+        raft_node_new(1, nn, 512, disks[1].handle(), net_id, stores[1].handle(), metrics_handle_none()),
+        raft_node_new(2, nn, 512, disks[2].handle(), net_id, stores[2].handle(), metrics_handle_none()),
+        raft_node_new(3, nn, 512, disks[3].handle(), net_id, stores[3].handle(), metrics_handle_none()),
+        raft_node_new(4, nn, 512, disks[4].handle(), net_id, stores[4].handle(), metrics_handle_none()),
+    ]
+    var ci_init: usize = 0
+    while ci_init < nnu {
+        nodes[ci_init].compact_threshold = 24
+        ci_init += 1
+    }
+
+    var ok_all = true
+    var next_val: u64 = 1
+    var step: u32 = 0
+    let _exec = ply BlockDevice(sim_read_page, sim_write_page, sim_sync, sim_num_pages, sim_truncate_pages) {
+        ply Network(sim_net_send, sim_net_now_ms, sim_net_random_u64) {
+            while step < steps and ok_all {
+                sim_net_advance_ms(net_id, 15)
+
+                var pkt = SimPacket { from_node: 0, to_node: 0, deliver_at_ms: 0, seq: 0, data: unsafe { 0 as *mut u8 }, len: 0 }
+                while sim_net_pop_due(net_id, inout pkt) {
+                    let dst = pkt.to_node
+                    if usize(dst) < nnu and nodes[usize(dst)].alive {
+                        sim_net_set_node(net_id, dst)
+                        raft_handle_msg(inout nodes[usize(dst)], pkt.data as *u8, pkt.len)
+                    }
+                    sim_packet_free(inout pkt)
+                }
+
+                var ni: usize = 0
+                while ni < nnu {
+                    if nodes[ni].alive {
+                        sim_net_set_node(net_id, u32(ni))
+                        raft_tick(inout nodes[ni])
+                    }
+                    ni += 1
+                }
+
+                let r = cdst_rng(inout rng) % 100
+                if step > 10 and step < (steps * 3) / 4 {
+                    if r < 6 {
+                        let pnode = u32(cdst_rng(inout rng) % u64(nn))
+                        sim_net_partition_node(net_id, pnode)
+                        res.total_partitions += 1
+                    } else if r < 14 {
+                        sim_net_heal_all(net_id)
+                    } else if r < 17 {
+                        let cnode = usize(cdst_rng(inout rng) % u64(nn))
+                        if nodes[cnode].alive {
+                            nodes[cnode].alive = false
+                            sim_disk_crash(inout disks[cnode])
+                            res.total_crashes += 1
+                        }
+                    } else if r < 24 {
+                        let rnode = usize(cdst_rng(inout rng) % u64(nn))
+                        if not nodes[rnode].alive {
+                            sim_net_set_node(net_id, u32(rnode))
+                            stores[rnode] = mvcc_new(64, metrics_handle_none())
+                            nodes[rnode].mvcc = stores[rnode].handle()
+                            let _rok = raft_recover(inout nodes[rnode])
+                        }
+                    }
+                } else if step == (steps * 3) / 4 {
+                    sim_net_heal_all(net_id)
+                    var ri: usize = 0
+                    while ri < nnu {
+                        if not nodes[ri].alive {
+                            sim_net_set_node(net_id, u32(ri))
+                            stores[ri] = mvcc_new(64, metrics_handle_none())
+                            nodes[ri].mvcc = stores[ri].handle()
+                            let _rok = raft_recover(inout nodes[ri])
+                        }
+                        ri += 1
+                    }
+                }
+
+                if (step % 5) == 0 {
+                    var best_l: i64 = -1
+                    var best_t: u64 = 0
+                    var li: usize = 0
+                    while li < nnu {
+                        if nodes[li].alive and nodes[li].role == RAFT_LEADER and nodes[li].current_term >= best_t {
+                            best_t = nodes[li].current_term
+                            best_l = i64(li)
+                        }
+                        li += 1
+                    }
+                    if best_l >= 0 and nodes[usize(best_l)].log_len < 400 {
+                        let k = (cdst_rng(inout rng) % 16) + 1
+                        let v = next_val
+                        next_val += 1
+                        sim_net_set_node(net_id, u32(best_l))
+                        let pidx = raft_propose(inout nodes[usize(best_l)], RAFT_OP_PUT, k, v)
+                        if pidx > 0 and acked_len < 64 {
+                            acked_keys[acked_len] = k
+                            acked_vals[acked_len] = v
+                            acked_idxs[acked_len] = u64(pidx)
+                            acked_len += 1
+                        }
+                    }
+                }
+
+                // 1. Election Safety
+                var si: usize = 0
+                while si < nnu {
+                    if nodes[si].alive and nodes[si].role == RAFT_LEADER {
+                        let t = nodes[si].current_term
+                        if t < 128 {
+                            let seen = term_leader_seen[usize(t)]
+                            if seen == -1 {
+                                term_leader_seen[usize(t)] = i64(si)
+                            } else if seen != i64(si) {
+                                res.election_violations += 1
+                                res.failed_seed = seed
+                                ok_all = false
+                            }
+                        }
+                    }
+                    si += 1
+                }
+
+                // 2. Log Matching Property (respecting compacted snapshot prefixes)
+                var a: usize = 0
+                while a < nnu and ok_all {
+                    if nodes[a].alive {
+                        var b = a + 1
+                        while b < nnu and ok_all {
+                            if nodes[b].alive {
+                                var lim = nodes[a].log_len
+                                if nodes[b].log_len < lim { lim = nodes[b].log_len }
+                                var lo = nodes[a].snapshot_index
+                                if nodes[b].snapshot_index > lo { lo = nodes[b].snapshot_index }
+                                var idx = lim
+                                while idx > lo {
+                                    let ta = raft_log_term_at(nodes[a], idx)
+                                    let tb = raft_log_term_at(nodes[b], idx)
+                                    if ta == tb {
+                                        let ea = raft_log_entry_at(nodes[a], idx)
+                                        let eb = raft_log_entry_at(nodes[b], idx)
+                                        if not cdst_entry_eq(ea, eb) {
+                                            res.log_match_violations += 1
+                                            res.failed_seed = seed
+                                            ok_all = false
+                                        }
+                                        var pi = lo + 1
+                                        while pi < idx {
+                                            let pa = raft_log_entry_at(nodes[a], pi)
+                                            let pb = raft_log_entry_at(nodes[b], pi)
+                                            if not cdst_entry_eq(pa, pb) {
+                                                res.log_match_violations += 1
+                                                res.failed_seed = seed
+                                                ok_all = false
+                                                break
+                                            }
+                                            pi += 1
+                                        }
+                                        break
+                                    }
+                                    idx -= 1
+                                }
+                            }
+                            b += 1
+                        }
+                    }
+                    a += 1
+                }
+
+                // 3. State Machine Safety & Linearizability Oracle
+                si = 0
+                while si < nnu and ok_all {
+                    if nodes[si].alive {
+                        let ci = nodes[si].commit_index
+                        var j = nodes[si].snapshot_index + 1
+                        while j <= ci and j < 512 {
+                            let ent = raft_log_entry_at(nodes[si], j)
+                            if j > committed_max {
+                                unsafe { committed_entries[usize(j)] = ent }
+                                committed_max = j
+                            } else {
+                                let exp = unsafe { committed_entries[usize(j)] }
+                                if exp.term != 0 and not cdst_entry_eq(ent, exp) {
+                                    res.state_machine_violations += 1
+                                    res.failed_seed = seed
+                                    ok_all = false
+                                    break
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+                    si += 1
+                }
+
+                step += 1
+            }
+            0
+        }
+    }
+
+    var ai: usize = 0
+    while ai < acked_len and ok_all {
+        let idx = acked_idxs[ai]
+        if idx <= committed_max {
+            let exp = unsafe { committed_entries[usize(idx)] }
+            if exp.op == RAFT_OP_PUT and exp.key == acked_keys[ai] and exp.val == acked_vals[ai] {
+                var vi: usize = 0
+                while vi < nnu {
+                    if nodes[vi].alive and nodes[vi].commit_index >= idx and idx > nodes[vi].snapshot_index {
+                        let got = raft_log_entry_at(nodes[vi], idx)
+                        if not cdst_entry_eq(got, exp) {
+                            res.linearizability_violations += 1
+                            res.failed_seed = seed
+                            ok_all = false
+                        }
+                    }
+                    vi += 1
+                }
+            }
+        }
+        ai += 1
+    }
+
+    var sn_i: usize = 0
+    while sn_i < nnu {
+        if nodes[sn_i].snapshot_index > 0 { res.total_snapshots += 1 }
+        sn_i += 1
+    }
+    unsafe {
+        pill_alloc_free(committed_entries as *mut u8, 512 * usize(@size_of(RaftLogEntry)), 8)
+    }
+    res.seeds_run += 1
+    res.total_committed_ops += committed_max
+    return ok_all
+}
+
+pub fn raft_cluster_dst_run(start_seed: u64, count: u64, num_nodes: u32, steps: u32, drop_ppm: u32) -> ClusterDstResult {
+    var res = ClusterDstResult {
+        seeds_run: 0,
+        total_committed_ops: 0,
+        total_crashes: 0,
+        total_partitions: 0,
+        total_snapshots: 0,
+        election_violations: 0,
+        log_match_violations: 0,
+        state_machine_violations: 0,
+        linearizability_violations: 0,
+        failed_seed: 0,
+    }
+    var i: u64 = 0
+    while i < count {
+        if not raft_cluster_dst_seed(start_seed + i, num_nodes, steps, drop_ppm, inout res) {
+            break
+        }
+        i += 1
+    }
+    return res
+}

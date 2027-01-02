@@ -1,0 +1,743 @@
+// stdlib/db/sql/parser.pill — Recursive-descent SQL parser
+// Supports CREATE TABLE, CREATE INDEX, INSERT (with NULL), SELECT (version(), aggregates,
+// INNER JOIN, scalar subqueries, IS [NOT] NULL, WHERE AND/OR/NOT, GROUP BY, ORDER BY, LIMIT),
+// UPDATE, DELETE, BEGIN/COMMIT/ROLLBACK, SET, and SHOW.
+
+import std.db.sql.token { * }
+import std.db.sql.ast { * }
+
+struct SqlParser {
+    lx: SqlLexer,
+    cur: SqlToken,
+    depth: u32,
+}
+
+pea fn sp_advance(p: inout SqlParser) -> SqlToken {
+    let prev = p.cur
+    p.cur = sql_next_token(inout p.lx)
+    return prev
+}
+
+pea fn sp_parse_qual_ident(p: inout SqlParser, out_qual: inout SqlSpan, out_name: inout SqlSpan, st: inout SqlParseStatus) -> bool {
+    if p.cur.kind != SQL_TOK_IDENT {
+        st = sql_parse_err(p.cur.start, "expected identifier")
+        return false
+    }
+    let t1 = sp_advance(inout p)
+    if p.cur.kind == SQL_TOK_DOT {
+        let _d = sp_advance(inout p)
+        if p.cur.kind != SQL_TOK_IDENT {
+            st = sql_parse_err(p.cur.start, "expected name after '.'")
+            return false
+        }
+        let t2 = sp_advance(inout p)
+        out_qual = SqlSpan { start: t1.start, len: t1.len }
+        out_name = SqlSpan { start: t2.start, len: t2.len }
+        return true
+    }
+    out_qual = sql_span_empty()
+    out_name = SqlSpan { start: t1.start, len: t1.len }
+    return true
+}
+
+pea fn sp_parse_literal(p: inout SqlParser, out: inout SqlLiteral, st: inout SqlParseStatus) -> bool {
+    if p.cur.kind == SQL_KW_NULL {
+        let _n = sp_advance(inout p)
+        out = SqlLiteral { is_str: false, is_null: true, int_val: 0, str_span: sql_span_empty() }
+        return true
+    }
+    if p.cur.kind == SQL_TOK_STR {
+        let t = sp_advance(inout p)
+        out = SqlLiteral { is_str: true, is_null: false, int_val: 0, str_span: SqlSpan { start: t.start, len: t.len } }
+        return true
+    }
+    var neg = false
+    if p.cur.kind == SQL_TOK_MINUS {
+        neg = true
+        let _m = sp_advance(inout p)
+    }
+    if p.cur.kind == SQL_TOK_INT {
+        let t = sp_advance(inout p)
+        let uv = u64(t.int_val)
+        var v = t.int_val
+        if neg {
+            v = 0 - t.int_val
+        } else if uv > u64(0x7FFFFFFFFFFFFFFF) {
+            st = sql_parse_err(t.start, "integer literal overflow")
+            return false
+        }
+        out = SqlLiteral { is_str: false, is_null: false, int_val: v, str_span: sql_span_empty() }
+        return true
+    }
+    st = sql_parse_err(p.cur.start, "expected integer, string, or NULL literal")
+    return false
+}
+
+pea fn sp_push_expr(stmt: inout SqlStmt, node: SqlExprNode, off: usize, st: inout SqlParseStatus) -> i32 {
+    if stmt.expr_count >= SQL_MAX_EXPRS {
+        st = sql_parse_err(off, "WHERE expression too complex")
+        return -1
+    }
+    let idx = stmt.expr_count
+    stmt.exprs[idx] = node
+    stmt.expr_count = idx + 1
+    return i32(idx)
+}
+
+pea fn sp_parse_cmp_op(kind: i32) -> u8 {
+    if kind == SQL_TOK_EQ { return SQL_CMP_EQ }
+    if kind == SQL_TOK_NE { return SQL_CMP_NE }
+    if kind == SQL_TOK_LT { return SQL_CMP_LT }
+    if kind == SQL_TOK_LE { return SQL_CMP_LE }
+    if kind == SQL_TOK_GT { return SQL_CMP_GT }
+    if kind == SQL_TOK_GE { return SQL_CMP_GE }
+    return 0
+}
+
+pea fn sp_parse_agg_kind(k: i32) -> u8 {
+    if k == SQL_KW_SUM { return SQL_AGG_SUM }
+    if k == SQL_KW_COUNT { return SQL_AGG_COUNT }
+    if k == SQL_KW_MIN { return SQL_AGG_MIN }
+    if k == SQL_KW_MAX { return SQL_AGG_MAX }
+    return SQL_AGG_NONE
+}
+
+pea fn sp_parse_expr_or(p: inout SqlParser, stmt: inout SqlStmt, st: inout SqlParseStatus) -> i32 {
+    if p.depth >= 16 {
+        st = sql_parse_err(p.cur.start, "expression nesting limit exceeded")
+        return -1
+    }
+    p.depth += 1
+    var lhs = sp_parse_expr_and(inout p, inout stmt, inout st)
+    while st.ok and p.cur.kind == SQL_KW_OR {
+        let tok = sp_advance(inout p)
+        let rhs = sp_parse_expr_and(inout p, inout stmt, inout st)
+        if not st.ok { break }
+        var en = sql_expr_zero()
+        en.kind = SQL_EXPR_OR; en.left = lhs; en.right = rhs
+        lhs = sp_push_expr(inout stmt, en, tok.start, inout st)
+    }
+    p.depth -= 1
+    return lhs
+}
+
+pea fn sp_parse_expr_and(p: inout SqlParser, stmt: inout SqlStmt, st: inout SqlParseStatus) -> i32 {
+    var lhs = sp_parse_expr_not(inout p, inout stmt, inout st)
+    while st.ok and p.cur.kind == SQL_KW_AND {
+        let tok = sp_advance(inout p)
+        let rhs = sp_parse_expr_not(inout p, inout stmt, inout st)
+        if not st.ok { break }
+        var en = sql_expr_zero()
+        en.kind = SQL_EXPR_AND; en.left = lhs; en.right = rhs
+        lhs = sp_push_expr(inout stmt, en, tok.start, inout st)
+    }
+    return lhs
+}
+
+pea fn sp_parse_scalar_subquery(p: inout SqlParser, en: inout SqlExprNode, st: inout SqlParseStatus) -> bool {
+    let _sel = sp_advance(inout p) // SELECT
+    let agg = sp_parse_agg_kind(p.cur.kind)
+    if agg == SQL_AGG_NONE {
+        st = sql_parse_err(p.cur.start, "scalar subquery must select an aggregate")
+        return false
+    }
+    let _at = sp_advance(inout p)
+    if p.cur.kind != SQL_TOK_LPAREN { st = sql_parse_err(p.cur.start, "expected '('"); return false }
+    let _lp = sp_advance(inout p)
+    en.subq_agg = agg
+    if p.cur.kind == SQL_TOK_STAR {
+        en.subq_is_star = true
+        let _s = sp_advance(inout p)
+    } else if p.cur.kind == SQL_TOK_IDENT {
+        let ct = sp_advance(inout p)
+        en.subq_col = SqlSpan { start: ct.start, len: ct.len }
+    } else {
+        st = sql_parse_err(p.cur.start, "expected column or '*' in subquery")
+        return false
+    }
+    if p.cur.kind != SQL_TOK_RPAREN { st = sql_parse_err(p.cur.start, "expected ')'"); return false }
+    let _rp = sp_advance(inout p)
+    if p.cur.kind != SQL_KW_FROM { st = sql_parse_err(p.cur.start, "expected FROM in subquery"); return false }
+    let _fr = sp_advance(inout p)
+    if p.cur.kind != SQL_TOK_IDENT { st = sql_parse_err(p.cur.start, "expected table name in subquery"); return false }
+    let tn = sp_advance(inout p)
+    en.subq_table = SqlSpan { start: tn.start, len: tn.len }
+    if p.cur.kind == SQL_KW_WHERE {
+        let _w = sp_advance(inout p)
+        var wq = sql_span_empty()
+        var wc = sql_span_empty()
+        if not sp_parse_qual_ident(inout p, inout wq, inout wc, inout st) { return false }
+        let wop = sp_parse_cmp_op(p.cur.kind)
+        if wop == 0 { st = sql_parse_err(p.cur.start, "expected operator in subquery WHERE"); return false }
+        let _wo = sp_advance(inout p)
+        en.subq_has_where = true
+        en.subq_wcol = wc
+        en.subq_wop = wop
+        if p.cur.kind == SQL_TOK_IDENT and p.cur.kind != SQL_KW_NULL {
+            var oq = sql_span_empty()
+            var oc = sql_span_empty()
+            if not sp_parse_qual_ident(inout p, inout oq, inout oc, inout st) { return false }
+            en.subq_is_correlated = true
+            en.subq_outer_qual = oq
+            en.subq_outer_col = oc
+        } else {
+            var wl = sql_lit_zero()
+            if not sp_parse_literal(inout p, inout wl, inout st) { return false }
+            en.subq_wlit = wl
+        }
+    }
+    if p.cur.kind != SQL_TOK_RPAREN { st = sql_parse_err(p.cur.start, "expected ')' closing subquery"); return false }
+    let _crp = sp_advance(inout p)
+    en.has_subq = true
+    return true
+}
+
+pea fn sp_parse_expr_not(p: inout SqlParser, stmt: inout SqlStmt, st: inout SqlParseStatus) -> i32 {
+    if p.cur.kind == SQL_KW_NOT {
+        let tok = sp_advance(inout p)
+        let inner = sp_parse_expr_not(inout p, inout stmt, inout st)
+        if not st.ok { return -1 }
+        var en = sql_expr_zero()
+        en.kind = SQL_EXPR_NOT; en.left = inner
+        return sp_push_expr(inout stmt, en, tok.start, inout st)
+    }
+    if p.cur.kind == SQL_TOK_LPAREN {
+        let _lp = sp_advance(inout p)
+        let inner = sp_parse_expr_or(inout p, inout stmt, inout st)
+        if not st.ok { return -1 }
+        if p.cur.kind != SQL_TOK_RPAREN {
+            st = sql_parse_err(p.cur.start, "expected ')'")
+            return -1
+        }
+        let _rp = sp_advance(inout p)
+        return inner
+    }
+    var cq = sql_span_empty()
+    var cn = sql_span_empty()
+    if not sp_parse_qual_ident(inout p, inout cq, inout cn, inout st) {
+        return -1
+    }
+    // IS NULL / IS NOT NULL
+    if p.cur.kind == SQL_KW_IS {
+        let _is = sp_advance(inout p)
+        var is_not = false
+        if p.cur.kind == SQL_KW_NOT {
+            is_not = true
+            let _nt = sp_advance(inout p)
+        }
+        if p.cur.kind != SQL_KW_NULL {
+            st = sql_parse_err(p.cur.start, "expected NULL after IS")
+            return -1
+        }
+        let _nl = sp_advance(inout p)
+        var en = sql_expr_zero()
+        if is_not { en.kind = SQL_EXPR_IS_NOT_NULL } else { en.kind = SQL_EXPR_IS_NULL }
+        en.col_qual = cq; en.col = cn
+        return sp_push_expr(inout stmt, en, cn.start, inout st)
+    }
+    let op = sp_parse_cmp_op(p.cur.kind)
+    if op == 0 {
+        st = sql_parse_err(p.cur.start, "expected comparison operator or IS [NOT] NULL")
+        return -1
+    }
+    let _ot = sp_advance(inout p)
+    var en = sql_expr_zero()
+    en.kind = SQL_EXPR_CMP; en.op = op; en.col_qual = cq; en.col = cn
+    // Scalar subquery: `(SELECT agg(...) FROM ...)`
+    if p.cur.kind == SQL_TOK_LPAREN {
+        let _lp = sp_advance(inout p)
+        if p.cur.kind != SQL_KW_SELECT {
+            st = sql_parse_err(p.cur.start, "expected SELECT in subquery")
+            return -1
+        }
+        if not sp_parse_scalar_subquery(inout p, inout en, inout st) {
+            return -1
+        }
+        return sp_push_expr(inout stmt, en, cn.start, inout st)
+    }
+    var lit = sql_lit_zero()
+    if not sp_parse_literal(inout p, inout lit, inout st) {
+        return -1
+    }
+    en.rhs = lit
+    return sp_push_expr(inout stmt, en, cn.start, inout st)
+}
+
+pea fn sp_parse_create(p: inout SqlParser, stmt: inout SqlStmt) -> SqlParseStatus {
+    if p.cur.kind == SQL_KW_INDEX {
+        stmt.kind = SQL_STMT_CREATE_INDEX
+        let _ix = sp_advance(inout p)
+        if p.cur.kind == SQL_KW_IF {
+            let _if = sp_advance(inout p)
+            if p.cur.kind != SQL_KW_NOT { return sql_parse_err(p.cur.start, "expected NOT") }
+            let _nt = sp_advance(inout p)
+            if p.cur.kind != SQL_KW_EXISTS { return sql_parse_err(p.cur.start, "expected EXISTS") }
+            let _ex = sp_advance(inout p)
+            stmt.if_not_exists = true
+        }
+        if p.cur.kind != SQL_TOK_IDENT { return sql_parse_err(p.cur.start, "expected index name") }
+        let iname = sp_advance(inout p)
+        stmt.index_name = SqlSpan { start: iname.start, len: iname.len }
+        if p.cur.kind != SQL_KW_ON { return sql_parse_err(p.cur.start, "expected ON") }
+        let _on = sp_advance(inout p)
+        if p.cur.kind != SQL_TOK_IDENT { return sql_parse_err(p.cur.start, "expected table name") }
+        let tn = sp_advance(inout p)
+        stmt.table = SqlSpan { start: tn.start, len: tn.len }
+        if p.cur.kind != SQL_TOK_LPAREN { return sql_parse_err(p.cur.start, "expected '('") }
+        let _lp = sp_advance(inout p)
+        if p.cur.kind != SQL_TOK_IDENT { return sql_parse_err(p.cur.start, "expected index column name") }
+        let cn = sp_advance(inout p)
+        stmt.index_col = SqlSpan { start: cn.start, len: cn.len }
+        if p.cur.kind != SQL_TOK_RPAREN { return sql_parse_err(p.cur.start, "expected ')'") }
+        let _rp = sp_advance(inout p)
+        return sql_parse_ok()
+    }
+    stmt.kind = SQL_STMT_CREATE
+    if p.cur.kind != SQL_KW_TABLE {
+        return sql_parse_err(p.cur.start, "expected TABLE or INDEX")
+    }
+    let _tb = sp_advance(inout p)
+    if p.cur.kind == SQL_KW_IF {
+        let _if = sp_advance(inout p)
+        if p.cur.kind != SQL_KW_NOT { return sql_parse_err(p.cur.start, "expected NOT") }
+        let _nt = sp_advance(inout p)
+        if p.cur.kind != SQL_KW_EXISTS { return sql_parse_err(p.cur.start, "expected EXISTS") }
+        let _ex = sp_advance(inout p)
+        stmt.if_not_exists = true
+    }
+    if p.cur.kind != SQL_TOK_IDENT {
+        return sql_parse_err(p.cur.start, "expected table name")
+    }
+    let tname = sp_advance(inout p)
+    stmt.table = SqlSpan { start: tname.start, len: tname.len }
+    if p.cur.kind != SQL_TOK_LPAREN {
+        return sql_parse_err(p.cur.start, "expected '('")
+    }
+    let _lp = sp_advance(inout p)
+    while p.cur.kind != SQL_TOK_RPAREN and p.cur.kind != SQL_TOK_EOF {
+        if stmt.col_count >= SQL_MAX_COLS {
+            return sql_parse_err(p.cur.start, "too many columns (max 16)")
+        }
+        if p.cur.kind != SQL_TOK_IDENT {
+            return sql_parse_err(p.cur.start, "expected column name")
+        }
+        let ct = sp_advance(inout p)
+        var cty: u8 = 0
+        if p.cur.kind == SQL_KW_INT { cty = SQL_COL_INT }
+        else if p.cur.kind == SQL_KW_TEXT { cty = SQL_COL_TEXT }
+        else { return sql_parse_err(p.cur.start, "expected column type INT/BIGINT/TEXT") }
+        let _tt = sp_advance(inout p)
+        let idx = stmt.col_count
+        stmt.col_names[idx] = SqlSpan { start: ct.start, len: ct.len }
+        stmt.col_types[idx] = cty
+        stmt.col_count = idx + 1
+        if p.cur.kind == SQL_TOK_COMMA {
+            let _cm = sp_advance(inout p)
+        } else if p.cur.kind != SQL_TOK_RPAREN {
+            return sql_parse_err(p.cur.start, "expected ',' or ')'")
+        }
+    }
+    if p.cur.kind != SQL_TOK_RPAREN or stmt.col_count == 0 {
+        return sql_parse_err(p.cur.start, "invalid column list")
+    }
+    let _rp = sp_advance(inout p)
+    return sql_parse_ok()
+}
+
+pea fn sp_parse_insert(p: inout SqlParser, stmt: inout SqlStmt) -> SqlParseStatus {
+    stmt.kind = SQL_STMT_INSERT
+    if p.cur.kind != SQL_KW_INTO { return sql_parse_err(p.cur.start, "expected INTO") }
+    let _in = sp_advance(inout p)
+    if p.cur.kind != SQL_TOK_IDENT { return sql_parse_err(p.cur.start, "expected table name") }
+    let tn = sp_advance(inout p)
+    stmt.table = SqlSpan { start: tn.start, len: tn.len }
+    if p.cur.kind == SQL_TOK_LPAREN {
+        let _lp = sp_advance(inout p)
+        while p.cur.kind != SQL_TOK_RPAREN and p.cur.kind != SQL_TOK_EOF {
+            if stmt.col_count >= SQL_MAX_COLS { return sql_parse_err(p.cur.start, "too many columns") }
+            if p.cur.kind != SQL_TOK_IDENT { return sql_parse_err(p.cur.start, "expected column name") }
+            let ct = sp_advance(inout p)
+            stmt.col_names[stmt.col_count] = SqlSpan { start: ct.start, len: ct.len }
+            stmt.col_count += 1
+            if p.cur.kind == SQL_TOK_COMMA { let _c = sp_advance(inout p) }
+            else if p.cur.kind != SQL_TOK_RPAREN { return sql_parse_err(p.cur.start, "expected ',' or ')'") }
+        }
+        if p.cur.kind != SQL_TOK_RPAREN { return sql_parse_err(p.cur.start, "expected ')'") }
+        let _rp = sp_advance(inout p)
+    }
+    if p.cur.kind != SQL_KW_VALUES { return sql_parse_err(p.cur.start, "expected VALUES") }
+    let _vt = sp_advance(inout p)
+    if p.cur.kind != SQL_TOK_LPAREN { return sql_parse_err(p.cur.start, "expected '('") }
+    let _lp2 = sp_advance(inout p)
+    var st = sql_parse_ok()
+    while p.cur.kind != SQL_TOK_RPAREN and p.cur.kind != SQL_TOK_EOF {
+        if stmt.val_count >= SQL_MAX_COLS { return sql_parse_err(p.cur.start, "too many values") }
+        var lit = sql_lit_zero()
+        if not sp_parse_literal(inout p, inout lit, inout st) { return st }
+        stmt.vals[stmt.val_count] = lit
+        stmt.val_count += 1
+        if p.cur.kind == SQL_TOK_COMMA { let _c = sp_advance(inout p) }
+        else if p.cur.kind != SQL_TOK_RPAREN { return sql_parse_err(p.cur.start, "expected ',' or ')'") }
+    }
+    if p.cur.kind != SQL_TOK_RPAREN or stmt.val_count == 0 {
+        return sql_parse_err(p.cur.start, "expected value list")
+    }
+    let _rp2 = sp_advance(inout p)
+    return sql_parse_ok()
+}
+
+pea fn sp_parse_select(p: inout SqlParser, stmt: inout SqlStmt) -> SqlParseStatus {
+    stmt.kind = SQL_STMT_SELECT
+    var st = sql_parse_ok()
+    // Fast-path `SELECT version()`
+    if p.cur.kind == SQL_TOK_IDENT and sql_span_eq_ci(p.lx.src, p.cur.start, p.cur.len, "version") {
+        let vt = sp_advance(inout p)
+        if p.cur.kind == SQL_TOK_LPAREN {
+            let _lp = sp_advance(inout p)
+            if p.cur.kind != SQL_TOK_RPAREN { return sql_parse_err(p.cur.start, "expected ')'") }
+            let _rp = sp_advance(inout p)
+            stmt.is_version_query = true
+            return sql_parse_ok()
+        }
+        // Not a call; treat as column name fallback
+        var item = sql_sel_zero()
+        item.col = SqlSpan { start: vt.start, len: vt.len }
+        stmt.sel_items[0] = item
+        stmt.sel_count = 1
+        if p.cur.kind == SQL_TOK_COMMA { let _c = sp_advance(inout p) }
+    }
+
+    while true {
+        if stmt.sel_count > 0 and p.cur.kind == SQL_KW_FROM { break }
+        if stmt.sel_count >= SQL_MAX_COLS { return sql_parse_err(p.cur.start, "too many select items") }
+        var item = sql_sel_zero()
+        let agg = sp_parse_agg_kind(p.cur.kind)
+        if agg != SQL_AGG_NONE {
+            item.agg = agg
+            let _at = sp_advance(inout p)
+            if p.cur.kind != SQL_TOK_LPAREN { return sql_parse_err(p.cur.start, "expected '(' after aggregate") }
+            let _lp = sp_advance(inout p)
+            if p.cur.kind == SQL_TOK_STAR {
+                if agg != SQL_AGG_COUNT { return sql_parse_err(p.cur.start, "only COUNT(*) supports '*'") }
+                item.is_star = true
+                let _s = sp_advance(inout p)
+            } else if p.cur.kind == SQL_TOK_IDENT {
+                var cq = sql_span_empty()
+                var cn = sql_span_empty()
+                if not sp_parse_qual_ident(inout p, inout cq, inout cn, inout st) { return st }
+                item.col_qual = cq; item.col = cn
+            } else {
+                return sql_parse_err(p.cur.start, "expected column or '*' inside aggregate")
+            }
+            if p.cur.kind != SQL_TOK_RPAREN { return sql_parse_err(p.cur.start, "expected ')'") }
+            let _rp = sp_advance(inout p)
+        } else if p.cur.kind == SQL_TOK_STAR {
+            item.is_star = true
+            let _s = sp_advance(inout p)
+        } else if p.cur.kind == SQL_TOK_IDENT {
+            var cq = sql_span_empty()
+            var cn = sql_span_empty()
+            if not sp_parse_qual_ident(inout p, inout cq, inout cn, inout st) { return st }
+            item.col_qual = cq; item.col = cn
+        } else {
+            return sql_parse_err(p.cur.start, "expected select expression")
+        }
+        if p.cur.kind == SQL_KW_AS {
+            let _as = sp_advance(inout p)
+            if p.cur.kind != SQL_TOK_IDENT { return sql_parse_err(p.cur.start, "expected alias") }
+            let al = sp_advance(inout p)
+            item.alias = SqlSpan { start: al.start, len: al.len }
+        }
+        stmt.sel_items[stmt.sel_count] = item
+        stmt.sel_count += 1
+        if p.cur.kind == SQL_TOK_COMMA {
+            let _c = sp_advance(inout p)
+        } else {
+            break
+        }
+    }
+    if p.cur.kind != SQL_KW_FROM { return sql_parse_err(p.cur.start, "expected FROM") }
+    let _fr = sp_advance(inout p)
+    var tq = sql_span_empty()
+    var tn = sql_span_empty()
+    if not sp_parse_qual_ident(inout p, inout tq, inout tn, inout st) { return st }
+    stmt.table_qual = tq
+    stmt.table = tn
+
+    // Optional [INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER]] JOIN t2 ON a.c1 = b.c2
+    if p.cur.kind == SQL_KW_INNER or p.cur.kind == SQL_KW_LEFT or p.cur.kind == SQL_KW_RIGHT or p.cur.kind == SQL_KW_FULL or p.cur.kind == SQL_KW_JOIN {
+        var jkind = SQL_JOIN_INNER
+        if p.cur.kind == SQL_KW_INNER {
+            let _in = sp_advance(inout p)
+        } else if p.cur.kind == SQL_KW_LEFT {
+            jkind = SQL_JOIN_LEFT
+            let _lf = sp_advance(inout p)
+            if p.cur.kind == SQL_KW_OUTER { let _ou = sp_advance(inout p) }
+        } else if p.cur.kind == SQL_KW_RIGHT {
+            jkind = SQL_JOIN_RIGHT
+            let _rt = sp_advance(inout p)
+            if p.cur.kind == SQL_KW_OUTER { let _ou = sp_advance(inout p) }
+        } else if p.cur.kind == SQL_KW_FULL {
+            jkind = SQL_JOIN_FULL
+            let _fl = sp_advance(inout p)
+            if p.cur.kind == SQL_KW_OUTER { let _ou = sp_advance(inout p) }
+        }
+        if p.cur.kind != SQL_KW_JOIN { return sql_parse_err(p.cur.start, "expected JOIN") }
+        let _jn = sp_advance(inout p)
+        var jq = sql_span_empty()
+        var jn = sql_span_empty()
+        if not sp_parse_qual_ident(inout p, inout jq, inout jn, inout st) { return st }
+        if p.cur.kind != SQL_KW_ON { return sql_parse_err(p.cur.start, "expected ON after JOIN table") }
+        let _on = sp_advance(inout p)
+        var lq = sql_span_empty(); var lc = sql_span_empty()
+        if not sp_parse_qual_ident(inout p, inout lq, inout lc, inout st) { return st }
+        if p.cur.kind != SQL_TOK_EQ { return sql_parse_err(p.cur.start, "only '=' JOIN condition is supported") }
+        let _eq = sp_advance(inout p)
+        var rq = sql_span_empty(); var rc = sql_span_empty()
+        if not sp_parse_qual_ident(inout p, inout rq, inout rc, inout st) { return st }
+        stmt.has_join = true
+        stmt.join_kind = jkind
+        stmt.join_table_qual = jq; stmt.join_table = jn
+        stmt.join_left_qual = lq; stmt.join_left_col = lc
+        stmt.join_right_qual = rq; stmt.join_right_col = rc
+    }
+
+    if p.cur.kind == SQL_KW_WHERE {
+        let _w = sp_advance(inout p)
+        stmt.where_root = sp_parse_expr_or(inout p, inout stmt, inout st)
+        if not st.ok { return st }
+    }
+    if p.cur.kind == SQL_KW_GROUP {
+        let _g = sp_advance(inout p)
+        if p.cur.kind != SQL_KW_BY { return sql_parse_err(p.cur.start, "expected BY after GROUP") }
+        let _b = sp_advance(inout p)
+        var gq = sql_span_empty(); var gc = sql_span_empty()
+        if not sp_parse_qual_ident(inout p, inout gq, inout gc, inout st) { return st }
+        stmt.has_group_by = true
+        stmt.group_col = gc
+    }
+    if p.cur.kind == SQL_KW_HAVING {
+        let _hv = sp_advance(inout p)
+        let ha = sp_parse_agg_kind(p.cur.kind)
+        if ha == SQL_AGG_NONE { return sql_parse_err(p.cur.start, "expected aggregate function in HAVING") }
+        let _ht = sp_advance(inout p)
+        if p.cur.kind != SQL_TOK_LPAREN { return sql_parse_err(p.cur.start, "expected '(' in HAVING") }
+        let _hlp = sp_advance(inout p)
+        stmt.having_agg = ha
+        if p.cur.kind == SQL_TOK_STAR {
+            if ha != SQL_AGG_COUNT { return sql_parse_err(p.cur.start, "only COUNT(*) supports '*'") }
+            stmt.having_is_star = true
+            let _hs = sp_advance(inout p)
+        } else {
+            var hq = sql_span_empty(); var hc = sql_span_empty()
+            if not sp_parse_qual_ident(inout p, inout hq, inout hc, inout st) { return st }
+            stmt.having_col = hc
+        }
+        if p.cur.kind != SQL_TOK_RPAREN { return sql_parse_err(p.cur.start, "expected ')' in HAVING") }
+        let _hrp = sp_advance(inout p)
+        let hop = sp_parse_cmp_op(p.cur.kind)
+        if hop == 0 { return sql_parse_err(p.cur.start, "expected comparison operator in HAVING") }
+        let _ho = sp_advance(inout p)
+        var hlit = sql_lit_zero()
+        if not sp_parse_literal(inout p, inout hlit, inout st) { return st }
+        if hlit.is_str or hlit.is_null { return sql_parse_err(p.cur.start, "HAVING requires integer literal") }
+        stmt.has_having = true
+        stmt.having_op = hop
+        stmt.having_rhs = hlit.int_val
+        if p.cur.kind == SQL_KW_AND or p.cur.kind == SQL_KW_OR {
+            if p.cur.kind == SQL_KW_AND { stmt.having_combinator = 1 } else { stmt.having_combinator = 2 }
+            let _cb = sp_advance(inout p)
+            let ha2 = sp_parse_agg_kind(p.cur.kind)
+            if ha2 == SQL_AGG_NONE { return sql_parse_err(p.cur.start, "expected aggregate function in HAVING") }
+            let _ht2 = sp_advance(inout p)
+            if p.cur.kind != SQL_TOK_LPAREN { return sql_parse_err(p.cur.start, "expected '(' in HAVING") }
+            let _hlp2 = sp_advance(inout p)
+            stmt.having2_agg = ha2
+            if p.cur.kind == SQL_TOK_STAR {
+                if ha2 != SQL_AGG_COUNT { return sql_parse_err(p.cur.start, "only COUNT(*) supports '*'") }
+                stmt.having2_is_star = true
+                let _hs2 = sp_advance(inout p)
+            } else {
+                var hq2 = sql_span_empty(); var hc2 = sql_span_empty()
+                if not sp_parse_qual_ident(inout p, inout hq2, inout hc2, inout st) { return st }
+                stmt.having2_col = hc2
+            }
+            if p.cur.kind != SQL_TOK_RPAREN { return sql_parse_err(p.cur.start, "expected ')' in HAVING") }
+            let _hrp2 = sp_advance(inout p)
+            let hop2 = sp_parse_cmp_op(p.cur.kind)
+            if hop2 == 0 { return sql_parse_err(p.cur.start, "expected comparison operator in HAVING") }
+            let _ho2 = sp_advance(inout p)
+            var hlit2 = sql_lit_zero()
+            if not sp_parse_literal(inout p, inout hlit2, inout st) { return st }
+            if hlit2.is_str or hlit2.is_null { return sql_parse_err(p.cur.start, "HAVING requires integer literal") }
+            stmt.having2_op = hop2
+            stmt.having2_rhs = hlit2.int_val
+        }
+    }
+    if p.cur.kind == SQL_KW_ORDER {
+        let _o = sp_advance(inout p)
+        if p.cur.kind != SQL_KW_BY { return sql_parse_err(p.cur.start, "expected BY after ORDER") }
+        let _b = sp_advance(inout p)
+        var oq = sql_span_empty(); var oc = sql_span_empty()
+        if not sp_parse_qual_ident(inout p, inout oq, inout oc, inout st) { return st }
+        stmt.has_order_by = true
+        stmt.order_col = oc
+        if p.cur.kind == SQL_KW_DESC {
+            stmt.order_desc = true
+            let _d = sp_advance(inout p)
+        } else if p.cur.kind == SQL_KW_ASC {
+            let _a = sp_advance(inout p)
+        }
+    }
+    if p.cur.kind == SQL_KW_LIMIT {
+        let _lm = sp_advance(inout p)
+        if p.cur.kind != SQL_TOK_INT { return sql_parse_err(p.cur.start, "expected non-negative LIMIT integer") }
+        let lt = sp_advance(inout p)
+        if lt.int_val < 0 { return sql_parse_err(lt.start, "LIMIT cannot be negative") }
+        stmt.has_limit = true
+        stmt.limit_val = lt.int_val
+    }
+    return sql_parse_ok()
+}
+
+pea fn sp_parse_update(p: inout SqlParser, stmt: inout SqlStmt) -> SqlParseStatus {
+    stmt.kind = SQL_STMT_UPDATE
+    if p.cur.kind != SQL_TOK_IDENT { return sql_parse_err(p.cur.start, "expected table name") }
+    let tn = sp_advance(inout p)
+    stmt.table = SqlSpan { start: tn.start, len: tn.len }
+    if p.cur.kind != SQL_KW_SET { return sql_parse_err(p.cur.start, "expected SET") }
+    let _st = sp_advance(inout p)
+    var st = sql_parse_ok()
+    while true {
+        if stmt.assign_count >= SQL_MAX_COLS { return sql_parse_err(p.cur.start, "too many SET assignments") }
+        if p.cur.kind != SQL_TOK_IDENT { return sql_parse_err(p.cur.start, "expected column name") }
+        let ct = sp_advance(inout p)
+        if p.cur.kind != SQL_TOK_EQ { return sql_parse_err(p.cur.start, "expected '='") }
+        let _eq = sp_advance(inout p)
+        var lit = sql_lit_zero()
+        if not sp_parse_literal(inout p, inout lit, inout st) { return st }
+        stmt.assigns[stmt.assign_count] = SqlAssign { col: SqlSpan { start: ct.start, len: ct.len }, val: lit }
+        stmt.assign_count += 1
+        if p.cur.kind == SQL_TOK_COMMA { let _c = sp_advance(inout p) } else { break }
+    }
+    if p.cur.kind == SQL_KW_WHERE {
+        let _w = sp_advance(inout p)
+        stmt.where_root = sp_parse_expr_or(inout p, inout stmt, inout st)
+        if not st.ok { return st }
+    }
+    return sql_parse_ok()
+}
+
+pea fn sp_parse_delete(p: inout SqlParser, stmt: inout SqlStmt) -> SqlParseStatus {
+    stmt.kind = SQL_STMT_DELETE
+    if p.cur.kind != SQL_KW_FROM { return sql_parse_err(p.cur.start, "expected FROM") }
+    let _fr = sp_advance(inout p)
+    if p.cur.kind != SQL_TOK_IDENT { return sql_parse_err(p.cur.start, "expected table name") }
+    let tn = sp_advance(inout p)
+    stmt.table = SqlSpan { start: tn.start, len: tn.len }
+    var st = sql_parse_ok()
+    if p.cur.kind == SQL_KW_WHERE {
+        let _w = sp_advance(inout p)
+        stmt.where_root = sp_parse_expr_or(inout p, inout stmt, inout st)
+        if not st.ok { return st }
+    }
+    return sql_parse_ok()
+}
+
+pub pea fn sql_parse(src: [u8], out_stmt: inout SqlStmt) -> SqlParseStatus {
+    out_stmt = sql_stmt_empty()
+    var p = SqlParser { lx: sql_lexer_new(src), cur: SqlToken { kind: SQL_TOK_EOF, start: 0, len: 0, int_val: 0 }, depth: 0 }
+    p.cur = sql_next_token(inout p.lx)
+    while p.cur.kind == SQL_TOK_SEMI {
+        let _s = sp_advance(inout p)
+    }
+    if p.cur.kind == SQL_TOK_EOF {
+        out_stmt.kind = SQL_STMT_EMPTY
+        return sql_parse_ok()
+    }
+    let first = sp_advance(inout p)
+    var st = sql_parse_ok()
+    if first.kind == SQL_KW_CREATE {
+        st = sp_parse_create(inout p, inout out_stmt)
+    } else if first.kind == SQL_KW_INSERT {
+        st = sp_parse_insert(inout p, inout out_stmt)
+    } else if first.kind == SQL_KW_SELECT {
+        st = sp_parse_select(inout p, inout out_stmt)
+    } else if first.kind == SQL_KW_UPDATE {
+        st = sp_parse_update(inout p, inout out_stmt)
+    } else if first.kind == SQL_KW_DELETE {
+        st = sp_parse_delete(inout p, inout out_stmt)
+    } else if first.kind == SQL_KW_BEGIN {
+        out_stmt.kind = SQL_STMT_BEGIN
+        if p.cur.kind == SQL_KW_TRANSACTION { let _t = sp_advance(inout p) }
+    } else if first.kind == SQL_KW_COMMIT {
+        out_stmt.kind = SQL_STMT_COMMIT
+        if p.cur.kind == SQL_KW_TRANSACTION { let _t = sp_advance(inout p) }
+    } else if first.kind == SQL_KW_ROLLBACK {
+        out_stmt.kind = SQL_STMT_ROLLBACK
+        if p.cur.kind == SQL_KW_TRANSACTION { let _t = sp_advance(inout p) }
+    } else if first.kind == SQL_KW_SET {
+        out_stmt.kind = SQL_STMT_SET
+        while p.cur.kind != SQL_TOK_EOF and p.cur.kind != SQL_TOK_SEMI {
+            let _x = sp_advance(inout p)
+        }
+    } else if first.kind == SQL_KW_SHOW {
+        out_stmt.kind = SQL_STMT_SHOW
+        if p.cur.kind == SQL_TOK_IDENT {
+            let pt = sp_advance(inout p)
+            out_stmt.show_param = SqlSpan { start: pt.start, len: pt.len }
+        }
+        while p.cur.kind != SQL_TOK_EOF and p.cur.kind != SQL_TOK_SEMI {
+            let _x = sp_advance(inout p)
+        }
+    } else {
+        return sql_parse_err(first.start, "unsupported or invalid SQL statement")
+    }
+    if not st.ok { return st }
+    while p.cur.kind == SQL_TOK_SEMI {
+        let _s = sp_advance(inout p)
+    }
+    if p.cur.kind != SQL_TOK_EOF {
+        return sql_parse_err(p.cur.start, "unexpected trailing token")
+    }
+    return sql_parse_ok()
+}
+
+pub pea fn sql_next_statement_span(src: [u8], start_pos: usize, out_start: inout usize, out_end: inout usize) -> bool {
+    let n = src.len
+    var i = start_pos
+    while i < n and (src[i] == b' ' or src[i] == b'\t' or src[i] == b'\r' or src[i] == b'\n' or src[i] == b';') {
+        i += 1
+    }
+    if i >= n { return false }
+    out_start = i
+    var in_sq = false
+    var in_dq = false
+    while i < n {
+        let ch = src[i]
+        if in_sq {
+            if ch == b'\'' {
+                if i + 1 < n and src[i + 1] == b'\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if ch == b'"' { in_dq = false }
+            i += 1
+            continue
+        }
+        if ch == b'-' and i + 1 < n and src[i + 1] == b'-' {
+            i += 2
+            while i < n and src[i] != b'\n' { i += 1 }
+            continue
+        }
+        if ch == b'\'' { in_sq = true; i += 1; continue }
+        if ch == b'"' { in_dq = true; i += 1; continue }
+        if ch == b';' { break }
+        i += 1
+    }
+    out_end = i
+    return true
+}

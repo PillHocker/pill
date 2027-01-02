@@ -1,0 +1,262 @@
+// stdlib/db/fuzz_dst.pill — Deterministic Simulation Testing (DST) crash oracle fuzzer for pilldb
+// Runs pilldb under `ply BlockDevice` backed by `FaultSimDevice` (unordered dirty pages,
+// 512-byte torn writes, write/sync failures), verifying strict crash-recovery invariants.
+
+import std.io.block { * }
+import std.sim.disk { * }
+import std.db.db { * }
+
+pub struct DstResult {
+    pub ok: bool,
+    pub failed_seed: u64,
+    pub err_code: i32,
+    pub seeds_run: u64,
+    pub crashes: u64,
+    pub ops: u64,
+}
+
+fn dst_next(rng: inout u64) -> u64 {
+    rng = rng + 0x9E3779B97F4A7C15
+    var z = rng
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    return z ^ (z >> 31)
+}
+
+fn dst_verify_after_crash(
+    sim: inout FaultSimDevice,
+    pool_frames: u32,
+    c_has: inout [u8; 256],
+    c_val: inout [u64; 256],
+    f_has: inout [u8; 256],
+    f_val: inout [u64; 256],
+    f_touched: inout [u8; 256],
+    lo: u64,
+    hi: u64,
+) -> i32 {
+    let saved_faults = FaultConfig {
+        read_error_ppm: 0,
+        write_error_ppm: 5000,
+        bitflip_ppm: 0,
+        torn_write_ppm: 350000,
+        sync_error_ppm: 5000,
+    }
+    sim_disk_set_faults(inout sim, fault_config_none())
+    sim_disk_crash(inout sim)
+    let h = sim.handle()
+    let rc = ply BlockDevice(sim_read_page, sim_write_page, sim_sync, sim_num_pages, sim_truncate_pages) {
+        var rdb = db_open(h, pool_frames)
+        var code: i32 = 0
+        if not rdb.ok {
+            code = 1
+        } else if not db_verify(inout rdb) {
+            code = 2
+        } else {
+            var expected_sum: u64 = 0
+            var k: usize = 0
+            while k < 256 {
+                var got: u64 = 0
+                var found = false
+                let gerr = db_get(inout rdb, u64(k), inout got, inout found)
+                if not io_is_ok(gerr) {
+                    code = 3
+                    break
+                }
+                if f_touched[k] == 0 {
+                    let want_has = c_has[k] != 0
+                    if found != want_has or (found and got != c_val[k]) {
+                        code = 4
+                        break
+                    }
+                } else {
+                    let ok_old = (found == (c_has[k] != 0)) and (not found or got == c_val[k])
+                    let ok_new = (found == (f_has[k] != 0)) and (not found or got == f_val[k])
+                    if not ok_old and not ok_new {
+                        code = 5
+                        break
+                    }
+                }
+                if found {
+                    c_has[k] = 1
+                    c_val[k] = got
+                    if u64(k) >= lo and u64(k) <= hi {
+                        expected_sum = expected_sum + got
+                    }
+                } else {
+                    c_has[k] = 0
+                    c_val[k] = 0
+                }
+                f_has[k] = c_has[k]
+                f_val[k] = c_val[k]
+                f_touched[k] = 0
+                k += 1
+            }
+            if code == 0 {
+                var got_sum: u64 = 0
+                let serr = db_range_sum(inout rdb, lo, hi, inout got_sum)
+                if not io_is_ok(serr) or got_sum != expected_sum {
+                    code = 6
+                }
+            }
+        }
+        code
+    }
+    sim_disk_set_faults(inout sim, saved_faults)
+    return rc
+}
+
+// Runs one deterministic crash-fuzz seed. Returns 0 on pass or a positive error code on failure.
+pub fn dst_run_seed(seed: u64, ops_per_seed: u64, pool_frames: u32, out_crashes: inout u64) -> i32 {
+    let faults = FaultConfig {
+        read_error_ppm: 0,
+        write_error_ppm: 5000,
+        bitflip_ppm: 0,
+        torn_write_ppm: 350000,
+        sync_error_ppm: 5000,
+    }
+    var sim = sim_disk_init(seed, fault_config_none())
+    let h = sim.handle()
+    var rng = seed ^ 0xD1B54A32D192ED03
+    var c_has: [u8; 256] = [0; 256]
+    var c_val: [u64; 256] = [0; 256]
+    var f_has: [u8; 256] = [0; 256]
+    var f_val: [u64; 256] = [0; 256]
+    var f_touched: [u8; 256] = [0; 256]
+    var crashes: u64 = 0
+
+    let init_ok = ply BlockDevice(sim_read_page, sim_write_page, sim_sync, sim_num_pages, sim_truncate_pages) {
+        var db0 = db_open(h, pool_frames)
+        db0.ok
+    }
+    if not init_ok {
+        return 10
+    }
+    sim_disk_set_faults(inout sim, faults)
+
+    var done: u64 = 0
+    while done < ops_per_seed {
+        var need_crash = false
+        var err_code: i32 = 0
+        let batch_rc = ply BlockDevice(sim_read_page, sim_write_page, sim_sync, sim_num_pages, sim_truncate_pages) {
+            var db = db_open(h, pool_frames)
+            var rc: i32 = 0
+            if not db.ok {
+                rc = 11
+            } else {
+                while done < ops_per_seed and not need_crash {
+                    let act = dst_next(inout rng) % 100
+                    let key = dst_next(inout rng) & 255
+                    let ku = usize(key)
+                    let val = dst_next(inout rng)
+                    done += 1
+                    if act < 45 {
+                        // In-flight PUT: mark touched BEFORE calling so even mid-write errors allow old/new.
+                        f_has[ku] = 1
+                        f_val[ku] = val
+                        f_touched[ku] = 1
+                        let e = db_put_uncommitted(inout db, key, val)
+                        if not io_is_ok(e) {
+                            need_crash = true
+                        }
+                    } else if act < 60 {
+                        f_has[ku] = 0
+                        f_val[ku] = 0
+                        f_touched[ku] = 1
+                        let e = db_delete_uncommitted(inout db, key)
+                        if not io_is_ok(e) {
+                            need_crash = true
+                        }
+                    } else if act < 78 {
+                        let e = db_commit(inout db)
+                        if io_is_ok(e) {
+                            var j: usize = 0
+                            while j < 256 {
+                                c_has[j] = f_has[j]
+                                c_val[j] = f_val[j]
+                                f_touched[j] = 0
+                                j += 1
+                            }
+                        } else {
+                            need_crash = true
+                        }
+                    } else if act < 85 {
+                        let e = db_checkpoint(inout db)
+                        if io_is_ok(e) {
+                            var j: usize = 0
+                            while j < 256 {
+                                c_has[j] = f_has[j]
+                                c_val[j] = f_val[j]
+                                f_touched[j] = 0
+                                j += 1
+                            }
+                        } else {
+                            need_crash = true
+                        }
+                    } else if act < 92 {
+                        var got: u64 = 0
+                        var found = false
+                        let e = db_get(inout db, key, inout got, inout found)
+                        if not io_is_ok(e) {
+                            need_crash = true
+                        } else {
+                            let wh = f_has[ku] != 0
+                            if found != wh or (found and got != f_val[ku]) {
+                                rc = 12
+                                break
+                            }
+                        }
+                    } else {
+                        need_crash = true
+                    }
+                }
+            }
+            rc
+        }
+        err_code = batch_rc
+        if err_code != 0 {
+            out_crashes = crashes
+            return err_code
+        }
+        let lo = dst_next(inout rng) & 255
+        let span = dst_next(inout rng) % (256 - lo)
+        let hi = lo + span
+        crashes += 1
+        let vrc = dst_verify_after_crash(inout sim, pool_frames, inout c_has, inout c_val, inout f_has, inout f_val, inout f_touched, lo, hi)
+        if vrc != 0 {
+            out_crashes = crashes
+            return 20 + vrc
+        }
+    }
+    out_crashes = crashes
+    return 0
+}
+
+pub fn dst_run_many(start_seed: u64, num_seeds: u64, ops_per_seed: u64, pool_frames: u32) -> DstResult {
+    var total_crashes: u64 = 0
+    var i: u64 = 0
+    while i < num_seeds {
+        let seed = start_seed + i
+        var c: u64 = 0
+        let rc = dst_run_seed(seed, ops_per_seed, pool_frames, inout c)
+        total_crashes += c
+        if rc != 0 {
+            return DstResult {
+                ok: false,
+                failed_seed: seed,
+                err_code: rc,
+                seeds_run: i + 1,
+                crashes: total_crashes,
+                ops: (i + 1) * ops_per_seed,
+            }
+        }
+        i += 1
+    }
+    return DstResult {
+        ok: true,
+        failed_seed: 0,
+        err_code: 0,
+        seeds_run: num_seeds,
+        crashes: total_crashes,
+        ops: num_seeds * ops_per_seed,
+    }
+}

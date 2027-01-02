@@ -1,0 +1,256 @@
+// stdlib/db/sql/ast.pill — Compact zero-leak SQL AST structures (with NULL, INDEX, JOIN, subqueries, SHOW)
+
+pub const SQL_MAX_COLS: usize = 16
+pub const SQL_MAX_EXPRS: usize = 64
+
+pub const SQL_COL_INT: u8 = 1
+pub const SQL_COL_TEXT: u8 = 2
+
+pub const SQL_STMT_EMPTY: i32 = 0
+pub const SQL_STMT_CREATE: i32 = 1
+pub const SQL_STMT_INSERT: i32 = 2
+pub const SQL_STMT_SELECT: i32 = 3
+pub const SQL_STMT_UPDATE: i32 = 4
+pub const SQL_STMT_DELETE: i32 = 5
+pub const SQL_STMT_BEGIN: i32 = 6
+pub const SQL_STMT_COMMIT: i32 = 7
+pub const SQL_STMT_ROLLBACK: i32 = 8
+pub const SQL_STMT_SET: i32 = 9
+pub const SQL_STMT_CREATE_INDEX: i32 = 10
+pub const SQL_STMT_SHOW: i32 = 11
+
+pub const SQL_AGG_NONE: u8 = 0
+pub const SQL_AGG_SUM: u8 = 1
+pub const SQL_AGG_COUNT: u8 = 2
+pub const SQL_AGG_MIN: u8 = 3
+pub const SQL_AGG_MAX: u8 = 4
+
+pub const SQL_CMP_EQ: u8 = 1
+pub const SQL_CMP_NE: u8 = 2
+pub const SQL_CMP_LT: u8 = 3
+pub const SQL_CMP_LE: u8 = 4
+pub const SQL_CMP_GT: u8 = 5
+pub const SQL_CMP_GE: u8 = 6
+
+pub const SQL_EXPR_CMP: u8 = 1
+pub const SQL_EXPR_AND: u8 = 2
+pub const SQL_EXPR_OR: u8 = 3
+pub const SQL_EXPR_NOT: u8 = 4
+pub const SQL_EXPR_IS_NULL: u8 = 5
+pub const SQL_EXPR_IS_NOT_NULL: u8 = 6
+
+pub const SQL_JOIN_NONE: u8 = 0
+pub const SQL_JOIN_INNER: u8 = 1
+pub const SQL_JOIN_LEFT: u8 = 2
+pub const SQL_JOIN_RIGHT: u8 = 3
+pub const SQL_JOIN_FULL: u8 = 4
+
+pub struct SqlSpan {
+    pub start: usize,
+    pub len: usize,
+}
+
+pub pea fn sql_span_empty() -> SqlSpan {
+    return SqlSpan { start: 0, len: 0 }
+}
+
+pub struct SqlLiteral {
+    pub is_str: bool,
+    pub is_null: bool,
+    pub int_val: i64,
+    pub str_span: SqlSpan,
+}
+
+pub pea fn sql_lit_zero() -> SqlLiteral {
+    return SqlLiteral { is_str: false, is_null: false, int_val: 0, str_span: sql_span_empty() }
+}
+
+pub struct SqlExprNode {
+    pub kind: u8,
+    pub op: u8,
+    pub left: i32,
+    pub right: i32,
+    pub col_qual: SqlSpan,
+    pub col: SqlSpan,
+    pub rhs: SqlLiteral,
+    // Optional scalar subquery RHS: WHERE col <op> (SELECT agg(scol) FROM stbl [WHERE wcol wop wlit])
+    pub has_subq: bool,
+    pub subq_table: SqlSpan,
+    pub subq_agg: u8,
+    pub subq_is_star: bool,
+    pub subq_col: SqlSpan,
+    pub subq_has_where: bool,
+    pub subq_wcol: SqlSpan,
+    pub subq_wop: u8,
+    pub subq_wlit: SqlLiteral,
+    pub subq_is_correlated: bool,
+    pub subq_outer_qual: SqlSpan,
+    pub subq_outer_col: SqlSpan,
+}
+
+pub pea fn sql_expr_zero() -> SqlExprNode {
+    return SqlExprNode {
+        kind: 0,
+        op: 0,
+        left: -1,
+        right: -1,
+        col_qual: sql_span_empty(),
+        col: sql_span_empty(),
+        rhs: sql_lit_zero(),
+        has_subq: false,
+        subq_table: sql_span_empty(),
+        subq_agg: SQL_AGG_NONE,
+        subq_is_star: false,
+        subq_col: sql_span_empty(),
+        subq_has_where: false,
+        subq_wcol: sql_span_empty(),
+        subq_wop: 0,
+        subq_wlit: sql_lit_zero(),
+        subq_is_correlated: false,
+        subq_outer_qual: sql_span_empty(),
+        subq_outer_col: sql_span_empty(),
+    }
+}
+
+pub struct SqlSelectItem {
+    pub agg: u8,
+    pub is_star: bool,
+    pub col_qual: SqlSpan,
+    pub col: SqlSpan,
+    pub alias: SqlSpan,
+}
+
+pub pea fn sql_sel_zero() -> SqlSelectItem {
+    return SqlSelectItem {
+        agg: SQL_AGG_NONE,
+        is_star: false,
+        col_qual: sql_span_empty(),
+        col: sql_span_empty(),
+        alias: sql_span_empty(),
+    }
+}
+
+pub struct SqlAssign {
+    pub col: SqlSpan,
+    pub val: SqlLiteral,
+}
+
+pub pea fn sql_assign_zero() -> SqlAssign {
+    return SqlAssign { col: sql_span_empty(), val: sql_lit_zero() }
+}
+
+pub struct SqlStmt {
+    pub kind: i32,
+    pub if_not_exists: bool,
+    pub table_qual: SqlSpan,
+    pub table: SqlSpan,
+    pub index_name: SqlSpan,
+    pub index_col: SqlSpan,
+    pub show_param: SqlSpan,
+    pub is_version_query: bool,
+    pub has_join: bool,
+    pub join_kind: u8,
+    pub join_table_qual: SqlSpan,
+    pub join_table: SqlSpan,
+    pub join_left_qual: SqlSpan,
+    pub join_left_col: SqlSpan,
+    pub join_right_qual: SqlSpan,
+    pub join_right_col: SqlSpan,
+    pub col_names: [SqlSpan; 16],
+    pub col_types: [u8; 16],
+    pub col_count: usize,
+    pub vals: [SqlLiteral; 16],
+    pub val_count: usize,
+    pub sel_items: [SqlSelectItem; 16],
+    pub sel_count: usize,
+    pub assigns: [SqlAssign; 16],
+    pub assign_count: usize,
+    pub exprs: [SqlExprNode; 64],
+    pub expr_count: usize,
+    pub where_root: i32,
+    pub has_group_by: bool,
+    pub group_col: SqlSpan,
+    pub has_having: bool,
+    pub having_agg: u8,
+    pub having_is_star: bool,
+    pub having_col: SqlSpan,
+    pub having_op: u8,
+    pub having_rhs: i64,
+    pub having_combinator: u8, // 0=none, 1=AND, 2=OR
+    pub having2_agg: u8,
+    pub having2_is_star: bool,
+    pub having2_col: SqlSpan,
+    pub having2_op: u8,
+    pub having2_rhs: i64,
+    pub has_order_by: bool,
+    pub order_col: SqlSpan,
+    pub order_desc: bool,
+    pub has_limit: bool,
+    pub limit_val: i64,
+}
+
+pub pea fn sql_stmt_empty() -> SqlStmt {
+    return SqlStmt {
+        kind: SQL_STMT_EMPTY,
+        if_not_exists: false,
+        table_qual: sql_span_empty(),
+        table: sql_span_empty(),
+        index_name: sql_span_empty(),
+        index_col: sql_span_empty(),
+        show_param: sql_span_empty(),
+        is_version_query: false,
+        has_join: false,
+        join_kind: SQL_JOIN_NONE,
+        join_table_qual: sql_span_empty(),
+        join_table: sql_span_empty(),
+        join_left_qual: sql_span_empty(),
+        join_left_col: sql_span_empty(),
+        join_right_qual: sql_span_empty(),
+        join_right_col: sql_span_empty(),
+        col_names: [sql_span_empty(); 16],
+        col_types: [0; 16],
+        col_count: 0,
+        vals: [sql_lit_zero(); 16],
+        val_count: 0,
+        sel_items: [sql_sel_zero(); 16],
+        sel_count: 0,
+        assigns: [sql_assign_zero(); 16],
+        assign_count: 0,
+        exprs: [sql_expr_zero(); 64],
+        expr_count: 0,
+        where_root: -1,
+        has_group_by: false,
+        group_col: sql_span_empty(),
+        has_having: false,
+        having_agg: SQL_AGG_NONE,
+        having_is_star: false,
+        having_col: sql_span_empty(),
+        having_op: 0,
+        having_rhs: 0,
+        having_combinator: 0,
+        having2_agg: SQL_AGG_NONE,
+        having2_is_star: false,
+        having2_col: sql_span_empty(),
+        having2_op: 0,
+        having2_rhs: 0,
+        has_order_by: false,
+        order_col: sql_span_empty(),
+        order_desc: false,
+        has_limit: false,
+        limit_val: 0,
+    }
+}
+
+pub struct SqlParseStatus {
+    pub ok: bool,
+    pub err_offset: usize,
+    pub err_msg: [u8],
+}
+
+pub pea fn sql_parse_ok() -> SqlParseStatus {
+    return SqlParseStatus { ok: true, err_offset: 0, err_msg: "" }
+}
+
+pub pea fn sql_parse_err(off: usize, msg: [u8]) -> SqlParseStatus {
+    return SqlParseStatus { ok: false, err_offset: off, err_msg: msg }
+}

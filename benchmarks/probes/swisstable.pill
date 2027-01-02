@@ -1,0 +1,35 @@
+// benchmarks/probes/swisstable.pill: SIMD-probed SwissTable insert/update + 1M hit/miss lookups
+import std.ds.swisstable { * }
+
+fn main() -> i32 {
+    var t = swiss_init(65536)
+    var x: u64 = 0x9E3779B97F4A7C15
+    var k: i64 = 0
+    while k < 300000 {
+        x = (x * 6364136223846793005) + 1442695040888963407
+        let key = ((x >> 16) & 32767) + 1
+        var cur: u64 = 0
+        if swiss_get(t, key, inout cur) {
+            let _u = swiss_put(inout t, key, cur + (key & 255) + 1)
+        } else {
+            let _i = swiss_put(inout t, key, (key & 255) + 1)
+        }
+        k += 1
+    }
+
+    var acc: u64 = 0
+    var q: i64 = 0
+    while q < 1000000 {
+        x = (x * 6364136223846793005) + 1442695040888963407
+        var key = ((x >> 16) & 32767) + 1
+        if (q & 1) != 0 {
+            key = key + 65536
+        }
+        var v: u64 = 0
+        if swiss_get(t, key, inout v) {
+            acc = acc + v
+        }
+        q += 1
+    }
+    return i32(acc % 251)
+}

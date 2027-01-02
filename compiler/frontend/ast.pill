@@ -61,6 +61,8 @@ pub fn NK_CLOSURE() -> i32      { return 69 }
 pub fn NK_FN_REF() -> i32       { return 70 }
 pub fn NK_FSTRING() -> i32      { return 71 }
 pub fn NK_FMT_ARG() -> i32      { return 72 }
+pub fn NK_DEFER() -> i32        { return 73 }
+// NK_DEFER: a = deferred statement node (NK_EXPR_STMT wrapping NK_BLOCK for `defer { ... }`, or inner stmt)
 // NK_FSTRING: pad==0 raw: a=parts_start (NK_STRING | NK_FMT_ARG), b=parts_count; pad==1 checked standalone: a=write_blk_nid, b=cap (512)
 // NK_FMT_ARG: a=expr_nid, b=spec_kind (0=default, 1=:x, 2=:X, 3=:.N), c=precision (0..9)
 // NK_TY_FN: a=params_start (NK_PARAM list: a=mode, b=ty_ref), b=params_count, c=ret_ty_ref, d=eff_list_start (NK_TY_NAMED list), pad=is_owned(1)|eff_bits(4..128), int_val=u64(eff_list_count)
@@ -404,7 +406,7 @@ fn ast_clone_sub_ex(ar: inout AstArena, nid: i32, sub_names: let ArgList, sub_no
             ar.ptr[usize(cid)].c = nc
             return cid
         }
-        if k == NK_RETURN() or k == NK_EXPR_STMT() or k == NK_TRY() or k == NK_COMPTIME() or k == NK_FIELD_INIT() or k == NK_YIELD() {
+        if k == NK_RETURN() or k == NK_EXPR_STMT() or k == NK_TRY() or k == NK_COMPTIME() or k == NK_FIELD_INIT() or k == NK_YIELD() or k == NK_DEFER() {
             let na = ast_clone_sub_ex(inout ar, orig.a, sub_names, sub_nodes, keep_types)
             ar.ptr[usize(cid)].a = na
             return cid

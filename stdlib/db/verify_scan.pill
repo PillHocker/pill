@@ -1,0 +1,28 @@
+// stdlib/db/verify_scan.pill — Compiler-verified (`@verify`) zero-bounds-check B+Tree page scans
+// Bounds checks inside loops bounded by `num_keys <= 250` are statically proven safe and eliminated.
+
+@verify
+pub pea fn verified_page_sum_keys(keys: [u64; 250], num_keys: u16) -> u64 {
+    if num_keys > 250 { return 0 }
+    var sum: u64 = 0
+    var i: usize = 0
+    let lim = usize(num_keys)
+    while i < lim {
+        sum = sum + keys[i]
+        i += 1
+    }
+    return sum
+}
+
+@verify
+pub pea fn verified_page_sum_vals(vals: [u64; 250], num_keys: u16) -> u64 {
+    if num_keys > 250 { return 0 }
+    var sum: u64 = 0
+    var i: usize = 0
+    let lim = usize(num_keys)
+    while i < lim {
+        sum = sum + vals[i]
+        i += 1
+    }
+    return sum
+}

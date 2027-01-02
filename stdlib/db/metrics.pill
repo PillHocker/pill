@@ -1,0 +1,194 @@
+// stdlib/db/metrics.pill — Cache-line-isolated (@align(64)) database metrics & _pill_metrics rows
+
+import std.core.alloc { * }
+import std.core.os { os_panic }
+import std.sync.atomic { * }
+import std.sync.cache_padded { CachePaddedAtomicU64 }
+
+pub const MET_POOL_HITS: usize = 0
+pub const MET_POOL_MISSES: usize = 1
+pub const MET_WAL_BYTES_FLUSHED: usize = 2
+pub const MET_FSYNC_COUNT: usize = 3
+pub const MET_FSYNC_LT_100US: usize = 4
+pub const MET_FSYNC_LT_500US: usize = 5
+pub const MET_FSYNC_LT_1MS: usize = 6
+pub const MET_FSYNC_LT_5MS: usize = 7
+pub const MET_FSYNC_LT_10MS: usize = 8
+pub const MET_FSYNC_LT_50MS: usize = 9
+pub const MET_FSYNC_LT_100MS: usize = 10
+pub const MET_FSYNC_GE_100MS: usize = 11
+pub const MET_OLC_RETRIES: usize = 12
+pub const MET_RAFT_TERM: usize = 13
+pub const MET_RAFT_COMMIT_INDEX: usize = 14
+pub const MET_MVCC_ACTIVE_TX: usize = 15
+pub const MET_MVCC_COMMITS: usize = 16
+pub const MET_MVCC_CONFLICTS: usize = 17
+pub const MET_MVCC_GC_RECLAIMED: usize = 18
+pub const MET_SQL_QUERIES: usize = 19
+pub const MET_JIT_COMPILES: usize = 20
+pub const MET_JIT_COMPILE_NS: usize = 21
+pub const MET_PGWIRE_CONNECTIONS: usize = 22
+pub const MET_INDEX_LOOKUPS: usize = 23
+pub const MET_COUNT: usize = 24
+
+const METRICS_MAGIC: u64 = 0x50494C4C4D455431
+
+struct DbMetricsInner {
+    magic: u64,
+    slots: *mut CachePaddedAtomicU64,
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct DbMetricsHandle {
+    priv addr: usize,
+}
+
+pub struct DbMetrics {
+    priv inner: *mut DbMetricsInner,
+}
+
+pub pea fn metrics_handle_none() -> DbMetricsHandle {
+    return DbMetricsHandle { addr: 0 }
+}
+
+pub pea fn metrics_handle_valid(h: DbMetricsHandle) -> bool {
+    return h.addr != 0
+}
+
+pub fn metrics_new() -> DbMetrics {
+    unsafe {
+        let isz = @size_of(DbMetricsInner)
+        let inner = pill_alloc_zeroed(usize(isz), 8) as *mut DbMetricsInner
+        if (inner as usize) == 0 {
+            os_panic("panic: DbMetrics OOM (inner)\n")
+        }
+        let ssz = @size_of(CachePaddedAtomicU64)
+        let slots = pill_alloc_zeroed(MET_COUNT * usize(ssz), 64) as *mut CachePaddedAtomicU64
+        if (slots as usize) == 0 {
+            pill_alloc_free(inner as *mut u8, usize(isz), 8)
+            os_panic("panic: DbMetrics OOM (slots)\n")
+        }
+        inner[0].magic = METRICS_MAGIC
+        inner[0].slots = slots
+        return DbMetrics { inner: inner }
+    }
+}
+
+impl DbMetrics {
+    pub fn handle(self) -> DbMetricsHandle {
+        return DbMetricsHandle { addr: self.inner as usize }
+    }
+}
+
+impl Drop for DbMetrics {
+    fn drop(sink self) {
+        if (self.inner as usize) == 0 { return }
+        unsafe {
+            let p = self.inner
+            if p[0].magic == METRICS_MAGIC {
+                p[0].magic = 0
+                if (p[0].slots as usize) != 0 {
+                    let ssz = @size_of(CachePaddedAtomicU64)
+                    pill_alloc_free(p[0].slots as *mut u8, MET_COUNT * usize(ssz), 64)
+                }
+            }
+            let isz = @size_of(DbMetricsInner)
+            pill_alloc_free(p as *mut u8, usize(isz), 8)
+        }
+    }
+}
+
+pub pea fn metrics_add(h: DbMetricsHandle, idx: usize, delta: u64) {
+    if h.addr == 0 or idx >= MET_COUNT { return }
+    unsafe {
+        let p = h.addr as *mut DbMetricsInner
+        var sp = p[0].slots
+        let _old = sp[idx].fetch_add(delta, ORDER_RELAXED())
+    }
+}
+
+pub pea fn metrics_inc(h: DbMetricsHandle, idx: usize) {
+    metrics_add(h, idx, 1)
+}
+
+pub pea fn metrics_dec(h: DbMetricsHandle, idx: usize) {
+    if h.addr == 0 or idx >= MET_COUNT { return }
+    unsafe {
+        let p = h.addr as *mut DbMetricsInner
+        var sp = p[0].slots
+        let _old = atomic_i64_ptr_fetch_add(sp[idx].as_mut_ptr(), -1, ORDER_RELAXED())
+    }
+}
+
+pub pea fn metrics_set(h: DbMetricsHandle, idx: usize, val: u64) {
+    if h.addr == 0 or idx >= MET_COUNT { return }
+    unsafe {
+        let p = h.addr as *mut DbMetricsInner
+        var sp = p[0].slots
+        sp[idx].store(val, ORDER_RELAXED())
+    }
+}
+
+pub pea fn metrics_get(h: DbMetricsHandle, idx: usize) -> u64 {
+    if h.addr == 0 or idx >= MET_COUNT { return 0 }
+    unsafe {
+        let p = h.addr as *mut DbMetricsInner
+        var sp = p[0].slots
+        return sp[idx].load(ORDER_RELAXED())
+    }
+}
+
+pub pea fn metrics_record_fsync_ns(h: DbMetricsHandle, ns: u64) {
+    if h.addr == 0 { return }
+    metrics_inc(h, MET_FSYNC_COUNT)
+    if ns < 100000 {
+        metrics_inc(h, MET_FSYNC_LT_100US)
+    } else if ns < 500000 {
+        metrics_inc(h, MET_FSYNC_LT_500US)
+    } else if ns < 1000000 {
+        metrics_inc(h, MET_FSYNC_LT_1MS)
+    } else if ns < 5000000 {
+        metrics_inc(h, MET_FSYNC_LT_5MS)
+    } else if ns < 10000000 {
+        metrics_inc(h, MET_FSYNC_LT_10MS)
+    } else if ns < 50000000 {
+        metrics_inc(h, MET_FSYNC_LT_50MS)
+    } else if ns < 100000000 {
+        metrics_inc(h, MET_FSYNC_LT_100MS)
+    } else {
+        metrics_inc(h, MET_FSYNC_GE_100MS)
+    }
+}
+
+pub pea fn metrics_row_count() -> usize {
+    return MET_COUNT
+}
+
+pub pea fn metrics_name(idx: usize) -> [u8] {
+    if idx == 0 { return "pool_hits" }
+    if idx == 1 { return "pool_misses" }
+    if idx == 2 { return "wal_bytes_flushed" }
+    if idx == 3 { return "fsync_count" }
+    if idx == 4 { return "fsync_lt_100us" }
+    if idx == 5 { return "fsync_lt_500us" }
+    if idx == 6 { return "fsync_lt_1ms" }
+    if idx == 7 { return "fsync_lt_5ms" }
+    if idx == 8 { return "fsync_lt_10ms" }
+    if idx == 9 { return "fsync_lt_50ms" }
+    if idx == 10 { return "fsync_lt_100ms" }
+    if idx == 11 { return "fsync_ge_100ms" }
+    if idx == 12 { return "olc_retries" }
+    if idx == 13 { return "raft_term" }
+    if idx == 14 { return "raft_commit_index" }
+    if idx == 15 { return "mvcc_active_tx" }
+    if idx == 16 { return "mvcc_commits" }
+    if idx == 17 { return "mvcc_conflicts" }
+    if idx == 18 { return "mvcc_gc_reclaimed" }
+    if idx == 19 { return "sql_queries" }
+    if idx == 20 { return "jit_compiles" }
+    if idx == 21 { return "jit_compile_ns" }
+    if idx == 22 { return "pgwire_connections" }
+    if idx == 23 { return "index_lookups" }
+    return "unknown"
+}

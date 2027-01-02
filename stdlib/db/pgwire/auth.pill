@@ -1,0 +1,387 @@
+// stdlib/db/pgwire/auth.pill — RFC 2104 HMAC-SHA-256, RFC 2898 PBKDF2-HMAC-SHA-256,
+// and RFC 5802/7677 SCRAM-SHA-256 server authentication for PostgreSQL v3.0 wire protocol.
+
+import std.core.alloc { * }
+import std.core.os { os_random_bytes, os_random_u64 }
+import std.crypto.ct { ct_zero, ct_eq }
+import std.crypto.sha256 { sha256_digest_noalloc }
+import std.base64 { base64_encode, base64_decode }
+
+pub const SCRAM_ITERATIONS: u32 = 4096
+
+fn bytes_eq_ct(a: *u8, b: *u8, n: usize) -> bool {
+    return ct_eq(a, b, n)
+}
+
+fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn zero_mem(p: *mut u8, n: usize) {
+    ct_zero(p, n)
+}
+
+pub fn hmac_sha256(key: [u8], msg: [u8], out32: *mut u8) {
+    var work: [u8; 320] = [0; 320]
+    var kblock: [u8; 64] = [0; 64]
+    unsafe {
+        if key.len > 64 {
+            sha256_digest_noalloc(key, (&work[0]) as *mut u8, (&kblock[0]) as *mut u8)
+        } else {
+            var i: usize = 0
+            while i < key.len { kblock[i] = key[i]; i += 1 }
+        }
+        let inner_len = 64 + msg.len
+        let ibuf = pill_alloc_zeroed(inner_len, 1)
+        if (ibuf as usize) == 0 { return }
+        var i: usize = 0
+        while i < 64 { ibuf[i] = kblock[i] ^ 0x36; i += 1 }
+        i = 0
+        while i < msg.len { ibuf[64 + i] = msg[i]; i += 1 }
+        var ihash: [u8; 32] = [0; 32]
+        sha256_digest_noalloc(make_slice(ibuf as *u8, inner_len), (&work[0]) as *mut u8, (&ihash[0]) as *mut u8)
+        zero_mem(ibuf, inner_len)
+        pill_alloc_free(ibuf, inner_len, 1)
+
+        var obuf: [u8; 96] = [0; 96]
+        i = 0
+        while i < 64 { obuf[i] = kblock[i] ^ 0x5C; i += 1 }
+        i = 0
+        while i < 32 { obuf[64 + i] = ihash[i]; i += 1 }
+        sha256_digest_noalloc(make_slice((&obuf[0]) as *u8, 96), (&work[0]) as *mut u8, out32)
+        zero_mem((&kblock[0]) as *mut u8, 64)
+        zero_mem((&ihash[0]) as *mut u8, 32)
+        zero_mem((&obuf[0]) as *mut u8, 96)
+        zero_mem((&work[0]) as *mut u8, 320)
+    }
+}
+
+pub fn pbkdf2_hmac_sha256(password: [u8], salt: [u8], iters: u32, out32: *mut u8) {
+    // Single 32-byte block (INT_32_BE(1)) suffices for SCRAM-SHA-256.
+    unsafe {
+        let s1_len = salt.len + 4
+        let s1 = pill_alloc_zeroed(s1_len, 1)
+        if (s1 as usize) == 0 { return }
+        var i: usize = 0
+        while i < salt.len { s1[i] = salt[i]; i += 1 }
+        s1[salt.len] = 0
+        s1[salt.len + 1] = 0
+        s1[salt.len + 2] = 0
+        s1[salt.len + 3] = 1
+
+        var u: [u8; 32] = [0; 32]
+        var next_u: [u8; 32] = [0; 32]
+        hmac_sha256(password, make_slice(s1 as *u8, s1_len), (&u[0]) as *mut u8)
+        zero_mem(s1, s1_len)
+        pill_alloc_free(s1, s1_len, 1)
+
+        var k: usize = 0
+        while k < 32 { out32[k] = u[k]; k += 1 }
+
+        var it: u32 = 1
+        while it < iters {
+            hmac_sha256(password, make_slice((&u[0]) as *u8, 32), (&next_u[0]) as *mut u8)
+            k = 0
+            while k < 32 {
+                u[k] = next_u[k]
+                out32[k] = out32[k] ^ next_u[k]
+                k += 1
+            }
+            it += 1
+        }
+        zero_mem((&u[0]) as *mut u8, 32)
+        zero_mem((&next_u[0]) as *mut u8, 32)
+    }
+}
+
+fn fill_random(buf: *mut u8, n: usize) {
+    if os_random_bytes(buf, n) { return }
+    var i: usize = 0
+    unsafe {
+        while i < n {
+            let r = os_random_u64()
+            var j: usize = 0
+            while j < 8 and i + j < n {
+                buf[i + j] = u8((r >> u64(j * 8)) & 0xFF)
+                j += 1
+            }
+            i += 8
+        }
+    }
+}
+
+fn find_byte(s: [u8], b: u8, start: usize) -> i32 {
+    var i = start
+    while i < s.len {
+        if s[i] == b { return i32(i) }
+        i += 1
+    }
+    return -1
+}
+
+fn extract_attr(msg: [u8], key: u8, out_start: inout usize, out_len: inout usize) -> bool {
+    var pos: usize = 0
+    while pos + 2 <= msg.len {
+        let k = msg[pos]
+        let eq = msg[pos + 1]
+        var end = find_byte(msg, b',', pos)
+        var next_pos = msg.len
+        if end >= 0 {
+            next_pos = usize(end) + 1
+        } else {
+            end = i32(msg.len)
+        }
+        if k == key and eq == b'=' {
+            out_start = pos + 2
+            out_len = usize(end) - (pos + 2)
+            return true
+        }
+        pos = next_pos
+    }
+    return false
+}
+
+fn push_slice(dst: *mut u8, pos: inout usize, cap: usize, s: [u8]) -> bool {
+    if pos + s.len > cap { return false }
+    unsafe {
+        var i: usize = 0
+        while i < s.len { dst[pos + i] = s[i]; i += 1 }
+    }
+    pos += s.len
+    return true
+}
+
+fn push_u32_dec(dst: *mut u8, pos: inout usize, cap: usize, v_in: u32) -> bool {
+    var tmp: [u8; 16] = [0; 16]
+    var tl: usize = 0
+    var v = v_in
+    if v == 0 {
+        tmp[0] = b'0'
+        tl = 1
+    } else {
+        while v > 0 {
+            tmp[tl] = b'0' + u8(v % 10)
+            v = v / 10
+            tl += 1
+        }
+    }
+    if pos + tl > cap { return false }
+    unsafe {
+        while tl > 0 {
+            tl -= 1
+            dst[pos] = tmp[tl]
+            pos += 1
+        }
+    }
+    return true
+}
+
+pub struct ScramServerState {
+    pub ok: bool,
+    pub stored_key: [u8; 32],
+    pub server_key: [u8; 32],
+    pub expected_gs2_b64: [u8; 8],
+    pub expected_gs2_len: usize,
+    pub server_nonce: [u8; 192],
+    pub server_nonce_len: usize,
+    pub client_first_bare: [u8; 256],
+    pub client_first_bare_len: usize,
+    pub server_first: [u8; 320],
+    pub server_first_len: usize,
+}
+
+pub fn scram_server_init(
+    password: [u8],
+    client_first: [u8],
+) -> ScramServerState {
+    var st = ScramServerState {
+        ok: false,
+        stored_key: [0; 32],
+        server_key: [0; 32],
+        expected_gs2_b64: [0; 8],
+        expected_gs2_len: 0,
+        server_nonce: [0; 192],
+        server_nonce_len: 0,
+        client_first_bare: [0; 256],
+        client_first_bare_len: 0,
+        server_first: [0; 320],
+        server_first_len: 0,
+    }
+    if client_first.len < 6 { return st }
+    // GS2 header: "n,," (no channel binding) or "y,," (client supports cb, server doesn't)
+    let c0 = client_first[0]
+    let c1 = client_first[1]
+    let c2 = client_first[2]
+    if c1 != b',' or c2 != b',' { return st }
+    if c0 == b'n' {
+        // base64("n,,") = "biws"
+        st.expected_gs2_b64[0] = b'b'; st.expected_gs2_b64[1] = b'i'; st.expected_gs2_b64[2] = b'w'; st.expected_gs2_b64[3] = b's'
+        st.expected_gs2_len = 4
+    } else if c0 == b'y' {
+        // base64("y,,") = "eSws"
+        st.expected_gs2_b64[0] = b'e'; st.expected_gs2_b64[1] = b'S'; st.expected_gs2_b64[2] = b'w'; st.expected_gs2_b64[3] = b's'
+        st.expected_gs2_len = 4
+    } else {
+        return st
+    }
+
+    let bare = unsafe { make_slice(((client_first.ptr as usize) + 3) as *u8, client_first.len - 3) }
+    if bare.len > 256 { return st }
+    var bi: usize = 0
+    while bi < bare.len { st.client_first_bare[bi] = bare[bi]; bi += 1 }
+    st.client_first_bare_len = bare.len
+
+    var cn_start: usize = 0
+    var cn_len: usize = 0
+    if not extract_attr(bare, b'r', inout cn_start, inout cn_len) or cn_len == 0 or cn_len > 140 {
+        return st
+    }
+    let client_nonce = unsafe { make_slice(((bare.ptr as usize) + cn_start) as *u8, cn_len) }
+
+    var rbytes: [u8; 18] = [0; 18]
+    fill_random((&rbytes[0]) as *mut u8, 18)
+    let sn_part = base64_encode(unsafe { make_slice((&rbytes[0]) as *u8, 18) })
+    let sn_sl = sn_part.as_bytes()
+    var npos: usize = 0
+    if not push_slice((&st.server_nonce[0]) as *mut u8, inout npos, 192, client_nonce) { return st }
+    if not push_slice((&st.server_nonce[0]) as *mut u8, inout npos, 192, sn_sl) { return st }
+    st.server_nonce_len = npos
+
+    var salt: [u8; 16] = [0; 16]
+    fill_random((&salt[0]) as *mut u8, 16)
+    let salt_b64 = base64_encode(unsafe { make_slice((&salt[0]) as *u8, 16) })
+
+    // Derive SaltedPassword, ClientKey, StoredKey, ServerKey
+    var salted: [u8; 32] = [0; 32]
+    var client_key: [u8; 32] = [0; 32]
+    var work: [u8; 320] = [0; 320]
+    unsafe {
+        pbkdf2_hmac_sha256(password, make_slice((&salt[0]) as *u8, 16), SCRAM_ITERATIONS, (&salted[0]) as *mut u8)
+        hmac_sha256(make_slice((&salted[0]) as *u8, 32), "Client Key", (&client_key[0]) as *mut u8)
+        sha256_digest_noalloc(make_slice((&client_key[0]) as *u8, 32), (&work[0]) as *mut u8, (&st.stored_key[0]) as *mut u8)
+        hmac_sha256(make_slice((&salted[0]) as *u8, 32), "Server Key", (&st.server_key[0]) as *mut u8)
+        zero_mem((&salted[0]) as *mut u8, 32)
+        zero_mem((&client_key[0]) as *mut u8, 32)
+        zero_mem((&work[0]) as *mut u8, 320)
+    }
+
+    var sfpos: usize = 0
+    if not push_slice((&st.server_first[0]) as *mut u8, inout sfpos, 320, "r=") { return st }
+    if not push_slice((&st.server_first[0]) as *mut u8, inout sfpos, 320, unsafe { make_slice((&st.server_nonce[0]) as *u8, st.server_nonce_len) }) { return st }
+    if not push_slice((&st.server_first[0]) as *mut u8, inout sfpos, 320, ",s=") { return st }
+    if not push_slice((&st.server_first[0]) as *mut u8, inout sfpos, 320, salt_b64.as_bytes()) { return st }
+    if not push_slice((&st.server_first[0]) as *mut u8, inout sfpos, 320, ",i=") { return st }
+    if not push_u32_dec((&st.server_first[0]) as *mut u8, inout sfpos, 320, SCRAM_ITERATIONS) { return st }
+    st.server_first_len = sfpos
+    st.ok = true
+    return st
+}
+
+pub fn scram_server_verify(
+    st: let ScramServerState,
+    client_final: [u8],
+    out_server_final: inout [u8; 64],
+    out_server_final_len: inout usize,
+) -> bool {
+    if not st.ok or client_final.len < 10 { return false }
+
+    var cs: usize = 0; var cl: usize = 0
+    if not extract_attr(client_final, b'c', inout cs, inout cl) { return false }
+    let c_val = unsafe { make_slice(((client_final.ptr as usize) + cs) as *u8, cl) }
+    let exp_c = unsafe { make_slice((&st.expected_gs2_b64[0]) as *u8, st.expected_gs2_len) }
+    if not bytes_eq_slice(c_val, exp_c) { return false }
+
+    var rs: usize = 0; var rl: usize = 0
+    if not extract_attr(client_final, b'r', inout rs, inout rl) { return false }
+    let r_val = unsafe { make_slice(((client_final.ptr as usize) + rs) as *u8, rl) }
+    let exp_r = unsafe { make_slice((&st.server_nonce[0]) as *u8, st.server_nonce_len) }
+    if not bytes_eq_slice(r_val, exp_r) { return false }
+
+    var ps: usize = 0; var pl: usize = 0
+    if not extract_attr(client_final, b'p', inout ps, inout pl) or ps < 3 { return false }
+    // client-final-message-without-proof ends right before ",p="
+    let without_proof_len = ps - 3
+    if client_final[without_proof_len] != b',' { return false }
+    let cf_noproof = unsafe { make_slice(client_final.ptr, without_proof_len) }
+    let proof_b64 = unsafe { make_slice(((client_final.ptr as usize) + ps) as *u8, pl) }
+
+    var proof_bytes: [u8; 32] = [0; 32]
+    let dec_ok = match base64_decode(proof_b64) {
+        Ok(v) => {
+            if v.len != 32 {
+                false
+            } else {
+                var i: usize = 0
+                let sl = v.as_slice()
+                while i < 32 { proof_bytes[i] = sl[i]; i += 1 }
+                true
+            }
+        }
+        Err(_) => false,
+    }
+    if not dec_ok { return false }
+
+    // AuthMessage = client_first_bare + "," + server_first + "," + client_final_without_proof
+    let auth_cap = st.client_first_bare_len + 1 + st.server_first_len + 1 + cf_noproof.len
+    let auth_buf = unsafe { pill_alloc_zeroed(auth_cap, 1) }
+    if (auth_buf as usize) == 0 { return false }
+    var ap: usize = 0
+    let _p1 = push_slice(auth_buf, inout ap, auth_cap, unsafe { make_slice((&st.client_first_bare[0]) as *u8, st.client_first_bare_len) })
+    let _p2 = push_slice(auth_buf, inout ap, auth_cap, ",")
+    let _p3 = push_slice(auth_buf, inout ap, auth_cap, unsafe { make_slice((&st.server_first[0]) as *u8, st.server_first_len) })
+    let _p4 = push_slice(auth_buf, inout ap, auth_cap, ",")
+    let _p5 = push_slice(auth_buf, inout ap, auth_cap, cf_noproof)
+    let auth_msg = unsafe { make_slice(auth_buf as *u8, ap) }
+
+    var client_sig: [u8; 32] = [0; 32]
+    var rec_ck: [u8; 32] = [0; 32]
+    var rec_sk: [u8; 32] = [0; 32]
+    var work: [u8; 320] = [0; 320]
+    var srv_sig: [u8; 32] = [0; 32]
+    unsafe {
+        hmac_sha256(make_slice((&st.stored_key[0]) as *u8, 32), auth_msg, (&client_sig[0]) as *mut u8)
+        var i: usize = 0
+        while i < 32 { rec_ck[i] = proof_bytes[i] ^ client_sig[i]; i += 1 }
+        sha256_digest_noalloc(make_slice((&rec_ck[0]) as *u8, 32), (&work[0]) as *mut u8, (&rec_sk[0]) as *mut u8)
+        let matched = bytes_eq_ct((&rec_sk[0]) as *u8, (&st.stored_key[0]) as *u8, 32)
+        if matched {
+            hmac_sha256(make_slice((&st.server_key[0]) as *u8, 32), auth_msg, (&srv_sig[0]) as *mut u8)
+        }
+        zero_mem((&client_sig[0]) as *mut u8, 32)
+        zero_mem((&rec_ck[0]) as *mut u8, 32)
+        zero_mem((&rec_sk[0]) as *mut u8, 32)
+        zero_mem((&proof_bytes[0]) as *mut u8, 32)
+        zero_mem((&work[0]) as *mut u8, 320)
+        zero_mem(auth_buf, auth_cap)
+        pill_alloc_free(auth_buf, auth_cap, 1)
+        if not matched { return false }
+    }
+
+    let sig_b64 = base64_encode(unsafe { make_slice((&srv_sig[0]) as *u8, 32) })
+    unsafe { zero_mem((&srv_sig[0]) as *mut u8, 32) }
+    var sp: usize = 0
+    if not push_slice((&out_server_final[0]) as *mut u8, inout sp, 64, "v=") { return false }
+    if not push_slice((&out_server_final[0]) as *mut u8, inout sp, 64, sig_b64.as_bytes()) { return false }
+    out_server_final_len = sp
+    return true
+}
+
+pub fn scram_state_scrub(st: inout ScramServerState) {
+    ct_zero((&st.stored_key[0]) as *mut u8, 32)
+    ct_zero((&st.server_key[0]) as *mut u8, 32)
+    ct_zero((&st.expected_gs2_b64[0]) as *mut u8, 8)
+    ct_zero((&st.server_nonce[0]) as *mut u8, 192)
+    ct_zero((&st.client_first_bare[0]) as *mut u8, 256)
+    ct_zero((&st.server_first[0]) as *mut u8, 320)
+    st.expected_gs2_len = 0
+    st.server_nonce_len = 0
+    st.client_first_bare_len = 0
+    st.server_first_len = 0
+    st.ok = false
+}

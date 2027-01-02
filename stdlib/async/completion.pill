@@ -1,0 +1,21 @@
+// stdlib/async/completion.pill — Bridge draining AsyncBlockDevice completions into AsyncScope tasks
+
+import std.async.runtime { AsyncScope, async_complete }
+import std.io.block { IoError }
+import std.io.async_block { IoCompletion, io_completion_zero, AsyncBlockDevice }
+
+pub fn async_poll_into_scope(dev: u64, scope: inout AsyncScope, min_complete: u64) -> u64 / AsyncBlockDevice {
+    var comps: [IoCompletion; 64] = [io_completion_zero(); 64]
+    let n = AsyncBlockDevice.flush_and_poll(dev, inout comps, min_complete)
+    var i: u64 = 0
+    while i < n {
+        let c = comps[usize(i)]
+        var res: i64 = i64(c.bytes)
+        if c.err != IoError.Ok {
+            res = -1
+        }
+        async_complete(inout scope, i32(c.req_id), res)
+        i += 1
+    }
+    return n
+}

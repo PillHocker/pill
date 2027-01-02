@@ -1,0 +1,443 @@
+// stdlib/ds/swisstable.pill — SIMD 16-byte group-probed SwissTable (u64 -> u64)
+// Uses 128-bit VEX vpcmpeqb + vpmovmskb + tzcnt + prefetch_t0 and 7/8 max load factor.
+
+import std.core.alloc { * }
+import std.core.math { tzcnt, prefetch_t0 }
+import std.core.os { os_panic }
+
+const CTRL_EMPTY: u8 = 0x80
+const CTRL_DELETED: u8 = 0xFE
+const SWISS_GROUP_WIDTH: u64 = 16
+const MAX_SWISS_CAP: u64 = 0x08000000 // 128M entries
+
+pub struct SwissTable {
+    priv ctrl: *mut u8,
+    priv keys: *mut u64,
+    priv vals: *mut u64,
+    priv cap: u64,
+    priv len: u64,
+    priv growth_left: u64,
+}
+
+pub pea fn swiss_hash_u64(key: u64) -> u64 {
+    var z = key + 0x9E3779B97F4A7C15
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    return z ^ (z >> 31)
+}
+
+pea fn swiss_set_ctrl(ctrl: *mut u8, cap: u64, idx: u64, tag: u8) {
+    // SAFETY: `ctrl` has `cap + 16` bytes mirroring indices `0..15` at `cap..cap+15`.
+    unsafe {
+        ctrl[usize(idx)] = tag
+        if idx < SWISS_GROUP_WIDTH {
+            ctrl[usize(cap + idx)] = tag
+        }
+    }
+}
+
+fn swiss_fill_empty(ctrl: *mut u8, cap: u64) {
+    let total = usize(cap + SWISS_GROUP_WIDTH)
+    // SAFETY: fills `cap + 16` bytes with 0x80 (`CTRL_EMPTY`).
+    unsafe {
+        let qp = ctrl as *mut u64
+        let words = total >> 3
+        var i: usize = 0
+        while i < words {
+            qp[i] = 0x8080808080808080
+            i += 1
+        }
+        var b = words << 3
+        while b < total {
+            ctrl[b] = CTRL_EMPTY
+            b += 1
+        }
+    }
+}
+
+fn swiss_growth_cap(cap: u64) -> u64 {
+    return cap - (cap >> 3) // 7/8 = 87.5% max load factor
+}
+
+pub fn swiss_init(cap: u64) -> SwissTable {
+    if cap > MAX_SWISS_CAP {
+        os_panic("panic: SwissTable capacity overflow\n")
+    }
+    var c: u64 = 16
+    while c < cap {
+        c = c << 1
+        if c > MAX_SWISS_CAP {
+            os_panic("panic: SwissTable capacity overflow\n")
+        }
+    }
+    unsafe {
+        let ctrl = pill_alloc_zeroed(usize(c + SWISS_GROUP_WIDTH), 16)
+        if (ctrl as usize) == 0 {
+            os_panic("panic: SwissTable out of memory (ctrl)\n")
+        }
+        let keys = pill_alloc_zeroed(usize(c * 8), 8) as *mut u64
+        if (keys as usize) == 0 {
+            pill_alloc_free(ctrl, usize(c + SWISS_GROUP_WIDTH), 16)
+            os_panic("panic: SwissTable out of memory (keys)\n")
+        }
+        let vals = pill_alloc_zeroed(usize(c * 8), 8) as *mut u64
+        if (vals as usize) == 0 {
+            pill_alloc_free(keys as *mut u8, usize(c * 8), 8)
+            pill_alloc_free(ctrl, usize(c + SWISS_GROUP_WIDTH), 16)
+            os_panic("panic: SwissTable out of memory (vals)\n")
+        }
+        swiss_fill_empty(ctrl, c)
+        return SwissTable {
+            ctrl: ctrl,
+            keys: keys,
+            vals: vals,
+            cap: c,
+            len: 0,
+            growth_left: swiss_growth_cap(c),
+        }
+    }
+}
+
+pub pea fn swiss_len(t: let SwissTable) -> u64 {
+    return t.len
+}
+
+pub pea fn swiss_empty() -> SwissTable {
+    return SwissTable {
+        ctrl: unsafe { 0 as *mut u8 },
+        keys: unsafe { 0 as *mut u64 },
+        vals: unsafe { 0 as *mut u64 },
+        cap: 0,
+        len: 0,
+        growth_left: 0,
+    }
+}
+
+pub pea fn swiss_cap(t: let SwissTable) -> u64 {
+    return t.cap
+}
+
+pub pea fn swiss_get_with_hash(t: let SwissTable, key: u64, hash: u64, out_val: inout u64) -> bool {
+    if t.cap == 0 or (t.ctrl as usize) == 0 {
+        return false
+    }
+    let h1 = hash >> 7
+    let h2 = u8(hash & 0x7F)
+    let mask = t.cap - 1
+    var pos = h1 & mask
+    var step: u64 = 0
+    // SAFETY: mirrored 16-byte tail allows safe unaligned 16-byte group reads at any `pos < t.cap`.
+    unsafe {
+        while true {
+            let ctrl_p = ((t.ctrl as usize) + usize(pos)) as *u8
+            let key_p = ((t.keys as usize) + usize(pos) * 8) as *u8
+            prefetch_t0(key_p)
+            var m = simd_match_byte16(ctrl_p, h2)
+            while m != 0 {
+                let bit = tzcnt(u64(m))
+                let idx = (pos + bit) & mask
+                if t.keys[usize(idx)] == key {
+                    out_val = t.vals[usize(idx)]
+                    return true
+                }
+                m = m & (m - 1)
+            }
+            if simd_match_byte16(ctrl_p, CTRL_EMPTY) != 0 {
+                return false
+            }
+            step += SWISS_GROUP_WIDTH
+            pos = (pos + step) & mask
+            if step >= t.cap {
+                return false
+            }
+        }
+    }
+    return false
+}
+
+pub pea fn swiss_get(t: let SwissTable, key: u64, out_val: inout u64) -> bool {
+    return swiss_get_with_hash(t, key, swiss_hash_u64(key), inout out_val)
+}
+
+fn swiss_insert_unchecked(t: inout SwissTable, key: u64, hash: u64, val: u64) {
+    let h1 = hash >> 7
+    let h2 = u8(hash & 0x7F)
+    let mask = t.cap - 1
+    var pos = h1 & mask
+    var step: u64 = 0
+    unsafe {
+        while true {
+            let ctrl_p = ((t.ctrl as usize) + usize(pos)) as *u8
+            let empty_m = simd_match_byte16(ctrl_p, CTRL_EMPTY)
+            if empty_m != 0 {
+                let bit = tzcnt(u64(empty_m))
+                let idx = (pos + bit) & mask
+                swiss_set_ctrl(t.ctrl, t.cap, idx, h2)
+                t.keys[usize(idx)] = key
+                t.vals[usize(idx)] = val
+                t.len += 1
+                t.growth_left -= 1
+                return
+            }
+            step += SWISS_GROUP_WIDTH
+            pos = (pos + step) & mask
+        }
+    }
+}
+
+fn swiss_rehash(t: inout SwissTable, new_cap: u64) {
+    if new_cap == 0 or new_cap > MAX_SWISS_CAP {
+        os_panic("panic: SwissTable capacity overflow\n")
+    }
+    let old_ctrl = t.ctrl
+    let old_keys = t.keys
+    let old_vals = t.vals
+    let old_cap = t.cap
+    var nt = swiss_init(new_cap)
+    unsafe {
+        var i: u64 = 0
+        while i < old_cap {
+            if (old_ctrl[usize(i)] & 0x80) == 0 {
+                let k = old_keys[usize(i)]
+                let v = old_vals[usize(i)]
+                swiss_insert_unchecked(inout nt, k, swiss_hash_u64(k), v)
+            }
+            i += 1
+        }
+        if old_cap > 0 {
+            pill_alloc_free(old_ctrl, usize(old_cap + SWISS_GROUP_WIDTH), 16)
+            pill_alloc_free(old_keys as *mut u8, usize(old_cap * 8), 8)
+            pill_alloc_free(old_vals as *mut u8, usize(old_cap * 8), 8)
+        }
+    }
+    t.ctrl = nt.ctrl
+    t.keys = nt.keys
+    t.vals = nt.vals
+    t.cap = nt.cap
+    t.len = nt.len
+    t.growth_left = nt.growth_left
+    // Disarm temporary `nt` so its Drop does not free the buffers moved into `t`.
+    nt.ctrl = unsafe { 0 as *mut u8 }
+    nt.keys = unsafe { 0 as *mut u64 }
+    nt.vals = unsafe { 0 as *mut u64 }
+    nt.cap = 0
+    nt.len = 0
+    nt.growth_left = 0
+}
+
+// Returns true if inserted as a new key, false if updated existing key or no slot available.
+// Does NOT silently rehash with a different hash function so caller-supplied hashes stay consistent.
+pub fn swiss_put_with_hash(t: inout SwissTable, key: u64, hash: u64, val: u64) -> bool {
+    if t.cap == 0 or (t.ctrl as usize) == 0 {
+        return false
+    }
+    let h1 = hash >> 7
+    let h2 = u8(hash & 0x7F)
+    let mask = t.cap - 1
+    var pos = h1 & mask
+    var step: u64 = 0
+    var first_avail: i64 = -1
+    var first_was_empty = false
+    unsafe {
+        while true {
+            let ctrl_p = ((t.ctrl as usize) + usize(pos)) as *u8
+            var m = simd_match_byte16(ctrl_p, h2)
+            while m != 0 {
+                let bit = tzcnt(u64(m))
+                let idx = (pos + bit) & mask
+                if t.keys[usize(idx)] == key {
+                    t.vals[usize(idx)] = val
+                    return false
+                }
+                m = m & (m - 1)
+            }
+            if first_avail < 0 {
+                let avail_m = simd_match_highbit16(ctrl_p)
+                if avail_m != 0 {
+                    let bit = tzcnt(u64(avail_m))
+                    let idx = (pos + bit) & mask
+                    first_avail = i64(idx)
+                    first_was_empty = t.ctrl[usize(idx)] == CTRL_EMPTY
+                }
+            }
+            if simd_match_byte16(ctrl_p, CTRL_EMPTY) != 0 {
+                if first_avail >= 0 {
+                    let target = u64(first_avail)
+                    if first_was_empty and t.growth_left == 0 {
+                        return false
+                    }
+                    swiss_set_ctrl(t.ctrl, t.cap, target, h2)
+                    t.keys[usize(target)] = key
+                    t.vals[usize(target)] = val
+                    t.len += 1
+                    if first_was_empty {
+                        t.growth_left -= 1
+                    }
+                    return true
+                }
+                return false
+            }
+            step += SWISS_GROUP_WIDTH
+            pos = (pos + step) & mask
+            if step >= t.cap {
+                if first_avail >= 0 and not first_was_empty {
+                    let target = u64(first_avail)
+                    swiss_set_ctrl(t.ctrl, t.cap, target, h2)
+                    t.keys[usize(target)] = key
+                    t.vals[usize(target)] = val
+                    t.len += 1
+                    return true
+                }
+                return false
+            }
+        }
+    }
+    return false
+}
+
+// Returns true if inserted as a new key, false if updated an existing key.
+pub fn swiss_put(t: inout SwissTable, key: u64, val: u64) -> bool {
+    if t.cap == 0 or (t.ctrl as usize) == 0 {
+        return false
+    }
+    let hash = swiss_hash_u64(key)
+    let h1 = hash >> 7
+    let h2 = u8(hash & 0x7F)
+    var mask = t.cap - 1
+    var pos = h1 & mask
+    var step: u64 = 0
+    var first_avail: i64 = -1
+    var first_was_empty = false
+    unsafe {
+        while true {
+            let ctrl_p = ((t.ctrl as usize) + usize(pos)) as *u8
+            var m = simd_match_byte16(ctrl_p, h2)
+            while m != 0 {
+                let bit = tzcnt(u64(m))
+                let idx = (pos + bit) & mask
+                if t.keys[usize(idx)] == key {
+                    t.vals[usize(idx)] = val
+                    return false
+                }
+                m = m & (m - 1)
+            }
+            if first_avail < 0 {
+                let avail_m = simd_match_highbit16(ctrl_p)
+                if avail_m != 0 {
+                    let bit = tzcnt(u64(avail_m))
+                    let idx = (pos + bit) & mask
+                    first_avail = i64(idx)
+                    first_was_empty = t.ctrl[usize(idx)] == CTRL_EMPTY
+                }
+            }
+            if simd_match_byte16(ctrl_p, CTRL_EMPTY) != 0 {
+                if first_avail >= 0 and not first_was_empty {
+                    let target = u64(first_avail)
+                    swiss_set_ctrl(t.ctrl, t.cap, target, h2)
+                    t.keys[usize(target)] = key
+                    t.vals[usize(target)] = val
+                    t.len += 1
+                    return true
+                }
+                if t.growth_left == 0 {
+                    let cur_cap = t.cap
+                    if t.len * 8 < cur_cap * 7 {
+                        // Tombstone-dominated: rehash in-place to clear tombstones without growing.
+                        swiss_rehash(inout t, cur_cap)
+                    } else {
+                        swiss_rehash(inout t, cur_cap << 1)
+                    }
+                    swiss_insert_unchecked(inout t, key, hash, val)
+                    return true
+                }
+                let target = u64(first_avail)
+                swiss_set_ctrl(t.ctrl, t.cap, target, h2)
+                t.keys[usize(target)] = key
+                t.vals[usize(target)] = val
+                t.len += 1
+                t.growth_left -= 1
+                return true
+            }
+            step += SWISS_GROUP_WIDTH
+            pos = (pos + step) & mask
+            if step >= t.cap {
+                if first_avail >= 0 and not first_was_empty {
+                    let target = u64(first_avail)
+                    swiss_set_ctrl(t.ctrl, t.cap, target, h2)
+                    t.keys[usize(target)] = key
+                    t.vals[usize(target)] = val
+                    t.len += 1
+                    return true
+                }
+                let cur_cap = t.cap
+                if t.len * 8 < cur_cap * 7 {
+                    swiss_rehash(inout t, cur_cap)
+                } else {
+                    swiss_rehash(inout t, cur_cap << 1)
+                }
+                swiss_insert_unchecked(inout t, key, hash, val)
+                return true
+            }
+        }
+    }
+    return false
+}
+
+pub fn swiss_delete_with_hash(t: inout SwissTable, key: u64, hash: u64) -> bool {
+    if t.cap == 0 or (t.ctrl as usize) == 0 {
+        return false
+    }
+    let h1 = hash >> 7
+    let h2 = u8(hash & 0x7F)
+    let mask = t.cap - 1
+    var pos = h1 & mask
+    var step: u64 = 0
+    unsafe {
+        while true {
+            let ctrl_p = ((t.ctrl as usize) + usize(pos)) as *u8
+            var m = simd_match_byte16(ctrl_p, h2)
+            while m != 0 {
+                let bit = tzcnt(u64(m))
+                let idx = (pos + bit) & mask
+                if t.keys[usize(idx)] == key {
+                    swiss_set_ctrl(t.ctrl, t.cap, idx, CTRL_DELETED)
+                    t.len -= 1
+                    return true
+                }
+                m = m & (m - 1)
+            }
+            if simd_match_byte16(ctrl_p, CTRL_EMPTY) != 0 {
+                return false
+            }
+            step += SWISS_GROUP_WIDTH
+            pos = (pos + step) & mask
+            if step >= t.cap {
+                return false
+            }
+        }
+    }
+    return false
+}
+
+pub fn swiss_delete(t: inout SwissTable, key: u64) -> bool {
+    return swiss_delete_with_hash(inout t, key, swiss_hash_u64(key))
+}
+
+impl Drop for SwissTable {
+    fn drop(sink self) {
+        if self.cap > 0 {
+            // SAFETY: frees ctrl (cap + 16, align 16), keys, and vals once via `sink`.
+            unsafe {
+                if (self.ctrl as usize) != 0 {
+                    pill_alloc_free(self.ctrl, usize(self.cap + SWISS_GROUP_WIDTH), 16)
+                }
+                if (self.keys as usize) != 0 {
+                    pill_alloc_free(self.keys as *mut u8, usize(self.cap * 8), 8)
+                }
+                if (self.vals as usize) != 0 {
+                    pill_alloc_free(self.vals as *mut u8, usize(self.cap * 8), 8)
+                }
+            }
+        }
+    }
+}

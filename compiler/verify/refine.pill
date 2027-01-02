@@ -1,16 +1,116 @@
 // compiler/verify/refine.pill — Opt-in `@verify` static interval & safety verifier
-// Performs zero-dependency abstract interpretation over integer intervals [lo, hi]
+// Performs zero-dependency dominator-tree abstract interpretation over integer intervals [lo, hi]
 // on SSA MIR for functions annotated with `@verify` (decl.pad & 16384 != 0).
-// Proves division/modulo-by-zero freedom and shift-width bounds at compile time.
+// Proves division/modulo-by-zero freedom, shift-width bounds, and in-bounds array/slice access
+// (eliminating proven-safe MOP_BOUNDS_CHECK instructions and rejecting provable OOB accesses).
 
 
 import frontend.ast { * }
 import mir.ir { * }
+import mir.loops { * }
 import sema.types { * }
 import support.core { * }
 
+fn ref_unwrap_copy(m: let MirModule, def_i: *mut i32, nv: i32, v_in: i32) -> i32 {
+    unsafe {
+        var v = v_in
+        var steps: i32 = 0
+        while steps < 8 and v >= 0 and v < nv {
+            let d = def_i[usize(v)]
+            if d < 0 { break }
+            let ins = m.insts[usize(d)]
+            if ins.op != MOP_COPY() { break }
+            v = ins.a
+            steps += 1
+        }
+        return v
+    }
+}
+
+fn ref_tid_is_unsigned(tid: i32) -> bool {
+    return tid == TID_U8() or tid == TID_U16() or tid == TID_U32() or tid == TID_U64() or tid == TID_USIZE() or tid == TID_BOOL()
+}
+
+fn ref_tid_max_i64(tid: i32) -> i64 {
+    if tid == TID_BOOL() { return 1 }
+    if tid == TID_U8() { return 255 }
+    if tid == TID_I8() { return 127 }
+    if tid == TID_U16() { return 65535 }
+    if tid == TID_I16() { return 32767 }
+    if tid == TID_U32() { return 4294967295 }
+    if tid == TID_I32() { return 2147483647 }
+    return 0x7FFFFFFFFFFFFFFF
+}
+
+fn ref_tid_min_i64(tid: i32) -> i64 {
+    if tid == TID_I8() { return -128 }
+    if tid == TID_I16() { return -32768 }
+    if tid == TID_I32() { return -2147483648 }
+    if ref_tid_is_unsigned(tid) { return 0 }
+    return -0x7FFFFFFFFFFFFFFF - 1
+}
+
+fn ref_tighten_val(
+    v: i32,
+    nv: i32,
+    use_lo: bool,
+    new_lo: i64,
+    use_hi: bool,
+    new_hi: i64,
+    known: *mut u8,
+    lo: *mut i64,
+    hi: *mut i64,
+    log_id: inout IntPool,
+    log_k: inout IntPool,
+    log_lo: *mut i64,
+    log_hi: *mut i64,
+    log_len: inout usize,
+    log_cap: usize,
+) {
+    unsafe {
+        if v < 0 or v >= nv or log_len >= log_cap { return }
+        let uv = usize(v)
+        let ok0 = known[uv]
+        let lo0 = lo[uv]
+        let hi0 = hi[uv]
+        var k = ok0
+        var nl = lo0
+        var nh = hi0
+        if k == 0 {
+            if use_lo and use_hi {
+                k = 1
+                nl = new_lo
+                nh = new_hi
+            } else if use_lo {
+                k = 1
+                nl = new_lo
+                nh = 0x7FFFFFFFFFFFFFFF
+            } else if use_hi {
+                k = 1
+                nl = -0x7FFFFFFFFFFFFFFF - 1
+                nh = new_hi
+            }
+        } else {
+            if use_lo and new_lo > nl { nl = new_lo }
+            if use_hi and new_hi < nh { nh = new_hi }
+        }
+        if k != ok0 or nl != lo0 or nh != hi0 {
+            if nl <= nh {
+                intpool_push(inout log_id, v)
+                intpool_push(inout log_k, i32(ok0))
+                log_lo[log_len] = lo0
+                log_hi[log_len] = hi0
+                log_len += 1
+                known[uv] = k
+                lo[uv] = nl
+                hi[uv] = nh
+            }
+        }
+    }
+}
+
 pub fn mir_verify_refinements(
-    m: let MirModule,
+    m: inout MirModule,
     env: let TypeEnv,
     ar: let AstArena,
     src_path: [u8],
@@ -35,76 +135,466 @@ pub fn mir_verify_refinements(
 
             var nv = fe.next_val
             if nv < 1 { nv = 1 }
-            let known = mem_alloc(usize(nv))
-            let lo = mem_alloc(usize(nv) * 8) as *mut i64
-            let hi = mem_alloc(usize(nv) * 8) as *mut i64
-            var vi: i32 = 0
-            while vi < nv {
-                known[usize(vi)] = 0
-                lo[usize(vi)] = 0
-                hi[usize(vi)] = 0
+            let nb = fe.blocks_count
+            if nb <= 0 {
+                mi += 1
+                continue
+            }
+            let unv = usize(nv)
+            let def_i = mem_alloc(unv * 4) as *mut i32
+            let def_blk = mem_alloc(unv * 4) as *mut i32
+            let is_alloca = mem_alloc(unv)
+            let escaped = mem_alloc(unv)
+            let store_cnt = mem_alloc(unv * 4) as *mut i32
+            let single_val = mem_alloc(unv * 4) as *mut i32
+            let slot_nonneg = mem_alloc(unv)
+            let slot_has_store = mem_alloc(unv)
+            let slot_has_const = mem_alloc(unv)
+            let known = mem_alloc(unv)
+            let lo = mem_alloc(unv * 8) as *mut i64
+            let hi = mem_alloc(unv * 8) as *mut i64
+
+            var vi: usize = 0
+            while vi < unv {
+                def_i[vi] = -1
+                def_blk[vi] = -1
+                is_alloca[vi] = 0
+                escaped[vi] = 0
+                store_cnt[vi] = 0
+                single_val[vi] = -1
+                slot_nonneg[vi] = 0
+                slot_has_store[vi] = 0
+                slot_has_const[vi] = 0
+                known[vi] = 0
+                lo[vi] = 0
+                hi[vi] = 0
                 vi += 1
             }
 
+            // Pre-scan defs, allocas, escape flags, and monotonic non-neg loop counters
             var bi: i32 = 0
-            while bi < fe.blocks_count {
+            while bi < nb {
                 var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
                 while cur >= 0 {
-                    let ins = m.insts[usize(cur)]
+                    let cur_idx = cur
+                    let ins = m.insts[usize(cur_idx)]
                     cur = ins.pad
                     if ins.dead != 0 { continue }
                     let op = ins.op
-                    if op == MOP_CONST() and ins.dst >= 0 and ins.dst < nv {
-                        let v = i64(ins.int_val)
-                        known[usize(ins.dst)] = 1
-                        lo[usize(ins.dst)] = v
-                        hi[usize(ins.dst)] = v
-                    } else if (op == MOP_COPY() or op == MOP_CAST()) and ins.dst >= 0 and ins.dst < nv and ins.a >= 0 and ins.a < nv {
-                        if known[usize(ins.a)] != 0 {
-                            known[usize(ins.dst)] = 1
-                            lo[usize(ins.dst)] = lo[usize(ins.a)]
-                            hi[usize(ins.dst)] = hi[usize(ins.a)]
+                    if ins.dst >= 0 and ins.dst < nv {
+                        let ud = usize(ins.dst)
+                        def_i[ud] = cur_idx
+                        def_blk[ud] = bi
+                        if op == MOP_ALLOCA() {
+                            is_alloca[ud] = 1
                         }
-                    } else if op == MOP_ADD() and ins.dst >= 0 and ins.dst < nv and ins.a >= 0 and ins.a < nv and ins.b >= 0 and ins.b < nv {
-                        if known[usize(ins.a)] != 0 and known[usize(ins.b)] != 0 {
-                            known[usize(ins.dst)] = 1
-                            lo[usize(ins.dst)] = lo[usize(ins.a)] + lo[usize(ins.b)]
-                            hi[usize(ins.dst)] = hi[usize(ins.a)] + hi[usize(ins.b)]
+                    }
+                    if op == MOP_STORE() and ins.a >= 0 and ins.a < nv {
+                        store_cnt[usize(ins.a)] += 1
+                        if single_val[usize(ins.a)] < 0 and ins.b >= 0 and ins.b < nv {
+                            single_val[usize(ins.a)] = ins.b
                         }
-                    } else if op == MOP_SUB() and ins.dst >= 0 and ins.dst < nv and ins.a >= 0 and ins.a < nv and ins.b >= 0 and ins.b < nv {
-                        if known[usize(ins.a)] != 0 and known[usize(ins.b)] != 0 {
-                            known[usize(ins.dst)] = 1
-                            lo[usize(ins.dst)] = lo[usize(ins.a)] - hi[usize(ins.b)]
-                            hi[usize(ins.dst)] = hi[usize(ins.a)] - lo[usize(ins.b)]
+                        if ins.b >= 0 and ins.b < nv and is_alloca[usize(ins.b)] != 0 {
+                            escaped[usize(ins.b)] = 1
                         }
-                    } else if op == MOP_AND() and ins.dst >= 0 and ins.dst < nv and ins.b >= 0 and ins.b < nv {
-                        if known[usize(ins.b)] != 0 and lo[usize(ins.b)] >= 0 and lo[usize(ins.b)] == hi[usize(ins.b)] {
-                            known[usize(ins.dst)] = 1
-                            lo[usize(ins.dst)] = 0
-                            hi[usize(ins.dst)] = hi[usize(ins.b)]
+                    } else if op == MOP_CALL() or op == MOP_CALL_INDIRECT() {
+                        var ai: i32 = 0
+                        while ai < ins.b {
+                            let av = m.args.ptr[usize(ins.a + ai)]
+                            if av >= 0 and av < nv { escaped[usize(av)] = 1 }
+                            ai += 1
                         }
-                    } else if op == MOP_DIV() or op == MOP_MOD() {
-                        if ins.b >= 0 and ins.b < nv and known[usize(ins.b)] != 0 {
-                            if lo[usize(ins.b)] <= 0 and hi[usize(ins.b)] >= 0 {
-                                diag_error(inout diag, src_path, 1, 1, "@verify failed: provable division/modulo by zero")
-                                all_ok = false
-                            }
+                    } else if op != MOP_LOAD() and op != MOP_ALLOCA() {
+                        if ins.a >= 0 and ins.a < nv and is_alloca[usize(ins.a)] != 0 {
+                            escaped[usize(ins.a)] = 1
                         }
-                    } else if op == MOP_SHL() or op == MOP_SHR() {
-                        if ins.b >= 0 and ins.b < nv and known[usize(ins.b)] != 0 {
-                            if lo[usize(ins.b)] < 0 or hi[usize(ins.b)] >= 64 {
-                                diag_error(inout diag, src_path, 1, 1, "@verify failed: shift amount out of bounds [0, 63]")
-                                all_ok = false
-                            }
+                        if ins.b >= 0 and ins.b < nv and is_alloca[usize(ins.b)] != 0 {
+                            escaped[usize(ins.b)] = 1
                         }
                     }
                 }
                 bi += 1
             }
 
-            mem_free(known)
-            mem_free(lo as *mut u8)
+            vi = 0
+            while vi < unv {
+                if is_alloca[vi] != 0 and escaped[vi] == 0 {
+                    slot_nonneg[vi] = 1
+                }
+                vi += 1
+            }
+            bi = 0
+            while bi < nb {
+                var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+                while cur >= 0 {
+                    let ins = m.insts[usize(cur)]
+                    cur = ins.pad
+                    if ins.dead == 0 and ins.op == MOP_STORE() and ins.a >= 0 and ins.a < nv {
+                        let pa = ref_unwrap_copy(m, def_i, nv, ins.a)
+                        if pa >= 0 and pa < nv and is_alloca[usize(pa)] != 0 and escaped[usize(pa)] == 0 {
+                            let ua = usize(pa)
+                            slot_has_store[ua] = 1
+                            var ok_nn = false
+                            let sv = ref_unwrap_copy(m, def_i, nv, ins.b)
+                            if sv >= 0 and sv < nv and def_i[usize(sv)] >= 0 {
+                                let sd = m.insts[usize(def_i[usize(sv)])]
+                                if sd.op == MOP_CONST() and i64(sd.int_val) >= 0 and i64(sd.int_val) <= 0x7FFFFFFF {
+                                    slot_has_const[ua] = 1
+                                    ok_nn = true
+                                } else if sd.op == MOP_ADD() and (sd.ty_id == TID_I64() or sd.ty_id == TID_ISIZE() or sd.ty_id == TID_U64() or sd.ty_id == TID_USIZE() or sd.ty_id == TID_I32() or sd.ty_id == TID_U32()) {
+                                    let sa = ref_unwrap_copy(m, def_i, nv, sd.a)
+                                    let sb = ref_unwrap_copy(m, def_i, nv, sd.b)
+                                    if sa >= 0 and sa < nv and sb >= 0 and sb < nv and def_i[usize(sa)] >= 0 and def_i[usize(sb)] >= 0 {
+                                        let da = m.insts[usize(def_i[usize(sa)])]
+                                        let db = m.insts[usize(def_i[usize(sb)])]
+                                        if da.op == MOP_LOAD() and da.a == pa and db.op == MOP_CONST() and i64(db.int_val) >= 1 and i64(db.int_val) <= 64 { ok_nn = true }
+                                        if db.op == MOP_LOAD() and db.a == pa and da.op == MOP_CONST() and i64(da.int_val) >= 1 and i64(da.int_val) <= 64 { ok_nn = true }
+                                    }
+                                } else if ref_tid_is_unsigned(sd.ty_id) {
+                                    ok_nn = true
+                                }
+                            }
+                            if not ok_nn { slot_nonneg[ua] = 0 }
+                        }
+                    }
+                }
+                bi += 1
+            }
+            vi = 0
+            while vi < unv {
+                if slot_has_store[vi] == 0 or slot_has_const[vi] == 0 { slot_nonneg[vi] = 0 }
+                vi += 1
+            }
+
+            // Build dominator tree and walk in DFS order with interval rollback stack.
+            var li = mir_analyze_loops(m, i32(mi))
+            let log_cap: usize = unv * 8 + 256
+            var log_id = intpool_new(256)
+            var log_k = intpool_new(256)
+            let log_lo = mem_alloc(log_cap * 8) as *mut i64
+            let log_hi = mem_alloc(log_cap * 8) as *mut i64
+            var log_len: usize = 0
+
+            var stk_blk = intpool_new(64)
+            var stk_child = intpool_new(64)
+            var stk_log = intpool_new(64)
+            var enter_blk: i32 = 0
+
+            while enter_blk >= 0 or stk_blk.len > 0 {
+                if enter_blk >= 0 {
+                    let cur_b = enter_blk
+                    enter_blk = -1
+                    let saved_log = log_len
+
+                    // Refine interval facts from sole-predecessor conditional branch edge
+                    if cur_b != 0 and li.preds_count[usize(cur_b)] == 1 {
+                        let pb = li.preds.ptr[usize(li.preds_start[usize(cur_b)])]
+                        if pb >= 0 and pb < nb and li.rpo_pos[usize(pb)] >= 0 {
+                            var last_i: i32 = -1
+                            var pcur = m.blocks[usize(fe.blocks_start + pb)].insts_start
+                            while pcur >= 0 {
+                                if m.insts[usize(pcur)].dead == 0 { last_i = pcur }
+                                pcur = m.insts[usize(pcur)].pad
+                            }
+                            if last_i >= 0 {
+                                let term = m.insts[usize(last_i)]
+                                if term.op == MOP_BR_COND() and term.b != term.c {
+                                    let is_t = (term.b - fe.blocks_start) == cur_b
+                                    let is_f = (term.c - fe.blocks_start) == cur_b
+                                    if is_t or is_f {
+                                        let cv = ref_unwrap_copy(m, def_i, nv, term.a)
+                                        if cv >= 0 and cv < nv and def_i[usize(cv)] >= 0 and def_blk[usize(cv)] == pb {
+                                            let cmp = m.insts[usize(def_i[usize(cv)])]
+                                            var eff_op: i32 = -1
+                                            if is_t {
+                                                eff_op = cmp.op
+                                            } else {
+                                                if cmp.op == MOP_LT() { eff_op = MOP_GE() }
+                                                else if cmp.op == MOP_LE() { eff_op = MOP_GT() }
+                                                else if cmp.op == MOP_GT() { eff_op = MOP_LE() }
+                                                else if cmp.op == MOP_GE() { eff_op = MOP_LT() }
+                                            }
+                                            var cmp_ty = cmp.c
+                                            if cmp_ty <= 0 { cmp_ty = TID_I64() }
+                                            if eff_op >= MOP_LT() and eff_op <= MOP_GE() and cmp_ty != TID_F32() and cmp_ty != TID_F64() and cmp.a >= 0 and cmp.a < nv and cmp.b >= 0 and cmp.b < nv {
+                                                let ca = ref_unwrap_copy(m, def_i, nv, cmp.a)
+                                                let cb = ref_unwrap_copy(m, def_i, nv, cmp.b)
+                                                let is_ucmp = ref_tid_is_unsigned(cmp_ty)
+                                                var slot_a: i32 = -1
+                                                var slot_b: i32 = -1
+                                                if def_i[usize(ca)] >= 0 and m.insts[usize(def_i[usize(ca)])].op == MOP_LOAD() {
+                                                    let sa = ref_unwrap_copy(m, def_i, nv, m.insts[usize(def_i[usize(ca)])].a)
+                                                    if sa >= 0 and sa < nv and is_alloca[usize(sa)] != 0 and escaped[usize(sa)] == 0 { slot_a = sa }
+                                                }
+                                                if def_i[usize(cb)] >= 0 and m.insts[usize(def_i[usize(cb)])].op == MOP_LOAD() {
+                                                    let sb = ref_unwrap_copy(m, def_i, nv, m.insts[usize(def_i[usize(cb)])].a)
+                                                    if sb >= 0 and sb < nv and is_alloca[usize(sb)] != 0 and escaped[usize(sb)] == 0 { slot_b = sb }
+                                                }
+                                                let ka = known[usize(ca)] != 0 and (not is_ucmp or lo[usize(ca)] >= 0)
+                                                let kb = known[usize(cb)] != 0 and (not is_ucmp or lo[usize(cb)] >= 0)
+                                                let a_lo = lo[usize(ca)]
+                                                let a_hi = hi[usize(ca)]
+                                                let b_lo = lo[usize(cb)]
+                                                let b_hi = hi[usize(cb)]
+                                                if eff_op == MOP_LT() {
+                                                    if kb and b_lo > -0x7FFFFFFFFFFFFFFF {
+                                                        ref_tighten_val(ca, nv, false, 0, true, b_hi - 1, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        if slot_a >= 0 and (store_cnt[usize(slot_a)] == 1 or slot_nonneg[usize(slot_a)] != 0) {
+                                                            ref_tighten_val(slot_a, nv, false, 0, true, b_hi - 1, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        }
+                                                    }
+                                                    if ka and a_hi < 0x7FFFFFFFFFFFFFFF {
+                                                        ref_tighten_val(cb, nv, true, a_lo + 1, false, 0, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        if slot_b >= 0 and (store_cnt[usize(slot_b)] == 1 or slot_nonneg[usize(slot_b)] != 0) {
+                                                            ref_tighten_val(slot_b, nv, true, a_lo + 1, false, 0, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        }
+                                                    }
+                                                } else if eff_op == MOP_LE() {
+                                                    if kb {
+                                                        ref_tighten_val(ca, nv, false, 0, true, b_hi, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        if slot_a >= 0 and (store_cnt[usize(slot_a)] == 1 or slot_nonneg[usize(slot_a)] != 0) {
+                                                            ref_tighten_val(slot_a, nv, false, 0, true, b_hi, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        }
+                                                    }
+                                                    if ka {
+                                                        ref_tighten_val(cb, nv, true, a_lo, false, 0, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        if slot_b >= 0 and (store_cnt[usize(slot_b)] == 1 or slot_nonneg[usize(slot_b)] != 0) {
+                                                            ref_tighten_val(slot_b, nv, true, a_lo, false, 0, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        }
+                                                    }
+                                                } else if eff_op == MOP_GT() {
+                                                    if kb and b_hi < 0x7FFFFFFFFFFFFFFF {
+                                                        ref_tighten_val(ca, nv, true, b_lo + 1, false, 0, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        if slot_a >= 0 and (store_cnt[usize(slot_a)] == 1 or slot_nonneg[usize(slot_a)] != 0) {
+                                                            ref_tighten_val(slot_a, nv, true, b_lo + 1, false, 0, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        }
+                                                    }
+                                                    if ka and a_lo > -0x7FFFFFFFFFFFFFFF {
+                                                        ref_tighten_val(cb, nv, false, 0, true, a_hi - 1, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        if slot_b >= 0 and (store_cnt[usize(slot_b)] == 1 or slot_nonneg[usize(slot_b)] != 0) {
+                                                            ref_tighten_val(slot_b, nv, false, 0, true, a_hi - 1, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        }
+                                                    }
+                                                } else if eff_op == MOP_GE() {
+                                                    if kb {
+                                                        ref_tighten_val(ca, nv, true, b_lo, false, 0, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        if slot_a >= 0 and (store_cnt[usize(slot_a)] == 1 or slot_nonneg[usize(slot_a)] != 0) {
+                                                            ref_tighten_val(slot_a, nv, true, b_lo, false, 0, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        }
+                                                    }
+                                                    if ka {
+                                                        ref_tighten_val(cb, nv, false, 0, true, a_hi, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        if slot_b >= 0 and (store_cnt[usize(slot_b)] == 1 or slot_nonneg[usize(slot_b)] != 0) {
+                                                            ref_tighten_val(slot_b, nv, false, 0, true, a_hi, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Scan instructions inside cur_b
+                    var cur = m.blocks[usize(fe.blocks_start + cur_b)].insts_start
+                    while cur >= 0 {
+                        let idx = usize(cur)
+                        let ins = m.insts[idx]
+                        cur = ins.pad
+                        if ins.dead != 0 { continue }
+                        let op = ins.op
+                        let d = ins.dst
+                        if op == MOP_CONST() and d >= 0 and d < nv {
+                            let v = i64(ins.int_val)
+                            ref_tighten_val(d, nv, true, v, true, v, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                        } else if op == MOP_BLOCK_PARAM() and d >= 0 and d < nv {
+                            if ins.ty_id == TID_BOOL() or ins.ty_id == TID_U8() or ins.ty_id == TID_U16() or ins.ty_id == TID_U32() {
+                                ref_tighten_val(d, nv, true, 0, true, ref_tid_max_i64(ins.ty_id), known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                            }
+                        } else if op == MOP_LOAD() and d >= 0 and d < nv {
+                            var used_slot = false
+                            if ins.a >= 0 and ins.a < nv {
+                                let pa = ref_unwrap_copy(m, def_i, nv, ins.a)
+                                if pa >= 0 and pa < nv and is_alloca[usize(pa)] != 0 and escaped[usize(pa)] == 0 {
+                                    if known[usize(pa)] != 0 {
+                                        var rlo = lo[usize(pa)]
+                                        var rhi = hi[usize(pa)]
+                                        if slot_nonneg[usize(pa)] != 0 and rlo < 0 { rlo = 0 }
+                                        if rlo <= rhi {
+                                            ref_tighten_val(d, nv, true, rlo, true, rhi, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                            used_slot = true
+                                        }
+                                    } else if slot_nonneg[usize(pa)] != 0 {
+                                        ref_tighten_val(d, nv, true, 0, true, ref_tid_max_i64(ins.ty_id), known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                        used_slot = true
+                                    }
+                                    if store_cnt[usize(pa)] == 1 and single_val[usize(pa)] >= 0 {
+                                        let sv = ref_unwrap_copy(m, def_i, nv, single_val[usize(pa)])
+                                        if sv >= 0 and sv < nv and known[usize(sv)] != 0 {
+                                            ref_tighten_val(d, nv, true, lo[usize(sv)], true, hi[usize(sv)], known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                            used_slot = true
+                                        }
+                                    }
+                                }
+                            }
+                            if not used_slot and (ins.ty_id == TID_BOOL() or ins.ty_id == TID_U8() or ins.ty_id == TID_U16() or ins.ty_id == TID_U32()) {
+                                ref_tighten_val(d, nv, true, 0, true, ref_tid_max_i64(ins.ty_id), known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                            }
+                        } else if op == MOP_STORE() and ins.a >= 0 and ins.a < nv {
+                            let pa = ref_unwrap_copy(m, def_i, nv, ins.a)
+                            if pa >= 0 and pa < nv and is_alloca[usize(pa)] != 0 and escaped[usize(pa)] == 0 {
+                                // Only propagate exact single-store constant/interval; on multi-store, widen conservatively by invalidating.
+                                if store_cnt[usize(pa)] == 1 and ins.b >= 0 and ins.b < nv and known[usize(ins.b)] != 0 {
+                                    ref_tighten_val(pa, nv, true, lo[usize(ins.b)], true, hi[usize(ins.b)], known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                } else if log_len < log_cap and known[usize(pa)] != 0 {
+                                    intpool_push(inout log_id, pa)
+                                    intpool_push(inout log_k, i32(known[usize(pa)]))
+                                    log_lo[log_len] = lo[usize(pa)]
+                                    log_hi[log_len] = hi[usize(pa)]
+                                    log_len += 1
+                                    known[usize(pa)] = 0
+                                }
+                            }
+                        } else if op == MOP_COPY() and d >= 0 and d < nv and ins.a >= 0 and ins.a < nv {
+                            if known[usize(ins.a)] != 0 {
+                                ref_tighten_val(d, nv, true, lo[usize(ins.a)], true, hi[usize(ins.a)], known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                            }
+                        } else if op == MOP_CAST() and d >= 0 and d < nv and ins.a >= 0 and ins.a < nv {
+                            if known[usize(ins.a)] != 0 {
+                                let al = lo[usize(ins.a)]
+                                let ah = hi[usize(ins.a)]
+                                let dmin = ref_tid_min_i64(ins.ty_id)
+                                let dmax = ref_tid_max_i64(ins.ty_id)
+                                if al >= dmin and ah <= dmax {
+                                    ref_tighten_val(d, nv, true, al, true, ah, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                } else if ins.ty_id == TID_BOOL() or ins.ty_id == TID_U8() or ins.ty_id == TID_U16() or ins.ty_id == TID_U32() {
+                                    ref_tighten_val(d, nv, true, 0, true, dmax, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                }
+                            } else if ins.ty_id == TID_BOOL() or ins.ty_id == TID_U8() or ins.ty_id == TID_U16() or ins.ty_id == TID_U32() {
+                                ref_tighten_val(d, nv, true, 0, true, ref_tid_max_i64(ins.ty_id), known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                            }
+                        } else if op == MOP_ADD() and d >= 0 and d < nv and ins.a >= 0 and ins.a < nv and ins.b >= 0 and ins.b < nv {
+                            if known[usize(ins.a)] != 0 and known[usize(ins.b)] != 0 {
+                                let al = lo[usize(ins.a)]; let ah = hi[usize(ins.a)]
+                                let bl = lo[usize(ins.b)]; let bh = hi[usize(ins.b)]
+                                if al >= -0x3FFFFFFF and ah <= 0x3FFFFFFF and bl >= -0x3FFFFFFF and bh <= 0x3FFFFFFF {
+                                    ref_tighten_val(d, nv, true, al + bl, true, ah + bh, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                }
+                            }
+                        } else if op == MOP_SUB() and d >= 0 and d < nv and ins.a >= 0 and ins.a < nv and ins.b >= 0 and ins.b < nv {
+                            if known[usize(ins.a)] != 0 and known[usize(ins.b)] != 0 {
+                                let al = lo[usize(ins.a)]; let ah = hi[usize(ins.a)]
+                                let bl = lo[usize(ins.b)]; let bh = hi[usize(ins.b)]
+                                if al >= -0x3FFFFFFF and ah <= 0x3FFFFFFF and bl >= -0x3FFFFFFF and bh <= 0x3FFFFFFF {
+                                    ref_tighten_val(d, nv, true, al - bh, true, ah - bl, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                }
+                            }
+                        } else if op == MOP_MUL() and d >= 0 and d < nv and ins.a >= 0 and ins.a < nv and ins.b >= 0 and ins.b < nv {
+                            if known[usize(ins.a)] != 0 and known[usize(ins.b)] != 0 {
+                                let al = lo[usize(ins.a)]; let ah = hi[usize(ins.a)]
+                                let bl = lo[usize(ins.b)]; let bh = hi[usize(ins.b)]
+                                if al >= 0 and ah <= 0x7FFF and bl >= 0 and bh <= 0x7FFF {
+                                    ref_tighten_val(d, nv, true, al * bl, true, ah * bh, known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                }
+                            }
+                        } else if op == MOP_AND() and d >= 0 and d < nv and ins.b >= 0 and ins.b < nv {
+                            if known[usize(ins.b)] != 0 and lo[usize(ins.b)] >= 0 and lo[usize(ins.b)] == hi[usize(ins.b)] {
+                                ref_tighten_val(d, nv, true, 0, true, hi[usize(ins.b)], known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                            }
+                        } else if op == MOP_BOUNDS_CHECK() and ins.a >= 0 and ins.a < nv and ins.b >= 0 and ins.b < nv {
+                            if known[usize(ins.a)] != 0 and known[usize(ins.b)] != 0 {
+                                let il = lo[usize(ins.a)]; let ih = hi[usize(ins.a)]
+                                let ll = lo[usize(ins.b)]; let lh = hi[usize(ins.b)]
+                                if ins.c == 0 {
+                                    if il >= 0 and ih < ll {
+                                        m.insts[idx].dead = 1
+                                        m.folded_count += 1
+                                    } else if ih < 0 or il >= lh {
+                                        diag_error(inout diag, src_path, 1, 1, "@verify failed: provable out-of-bounds index")
+                                        all_ok = false
+                                    }
+                                } else {
+                                    if il >= 0 and ih <= ll {
+                                        m.insts[idx].dead = 1
+                                        m.folded_count += 1
+                                    } else if ih < 0 or il > lh {
+                                        diag_error(inout diag, src_path, 1, 1, "@verify failed: provable out-of-bounds slice bound")
+                                        all_ok = false
+                                    }
+                                }
+                            }
+                        } else if op == MOP_DIV() or op == MOP_MOD() {
+                            if ins.b >= 0 and ins.b < nv and known[usize(ins.b)] != 0 {
+                                if lo[usize(ins.b)] <= 0 and hi[usize(ins.b)] >= 0 {
+                                    diag_error(inout diag, src_path, 1, 1, "@verify failed: provable division/modulo by zero")
+                                    all_ok = false
+                                }
+                            }
+                        } else if op == MOP_SHL() or op == MOP_SHR() {
+                            if ins.b >= 0 and ins.b < nv and known[usize(ins.b)] != 0 {
+                                if lo[usize(ins.b)] < 0 or hi[usize(ins.b)] >= 64 {
+                                    diag_error(inout diag, src_path, 1, 1, "@verify failed: shift amount out of bounds [0, 63]")
+                                    all_ok = false
+                                }
+                            }
+                            if op == MOP_SHR() and ref_tid_is_unsigned(ins.ty_id) and d >= 0 and d < nv and ins.a >= 0 and ins.a < nv and ins.b >= 0 and ins.b < nv {
+                                if known[usize(ins.a)] != 0 and known[usize(ins.b)] != 0 and lo[usize(ins.a)] >= 0 and lo[usize(ins.b)] >= 0 and hi[usize(ins.b)] < 64 and lo[usize(ins.b)] == hi[usize(ins.b)] {
+                                    let sh = u64(lo[usize(ins.b)])
+                                    ref_tighten_val(d, nv, true, i64(u64(lo[usize(ins.a)]) >> sh), true, i64(u64(hi[usize(ins.a)]) >> sh), known, lo, hi, inout log_id, inout log_k, log_lo, log_hi, inout log_len, log_cap)
+                                }
+                            }
+                        }
+                    }
+
+                    intpool_push(inout stk_blk, cur_b)
+                    intpool_push(inout stk_child, li.dom_child_head[usize(cur_b)])
+                    intpool_push(inout stk_log, i32(saved_log))
+                } else {
+                    let top = stk_blk.len - 1
+                    let ch = stk_child.ptr[top]
+                    if ch >= 0 {
+                        stk_child.ptr[top] = li.dom_child_next[usize(ch)]
+                        enter_blk = ch
+                    } else {
+                        let target_log = usize(stk_log.ptr[top])
+                        while log_len > target_log {
+                            log_len -= 1
+                            let rv = usize(log_id.ptr[log_len])
+                            known[rv] = u8(log_k.ptr[log_len])
+                            lo[rv] = log_lo[log_len]
+                            hi[rv] = log_hi[log_len]
+                        }
+                        log_id.len = log_len
+                        log_k.len = log_len
+                        stk_blk.len -= 1
+                        stk_child.len -= 1
+                        stk_log.len -= 1
+                    }
+                }
+            }
+
+            mem_free(stk_log.ptr as *mut u8)
+            mem_free(stk_child.ptr as *mut u8)
+            mem_free(stk_blk.ptr as *mut u8)
+            mem_free(log_hi as *mut u8)
+            mem_free(log_lo as *mut u8)
+            mem_free(log_k.ptr as *mut u8)
+            mem_free(log_id.ptr as *mut u8)
+            mir_free_loops(inout li)
             mem_free(hi as *mut u8)
+            mem_free(lo as *mut u8)
+            mem_free(known)
+            mem_free(slot_has_const)
+            mem_free(slot_has_store)
+            mem_free(slot_nonneg)
+            mem_free(single_val as *mut u8)
+            mem_free(store_cnt as *mut u8)
+            mem_free(escaped)
+            mem_free(is_alloca)
+            mem_free(def_blk as *mut u8)
+            mem_free(def_i as *mut u8)
             mi += 1
         }
         return all_ok

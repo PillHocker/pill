@@ -1,0 +1,1171 @@
+// stdlib/db/raft/node.pill — Raft Figure-2/8 consensus with Pre-Vote, snapshots & dynamic membership
+// Uses `effect BlockDevice` for durable metadata/snapshots/log and `effect Network` for RPCs.
+
+import std.core.alloc { * }
+import std.core.math { popcnt }
+import std.core.os { os_panic }
+import std.io.block { BlockDevice, io_is_ok }
+import std.net.effect_net { Network }
+import std.db.metrics { * }
+import std.db.mvcc.tx { MvccHandle, mvcc_handle_valid, TxMode, CommitResult, mvcc_tx_begin, mvcc_tx_put, mvcc_tx_delete, mvcc_tx_commit }
+import std.db.raft.wire { * }
+import std.db.raft.snapshot { RaftSnapshot, raft_snapshot_empty, raft_snapshot_free, raft_snapshot_reserve, raft_snapshot_total_pages, raft_snapshot_capture, raft_snapshot_apply, raft_snapshot_save_at, raft_snapshot_load_at }
+import std.db.raft.storage { * }
+
+pub const RAFT_FOLLOWER: u8 = 0
+pub const RAFT_CANDIDATE: u8 = 1
+pub const RAFT_LEADER: u8 = 2
+pub const RAFT_PRE_CANDIDATE: u8 = 3
+
+pub const RAFT_MAX_CLUSTER: usize = 16
+pub const RAFT_MAX_BATCH: u32 = 16
+pub const RAFT_HEARTBEAT_MS: u64 = 50
+pub const RAFT_ELECTION_MIN_MS: u64 = 150
+pub const RAFT_ELECTION_SPAN_MS: u64 = 150
+
+pub struct RaftNode {
+    pub node_id: u32,
+    pub group_id: u16,
+    pub num_nodes: u32,
+    pub role: u8,
+    pub alive: bool,
+    pub current_term: u64,
+    pub voted_for: i64,
+    pub commit_index: u64,
+    pub last_applied: u64,
+    pub snapshot_index: u64,
+    pub snapshot_term: u64,
+    pub snap_start_page: u64,
+    pub snap_page_count: u64,
+    pub log_start_page: u64,
+    pub compact_threshold: u64,
+    pub config_mask: u64,
+    pub committed_config_mask: u64,
+    pub config_pending: bool,
+    pub election_deadline_ms: u64,
+    pub leader_lease_ms: u64,
+    pub last_heartbeat_ms: u64,
+    pub pre_votes_mask: u64,
+    pub votes_mask: u64,
+    pub next_index: [u64; 16],
+    pub match_index: [u64; 16],
+    pub snap_next_offset: [u32; 16],
+    pub rx_snap: RaftSnapshot,
+    pub rx_snap_active: bool,
+    pub rx_snap_index: u64,
+    pub rx_snap_term: u64,
+    pub req_seq: u64,
+    pub meta_gen: u64,
+    pub log: *mut RaftLogEntry, // log[idx - snapshot_index]; log[0].term = snapshot_term
+    pub log_len: u64,           // logical last index (>= snapshot_index)
+    pub log_cap: u64,           // slot capacity of `log`
+    pub dev: u64,
+    pub net_id: u64,
+    pub mvcc: MvccHandle,
+    pub metrics: DbMetricsHandle,
+}
+
+fn raft_initial_mask(nn: u32) -> u64 {
+    if nn >= 16 { return 0xFFFF }
+    return (u64(1) << u64(nn)) - 1
+}
+
+pub fn raft_node_new(
+    node_id: u32,
+    num_nodes: u32,
+    log_cap_in: u64,
+    dev: u64,
+    net_id: u64,
+    mvcc: MvccHandle,
+    metrics: DbMetricsHandle,
+) -> RaftNode {
+    var nn = num_nodes
+    if nn < 1 { nn = 1 }
+    if usize(nn) > RAFT_MAX_CLUSTER { nn = u32(RAFT_MAX_CLUSTER) }
+    var cap = log_cap_in
+    if cap < 256 { cap = 256 }
+    let esz = @size_of(RaftLogEntry)
+    let log = unsafe { pill_alloc_zeroed(usize(cap) * usize(esz), 8) as *mut RaftLogEntry }
+    if (log as usize) == 0 {
+        os_panic("panic: RaftNode log OOM\n")
+    }
+    return RaftNode {
+        node_id: node_id,
+        group_id: 0,
+        num_nodes: nn,
+        role: RAFT_FOLLOWER,
+        alive: true,
+        current_term: 0,
+        voted_for: -1,
+        commit_index: 0,
+        last_applied: 0,
+        snapshot_index: 0,
+        snapshot_term: 0,
+        snap_start_page: 2,
+        snap_page_count: 0,
+        log_start_page: RAFT_LOG_START_PAGE,
+        compact_threshold: 0, // 0 = disabled unless caller enables
+        config_mask: raft_initial_mask(nn),
+        committed_config_mask: raft_initial_mask(nn),
+        config_pending: false,
+        election_deadline_ms: RAFT_ELECTION_MIN_MS + u64(node_id) * 40,
+        leader_lease_ms: 0,
+        last_heartbeat_ms: 0,
+        pre_votes_mask: 0,
+        votes_mask: 0,
+        next_index: [1; 16],
+        match_index: [0; 16],
+        snap_next_offset: [0; 16],
+        rx_snap: raft_snapshot_empty(),
+        rx_snap_active: false,
+        rx_snap_index: 0,
+        rx_snap_term: 0,
+        req_seq: 1,
+        meta_gen: 0,
+        log: log,
+        log_len: 0,
+        log_cap: cap,
+        dev: dev,
+        net_id: net_id,
+        mvcc: mvcc,
+        metrics: metrics,
+    }
+}
+
+pub fn raft_node_release(n: inout RaftNode) {
+    raft_snapshot_free(inout n.rx_snap)
+    if (n.log as usize) != 0 and n.log_cap > 0 {
+        let esz = @size_of(RaftLogEntry)
+        unsafe { pill_alloc_free(n.log as *mut u8, usize(n.log_cap) * usize(esz), 8) }
+    }
+    n.log = unsafe { 0 as *mut RaftLogEntry }
+    n.log_cap = 0
+}
+
+impl Drop for RaftNode {
+    fn drop(sink self) {
+        raft_node_release(inout self)
+    }
+}
+
+fn raft_grow_log_rel(n: inout RaftNode, need_rel: u64) {
+    if need_rel < n.log_cap { return }
+    let old_cap = n.log_cap
+    var ncap = old_cap * 2
+    while ncap <= need_rel { ncap = ncap * 2 }
+    let esz = @size_of(RaftLogEntry)
+    let cur_rel = n.log_len - n.snapshot_index
+    unsafe {
+        let nl = pill_alloc_zeroed(usize(ncap) * usize(esz), 8) as *mut RaftLogEntry
+        if (nl as usize) == 0 { os_panic("panic: RaftNode log grow OOM\n") }
+        var i: u64 = 0
+        while i <= cur_rel {
+            nl[usize(i)] = n.log[usize(i)]
+            i += 1
+        }
+        pill_alloc_free(n.log as *mut u8, usize(old_cap) * usize(esz), 8)
+        n.log = nl
+        n.log_cap = ncap
+    }
+}
+
+pub pea fn raft_log_term_at(n: let RaftNode, idx: u64) -> u64 {
+    if idx == 0 or idx > n.log_len or idx < n.snapshot_index { return 0 }
+    if idx == n.snapshot_index { return n.snapshot_term }
+    unsafe { return n.log[usize(idx - n.snapshot_index)].term }
+}
+
+pub pea fn raft_last_log_term(n: let RaftNode) -> u64 {
+    return raft_log_term_at(n, n.log_len)
+}
+
+pub pea fn raft_log_entry_at(n: let RaftNode, idx: u64) -> RaftLogEntry {
+    if idx <= n.snapshot_index or idx > n.log_len {
+        return RaftLogEntry { term: 0, key: 0, val: 0, op: 0, pad0: 0, pad1: 0, crc32c: 0 }
+    }
+    unsafe { return n.log[usize(idx - n.snapshot_index)] }
+}
+
+fn raft_quorum(n: let RaftNode) -> u64 {
+    let sz = popcnt(n.config_mask)
+    if sz == 0 { return 1 }
+    return (sz / 2) + 1
+}
+
+fn raft_in_config(n: let RaftNode, id: u32) -> bool {
+    if usize(id) >= RAFT_MAX_CLUSTER { return false }
+    return ((n.config_mask >> u64(id)) & 1) != 0
+}
+
+fn raft_reset_election_deadline(n: inout RaftNode) / Network {
+    let now = Network.now_ms(n.net_id)
+    let r = Network.random_u64(n.net_id)
+    n.election_deadline_ms = now + RAFT_ELECTION_MIN_MS + (r % RAFT_ELECTION_SPAN_MS)
+}
+
+fn raft_log_page_count(entries: u64) -> u64 {
+    if entries == 0 { return 0 }
+    return (entries + RAFT_ENTRIES_PER_PAGE - 1) / RAFT_ENTRIES_PER_PAGE
+}
+
+// Computes a strictly non-overlapping (new_snap_start, new_log_start) pair in pages >= 2
+// disjoint from both the old committed snapshot and old committed log regions.
+// Alternates back to page 2 whenever [2 .. 2 + new_snap_pages + new_log_pages) fits below live_lo.
+fn raft_plan_cow_layout(
+    old_snap_start: u64,
+    old_snap_pages: u64,
+    old_log_start: u64,
+    old_log_pages: u64,
+    new_snap_pages: u64,
+    new_log_pages: u64,
+    out_snap_start: inout u64,
+    out_log_start: inout u64,
+) {
+    var has_live = false
+    var live_lo: u64 = 0xFFFFFFFFFFFFFFFF
+    var live_hi: u64 = 2
+    if old_snap_pages > 0 {
+        has_live = true
+        if old_snap_start < live_lo { live_lo = old_snap_start }
+        if old_snap_start + old_snap_pages > live_hi { live_hi = old_snap_start + old_snap_pages }
+    }
+    if old_log_pages > 0 {
+        has_live = true
+        if old_log_start < live_lo { live_lo = old_log_start }
+        if old_log_start + old_log_pages > live_hi { live_hi = old_log_start + old_log_pages }
+    }
+    let need_total = new_snap_pages + new_log_pages
+    if not has_live or (2 + need_total <= live_lo) {
+        out_snap_start = 2
+        out_log_start = 2 + new_snap_pages
+    } else {
+        out_snap_start = live_hi
+        out_log_start = live_hi + new_snap_pages
+    }
+}
+
+fn raft_persist_meta(n: inout RaftNode) -> bool / BlockDevice {
+    let ngen = n.meta_gen + 1
+    let st = RaftMetaState {
+        gen: ngen,
+        current_term: n.current_term,
+        voted_for: n.voted_for,
+        log_len: n.log_len,
+        snapshot_index: n.snapshot_index,
+        snapshot_term: n.snapshot_term,
+        config_mask: n.config_mask,
+        log_start_page: n.log_start_page,
+        snap_start_page: n.snap_start_page,
+        snap_page_count: n.snap_page_count,
+    }
+    let err = raft_storage_save_meta(n.dev, st)
+    if not io_is_ok(err) { return false }
+    n.meta_gen = ngen
+    return true
+}
+
+fn raft_step_down(n: inout RaftNode, new_term: u64) -> bool / BlockDevice {
+    n.current_term = new_term
+    n.voted_for = -1
+    n.role = RAFT_FOLLOWER
+    n.votes_mask = 0
+    n.pre_votes_mask = 0
+    metrics_set(n.metrics, MET_RAFT_TERM, new_term)
+    return raft_persist_meta(inout n)
+}
+
+fn raft_apply_config_entry(n: inout RaftNode, op: u8, node_id_u: u64) {
+    if node_id_u >= u64(RAFT_MAX_CLUSTER) { return }
+    let bit = u64(1) << node_id_u
+    if op == RAFT_OP_ADD_NODE {
+        n.config_mask = n.config_mask | bit
+        if u32(node_id_u) + 1 > n.num_nodes {
+            n.num_nodes = u32(node_id_u) + 1
+        }
+    } else if op == RAFT_OP_REMOVE_NODE {
+        n.config_mask = n.config_mask & (0xFFFFFFFFFFFFFFFF ^ bit)
+    }
+}
+
+fn raft_recompute_config_pending(n: inout RaftNode) {
+    var pending = false
+    var mask = n.committed_config_mask
+    var i = n.commit_index + 1
+    if i <= n.snapshot_index { i = n.snapshot_index + 1 }
+    while i <= n.log_len {
+        let e = raft_log_entry_at(n, i)
+        if e.op == RAFT_OP_ADD_NODE or e.op == RAFT_OP_REMOVE_NODE {
+            pending = true
+            if e.key < u64(RAFT_MAX_CLUSTER) {
+                let bit = u64(1) << e.key
+                if e.op == RAFT_OP_ADD_NODE { mask = mask | bit }
+                else { mask = mask & (0xFFFFFFFFFFFFFFFF ^ bit) }
+            }
+        }
+        i += 1
+    }
+    n.config_mask = mask
+    n.config_pending = pending
+}
+
+pub fn raft_recover(n: inout RaftNode) -> bool / BlockDevice + Network {
+    var m = raft_meta_empty()
+    let ok = raft_storage_load_meta(n.dev, inout m)
+    n.meta_gen = m.gen
+    n.current_term = m.current_term
+    n.voted_for = m.voted_for
+    n.role = RAFT_FOLLOWER
+    n.votes_mask = 0
+    n.pre_votes_mask = 0
+    n.leader_lease_ms = 0
+    n.snapshot_index = 0
+    n.snapshot_term = 0
+    n.snap_start_page = 2
+    n.snap_page_count = 0
+    n.log_start_page = RAFT_LOG_START_PAGE
+    n.commit_index = 0
+    n.last_applied = 0
+    n.log_len = 0
+    n.rx_snap_active = false
+    raft_snapshot_free(inout n.rx_snap)
+    if ok {
+        n.snap_start_page = m.snap_start_page
+        n.snap_page_count = m.snap_page_count
+        n.log_start_page = m.log_start_page
+        if m.config_mask != 0 { n.config_mask = m.config_mask }
+        if m.snapshot_index > 0 {
+            var snap = raft_snapshot_empty()
+            if raft_snapshot_load_at(n.dev, n.snap_start_page, inout snap) and snap.last_included_index == m.snapshot_index {
+                raft_snapshot_apply(snap, n.mvcc)
+                n.snapshot_index = snap.last_included_index
+                n.snapshot_term = snap.last_included_term
+                n.commit_index = snap.last_included_index
+                n.last_applied = snap.last_included_index
+                n.log_len = snap.last_included_index
+                if snap.config_mask != 0 {
+                    n.config_mask = snap.config_mask
+                    n.committed_config_mask = snap.config_mask
+                }
+            }
+            raft_snapshot_free(inout snap)
+        }
+        unsafe { n.log[0].term = n.snapshot_term }
+        if m.log_len > n.snapshot_index {
+            let need_rel = m.log_len - n.snapshot_index
+            if need_rel >= n.log_cap {
+                raft_grow_log_rel(inout n, need_rel)
+            }
+            n.log_len = raft_storage_load_log(n.dev, n.log_start_page, n.snapshot_index, m.log_len, n.log, n.log_cap)
+        }
+    }
+    raft_recompute_config_pending(inout n)
+    n.alive = true
+    metrics_set(n.metrics, MET_RAFT_TERM, n.current_term)
+    metrics_set(n.metrics, MET_RAFT_COMMIT_INDEX, n.commit_index)
+    raft_reset_election_deadline(inout n)
+    return true
+}
+
+pub fn raft_maybe_compact(n: inout RaftNode) -> bool / BlockDevice {
+    if n.compact_threshold == 0 or n.last_applied < n.snapshot_index + n.compact_threshold {
+        return false
+    }
+    let new_idx = n.last_applied
+    let new_term = raft_log_term_at(n, new_idx)
+    if new_idx <= n.snapshot_index { return false }
+    var snap = raft_snapshot_capture(n.mvcc, new_idx, new_term, n.config_mask)
+    let suffix_len = n.log_len - new_idx
+    let new_snap_pages = raft_snapshot_total_pages(snap.count)
+    let new_log_pages = raft_log_page_count(suffix_len)
+    let old_log_pages = raft_log_page_count(n.log_len - n.snapshot_index)
+    var new_snap_start: u64 = 2
+    var new_log_start: u64 = RAFT_LOG_START_PAGE
+    raft_plan_cow_layout(
+        n.snap_start_page,
+        n.snap_page_count,
+        n.log_start_page,
+        old_log_pages,
+        new_snap_pages,
+        new_log_pages,
+        inout new_snap_start,
+        inout new_log_start,
+    )
+    if not io_is_ok(raft_snapshot_save_at(n.dev, new_snap_start, snap)) {
+        raft_snapshot_free(inout snap)
+        return false
+    }
+    raft_snapshot_free(inout snap)
+
+    let old_cap = n.log_cap
+    var ncap = old_cap
+    while ncap <= suffix_len + 1 { ncap = ncap * 2 }
+    let esz = @size_of(RaftLogEntry)
+    let nl = unsafe { pill_alloc_zeroed(usize(ncap) * usize(esz), 8) as *mut RaftLogEntry }
+    if (nl as usize) == 0 { return false }
+    unsafe {
+        nl[0] = RaftLogEntry { term: new_term, key: 0, val: 0, op: RAFT_OP_NOP, pad0: 0, pad1: 0, crc32c: 0 }
+        let shift = new_idx - n.snapshot_index
+        var i: u64 = 1
+        while i <= suffix_len {
+            nl[usize(i)] = n.log[usize(shift + i)]
+            i += 1
+        }
+    }
+    if suffix_len > 0 {
+        if not io_is_ok(raft_storage_sync_range(n.dev, new_log_start, nl as *RaftLogEntry, new_idx, n.log_len, new_idx + 1, n.log_len)) {
+            unsafe { pill_alloc_free(nl as *mut u8, usize(ncap) * usize(esz), 8) }
+            return false
+        }
+    }
+    let old_snap_i = n.snapshot_index
+    let old_snap_t = n.snapshot_term
+    let old_ssp = n.snap_start_page
+    let old_spc = n.snap_page_count
+    let old_lsp = n.log_start_page
+    n.snapshot_index = new_idx
+    n.snapshot_term = new_term
+    n.snap_start_page = new_snap_start
+    n.snap_page_count = new_snap_pages
+    n.log_start_page = new_log_start
+    if not raft_persist_meta(inout n) {
+        n.snapshot_index = old_snap_i
+        n.snapshot_term = old_snap_t
+        n.snap_start_page = old_ssp
+        n.snap_page_count = old_spc
+        n.log_start_page = old_lsp
+        unsafe { pill_alloc_free(nl as *mut u8, usize(ncap) * usize(esz), 8) }
+        return false
+    }
+    unsafe { pill_alloc_free(n.log as *mut u8, usize(old_cap) * usize(esz), 8) }
+    n.log = nl
+    n.log_cap = ncap
+    var p: usize = 0
+    while p < RAFT_MAX_CLUSTER { n.snap_next_offset[p] = 0; p += 1 }
+    return true
+}
+
+pub fn raft_apply_committed(n: inout RaftNode) -> u64 / BlockDevice {
+    var applied: u64 = 0
+    while n.last_applied < n.commit_index and n.last_applied < n.log_len {
+        let idx = n.last_applied + 1
+        if idx > n.snapshot_index {
+            let e = raft_log_entry_at(n, idx)
+            if (e.op == RAFT_OP_PUT or e.op == RAFT_OP_DEL) and mvcc_handle_valid(n.mvcc) {
+                var tx = mvcc_tx_begin(n.mvcc, TxMode.ReadWrite)
+                if e.op == RAFT_OP_PUT {
+                    let _p = mvcc_tx_put(inout tx, e.key, e.val)
+                } else {
+                    let _d = mvcc_tx_delete(inout tx, e.key)
+                }
+                let _cr = mvcc_tx_commit(inout tx)
+            } else if e.op == RAFT_OP_ADD_NODE or e.op == RAFT_OP_REMOVE_NODE {
+                if e.key < u64(RAFT_MAX_CLUSTER) {
+                    let bit = u64(1) << e.key
+                    if e.op == RAFT_OP_ADD_NODE { n.committed_config_mask = n.committed_config_mask | bit }
+                    else { n.committed_config_mask = n.committed_config_mask & (0xFFFFFFFFFFFFFFFF ^ bit) }
+                }
+                n.config_pending = false
+                if e.op == RAFT_OP_REMOVE_NODE and u32(e.key) == n.node_id and n.role == RAFT_LEADER {
+                    n.role = RAFT_FOLLOWER
+                }
+            }
+        }
+        n.last_applied = idx
+        applied += 1
+    }
+    let _c = raft_maybe_compact(inout n)
+    return applied
+}
+
+fn raft_append_local(n: inout RaftNode, op: u8, key: u64, val: u64) -> i64 / BlockDevice {
+    let idx = n.log_len + 1
+    let rel = idx - n.snapshot_index
+    raft_grow_log_rel(inout n, rel)
+    var e = RaftLogEntry { term: n.current_term, key: key, val: val, op: op, pad0: 0, pad1: 0, crc32c: 0 }
+    raft_entry_stamp(inout e)
+    unsafe { n.log[usize(rel)] = e }
+    let serr = raft_storage_sync_range(n.dev, n.log_start_page, n.log as *RaftLogEntry, n.snapshot_index, idx, idx, idx)
+    if not io_is_ok(serr) {
+        return -1
+    }
+    let old_cfg = n.config_mask
+    n.log_len = idx
+    if op == RAFT_OP_ADD_NODE or op == RAFT_OP_REMOVE_NODE {
+        raft_apply_config_entry(inout n, op, key)
+        n.config_pending = true
+    }
+    if not raft_persist_meta(inout n) {
+        n.log_len = idx - 1
+        n.config_mask = old_cfg
+        return -1
+    }
+    return i64(idx)
+}
+
+fn raft_send_snapshot_to(n: inout RaftNode, peer: u32) / BlockDevice + Network {
+    var snap = raft_snapshot_empty()
+    if not raft_snapshot_load_at(n.dev, n.snap_start_page, inout snap) or snap.last_included_index != n.snapshot_index {
+        raft_snapshot_free(inout snap)
+        return
+    }
+    var off = usize(n.snap_next_offset[usize(peer)])
+    if off > snap.count { off = 0 }
+    var cnt = snap.count - off
+    if cnt > RAFT_SNAP_CHUNK_KV { cnt = RAFT_SNAP_CHUNK_KV }
+    var done: u8 = 0
+    if off + cnt >= snap.count { done = 1 }
+    var buf: [u8; 2176] = [0; 2176] // 16 hdr + 56 snap_hdr + 128*16 = 2120 <= 2176
+    let req = InstallSnapshotReq {
+        term: n.current_term,
+        leader_id: n.node_id,
+        entry_count: u32(cnt),
+        last_included_index: snap.last_included_index,
+        last_included_term: snap.last_included_term,
+        config_mask: snap.config_mask,
+        offset: u32(off),
+        total_count: u32(snap.count),
+        done: done,
+        pad: [0; 7],
+    }
+    raft_encode_snap_hdr((&buf[0]) as *mut u8, req)
+    var i: usize = 0
+    while i < cnt {
+        let doff = RAFT_HDR_SIZE + RAFT_SNAP_HDR_SIZE + i * RAFT_SNAP_KV_SIZE
+        unsafe {
+            let dp = &buf[doff]
+            var qp = dp as *mut u64
+            qp[0] = snap.keys[off + i]
+            var qp1 = ((dp as usize) + 8) as *mut u64
+            qp1[0] = snap.vals[off + i]
+        }
+        i += 1
+    }
+    raft_snapshot_free(inout snap)
+    let plen = u32(RAFT_SNAP_HDR_SIZE + cnt * RAFT_SNAP_KV_SIZE)
+    raft_encode_frame_group((&buf[0]) as *mut u8, RAFT_MSG_SNAP_REQ, n.group_id, n.node_id, plen)
+    let _e = Network.send(n.net_id, peer, (&buf[0]) as *u8, u64(RAFT_HDR_SIZE) + u64(plen))
+}
+
+fn raft_send_append_to(n: inout RaftNode, peer: u32) / BlockDevice + Network {
+    if peer == n.node_id or usize(peer) >= RAFT_MAX_CLUSTER { return }
+    var ni = n.next_index[usize(peer)]
+    if ni <= n.snapshot_index {
+        raft_send_snapshot_to(inout n, peer)
+        return
+    }
+    if ni > n.log_len + 1 { ni = n.log_len + 1 }
+    let prev_idx = ni - 1
+    let prev_term = raft_log_term_at(n, prev_idx)
+    var cnt: u32 = 0
+    if ni <= n.log_len {
+        let avail = n.log_len - ni + 1
+        if avail > u64(RAFT_MAX_BATCH) { cnt = RAFT_MAX_BATCH } else { cnt = u32(avail) }
+    }
+    var buf: [u8; 608] = [0; 608]
+    let req = AppendEntriesReq {
+        term: n.current_term,
+        leader_id: n.node_id,
+        entry_count: cnt,
+        prev_log_index: prev_idx,
+        prev_log_term: prev_term,
+        leader_commit: n.commit_index,
+        req_seq: n.req_seq,
+    }
+    n.req_seq += 1
+    raft_encode_append_hdr((&buf[0]) as *mut u8, req)
+    var i: u32 = 0
+    unsafe {
+        while i < cnt {
+            let off = RAFT_HDR_SIZE + RAFT_APPEND_HDR_SIZE + usize(i) * RAFT_ENTRY_SIZE
+            raft_encode_entry(&buf[off], raft_log_entry_at(n, ni + u64(i)))
+            i += 1
+        }
+    }
+    let plen = u32(RAFT_APPEND_HDR_SIZE + usize(cnt) * RAFT_ENTRY_SIZE)
+    raft_encode_frame_group((&buf[0]) as *mut u8, RAFT_MSG_APPEND_REQ, n.group_id, n.node_id, plen)
+    let _e = Network.send(n.net_id, peer, (&buf[0]) as *u8, u64(RAFT_HDR_SIZE) + u64(plen))
+}
+
+pub fn raft_broadcast_append(n: inout RaftNode) / BlockDevice + Network {
+    if not n.alive or n.role != RAFT_LEADER { return }
+    var p: u32 = 0
+    while usize(p) < RAFT_MAX_CLUSTER {
+        if p != n.node_id and raft_in_config(n, p) {
+            raft_send_append_to(inout n, p)
+        }
+        p += 1
+    }
+    n.last_heartbeat_ms = Network.now_ms(n.net_id)
+}
+
+fn raft_become_candidate_real(n: inout RaftNode) / BlockDevice + Network {
+    let next_term = n.current_term + 1
+    n.current_term = next_term
+    n.voted_for = i64(n.node_id)
+    n.role = RAFT_CANDIDATE
+    n.votes_mask = u64(1) << u64(n.node_id)
+    n.pre_votes_mask = 0
+    metrics_set(n.metrics, MET_RAFT_TERM, next_term)
+    if not raft_persist_meta(inout n) {
+        n.role = RAFT_FOLLOWER
+        return
+    }
+    raft_reset_election_deadline(inout n)
+    if popcnt(n.config_mask) == 1 and raft_in_config(n, n.node_id) {
+        n.role = RAFT_LEADER
+        n.next_index[usize(n.node_id)] = n.log_len + 1
+        n.match_index[usize(n.node_id)] = n.log_len
+        let _nop = raft_append_local(inout n, RAFT_OP_NOP, 0, 0)
+        return
+    }
+    let req = RequestVoteReq {
+        term: n.current_term,
+        candidate_id: n.node_id,
+        pad0: 0,
+        last_log_index: n.log_len,
+        last_log_term: raft_last_log_term(n),
+    }
+    var buf: [u8; 64] = [0; 64]
+    let mlen = raft_encode_vote_req_group((&buf[0]) as *mut u8, RAFT_MSG_VOTE_REQ, n.group_id, n.node_id, req)
+    var p: u32 = 0
+    while usize(p) < RAFT_MAX_CLUSTER {
+        if p != n.node_id and raft_in_config(n, p) {
+            let _e = Network.send(n.net_id, p, (&buf[0]) as *u8, u64(mlen))
+        }
+        p += 1
+    }
+}
+
+fn raft_start_prevote(n: inout RaftNode) / BlockDevice + Network {
+    if not raft_in_config(n, n.node_id) {
+        raft_reset_election_deadline(inout n)
+        return
+    }
+    if popcnt(n.config_mask) == 1 {
+        raft_become_candidate_real(inout n)
+        return
+    }
+    n.role = RAFT_PRE_CANDIDATE
+    n.pre_votes_mask = u64(1) << u64(n.node_id)
+    raft_reset_election_deadline(inout n)
+    // Pre-Vote does NOT increment current_term or overwrite voted_for!
+    let req = RequestVoteReq {
+        term: n.current_term + 1,
+        candidate_id: n.node_id,
+        pad0: 0,
+        last_log_index: n.log_len,
+        last_log_term: raft_last_log_term(n),
+    }
+    var buf: [u8; 64] = [0; 64]
+    let mlen = raft_encode_vote_req_group((&buf[0]) as *mut u8, RAFT_MSG_PREVOTE_REQ, n.group_id, n.node_id, req)
+    var p: u32 = 0
+    while usize(p) < RAFT_MAX_CLUSTER {
+        if p != n.node_id and raft_in_config(n, p) {
+            let _e = Network.send(n.net_id, p, (&buf[0]) as *u8, u64(mlen))
+        }
+        p += 1
+    }
+}
+
+pub fn raft_tick(n: inout RaftNode) / BlockDevice + Network {
+    if not n.alive { return }
+    let now = Network.now_ms(n.net_id)
+    if n.role == RAFT_LEADER {
+        if now >= n.last_heartbeat_ms + RAFT_HEARTBEAT_MS {
+            raft_broadcast_append(inout n)
+        }
+    } else {
+        if now >= n.election_deadline_ms {
+            raft_start_prevote(inout n)
+        }
+    }
+}
+
+pub fn raft_propose(n: inout RaftNode, op: u8, key: u64, val: u64) -> i64 / BlockDevice + Network {
+    if not n.alive or n.role != RAFT_LEADER { return -1 }
+    let idx = raft_append_local(inout n, op, key, val)
+    if idx <= 0 { return -1 }
+    n.match_index[usize(n.node_id)] = u64(idx)
+    n.next_index[usize(n.node_id)] = u64(idx) + 1
+    if popcnt(n.config_mask) == 1 and raft_in_config(n, n.node_id) {
+        n.commit_index = u64(idx)
+        metrics_set(n.metrics, MET_RAFT_COMMIT_INDEX, n.commit_index)
+        let _a = raft_apply_committed(inout n)
+        return idx
+    }
+    raft_broadcast_append(inout n)
+    return idx
+}
+
+// Single-server dynamic membership changes (Raft §6): at most one uncommitted change at a time.
+pub fn raft_propose_add_node(n: inout RaftNode, node_id: u32) -> i64 / BlockDevice + Network {
+    if not n.alive or n.role != RAFT_LEADER or n.config_pending { return -1 }
+    if usize(node_id) >= RAFT_MAX_CLUSTER or raft_in_config(n, node_id) { return -1 }
+    n.next_index[usize(node_id)] = n.log_len + 1
+    n.match_index[usize(node_id)] = 0
+    return raft_propose(inout n, RAFT_OP_ADD_NODE, u64(node_id), 0)
+}
+
+pub fn raft_propose_remove_node(n: inout RaftNode, node_id: u32) -> i64 / BlockDevice + Network {
+    if not n.alive or n.role != RAFT_LEADER or n.config_pending { return -1 }
+    if usize(node_id) >= RAFT_MAX_CLUSTER or not raft_in_config(n, node_id) or popcnt(n.config_mask) <= 1 { return -1 }
+    return raft_propose(inout n, RAFT_OP_REMOVE_NODE, u64(node_id), 0)
+}
+
+fn raft_advance_commit_leader(n: inout RaftNode) / BlockDevice {
+    let quorum = raft_quorum(n)
+    var c = n.log_len
+    while c > n.commit_index and c > n.snapshot_index {
+        if raft_log_term_at(n, c) == n.current_term {
+            var cnt: u64 = 0
+            var i: u32 = 0
+            while usize(i) < RAFT_MAX_CLUSTER {
+                if raft_in_config(n, i) {
+                    if i == n.node_id or n.match_index[usize(i)] >= c {
+                        cnt += 1
+                    }
+                }
+                i += 1
+            }
+            if cnt >= quorum {
+                n.commit_index = c
+                metrics_set(n.metrics, MET_RAFT_COMMIT_INDEX, c)
+                let _a = raft_apply_committed(inout n)
+                return
+            }
+        }
+        c -= 1
+    }
+}
+
+fn raft_send_vote_resp_typed(n: inout RaftNode, msg_type: u8, to_node: u32, granted: bool) / Network {
+    var g: u8 = 0
+    if granted { g = 1 }
+    let resp = RequestVoteResp { term: n.current_term, vote_granted: g, pad: [0; 7] }
+    var buf: [u8; 48] = [0; 48]
+    let mlen = raft_encode_vote_resp_group((&buf[0]) as *mut u8, msg_type, n.group_id, n.node_id, resp)
+    let _e = Network.send(n.net_id, to_node, (&buf[0]) as *u8, u64(mlen))
+}
+
+fn raft_send_append_resp(n: inout RaftNode, to_node: u32, success: bool, match_idx: u64, conflict_idx: u64) / Network {
+    var s: u8 = 0
+    if success { s = 1 }
+    let resp = AppendEntriesResp {
+        term: n.current_term,
+        match_index: match_idx,
+        conflict_index: conflict_idx,
+        success: s,
+        pad: [0; 7],
+    }
+    var buf: [u8; 64] = [0; 64]
+    let mlen = raft_encode_append_resp_group((&buf[0]) as *mut u8, n.group_id, n.node_id, resp)
+    let _e = Network.send(n.net_id, to_node, (&buf[0]) as *u8, u64(mlen))
+}
+
+fn raft_send_snap_resp(n: inout RaftNode, to_node: u32, success: bool, match_idx: u64, next_off: u32) / Network {
+    var s: u8 = 0
+    if success { s = 1 }
+    let resp = InstallSnapshotResp { term: n.current_term, match_index: match_idx, next_offset: next_off, success: s, pad: [0; 11] }
+    var buf: [u8; 56] = [0; 56]
+    let mlen = raft_encode_snap_resp_group((&buf[0]) as *mut u8, n.group_id, n.node_id, resp)
+    let _e = Network.send(n.net_id, to_node, (&buf[0]) as *u8, u64(mlen))
+}
+
+pub fn raft_handle_msg(n: inout RaftNode, msg: *u8, total_len: usize) / BlockDevice + Network {
+    if not n.alive { return }
+    var hdr = RaftRpcHeader { msg_type: 0, flags: 0, group_id: 0, from_node: 0, payload_len: 0, crc32c: 0 }
+    if not raft_decode_header(msg, total_len, inout hdr) {
+        return
+    }
+    if hdr.group_id != n.group_id {
+        return
+    }
+    let payload = unsafe { ((msg as usize) + RAFT_HDR_SIZE) as *u8 }
+    let plen = usize(hdr.payload_len)
+    let now = Network.now_ms(n.net_id)
+
+    if hdr.msg_type == RAFT_MSG_PREVOTE_REQ {
+        var req = RequestVoteReq { term: 0, candidate_id: 0, pad0: 0, last_log_index: 0, last_log_term: 0 }
+        if not raft_decode_vote_req(payload, plen, inout req) { return }
+        // Never step down or bump current_term on PreVote; reject while leader lease is active!
+        if req.term < n.current_term or now < n.leader_lease_ms {
+            raft_send_vote_resp_typed(inout n, RAFT_MSG_PREVOTE_RESP, hdr.from_node, false)
+            return
+        }
+        let my_lt = raft_last_log_term(n)
+        let up_to_date = req.last_log_term > my_lt or (req.last_log_term == my_lt and req.last_log_index >= n.log_len)
+        raft_send_vote_resp_typed(inout n, RAFT_MSG_PREVOTE_RESP, hdr.from_node, up_to_date)
+        return
+    }
+
+    if hdr.msg_type == RAFT_MSG_PREVOTE_RESP {
+        var resp = RequestVoteResp { term: 0, vote_granted: 0, pad: [0; 7] }
+        if not raft_decode_vote_resp(payload, plen, inout resp) { return }
+        if resp.term > n.current_term {
+            let _sd = raft_step_down(inout n, resp.term)
+            return
+        }
+        if n.role != RAFT_PRE_CANDIDATE { return }
+        if resp.vote_granted != 0 and raft_in_config(n, hdr.from_node) {
+            n.pre_votes_mask = n.pre_votes_mask | (u64(1) << u64(hdr.from_node))
+            if popcnt(n.pre_votes_mask & n.config_mask) >= raft_quorum(n) {
+                raft_become_candidate_real(inout n)
+            }
+        }
+        return
+    }
+
+    if hdr.msg_type == RAFT_MSG_VOTE_REQ {
+        var req = RequestVoteReq { term: 0, candidate_id: 0, pad0: 0, last_log_index: 0, last_log_term: 0 }
+        if not raft_decode_vote_req(payload, plen, inout req) { return }
+        if req.term < n.current_term {
+            raft_send_vote_resp_typed(inout n, RAFT_MSG_VOTE_RESP, hdr.from_node, false)
+            return
+        }
+        if req.term > n.current_term {
+            if not raft_step_down(inout n, req.term) { return }
+        }
+        let my_lt = raft_last_log_term(n)
+        let up_to_date = req.last_log_term > my_lt or (req.last_log_term == my_lt and req.last_log_index >= n.log_len)
+        let can_vote = n.voted_for == -1 or n.voted_for == i64(req.candidate_id)
+        if can_vote and up_to_date {
+            n.voted_for = i64(req.candidate_id)
+            if not raft_persist_meta(inout n) {
+                n.voted_for = -1
+                return
+            }
+            raft_reset_election_deadline(inout n)
+            raft_send_vote_resp_typed(inout n, RAFT_MSG_VOTE_RESP, hdr.from_node, true)
+        } else {
+            raft_send_vote_resp_typed(inout n, RAFT_MSG_VOTE_RESP, hdr.from_node, false)
+        }
+        return
+    }
+
+    if hdr.msg_type == RAFT_MSG_VOTE_RESP {
+        var resp = RequestVoteResp { term: 0, vote_granted: 0, pad: [0; 7] }
+        if not raft_decode_vote_resp(payload, plen, inout resp) { return }
+        if resp.term > n.current_term {
+            let _sd = raft_step_down(inout n, resp.term)
+            return
+        }
+        if n.role != RAFT_CANDIDATE or resp.term != n.current_term { return }
+        if resp.vote_granted != 0 and raft_in_config(n, hdr.from_node) {
+            n.votes_mask = n.votes_mask | (u64(1) << u64(hdr.from_node))
+            if popcnt(n.votes_mask & n.config_mask) >= raft_quorum(n) {
+                n.role = RAFT_LEADER
+                var i: u32 = 0
+                while usize(i) < RAFT_MAX_CLUSTER {
+                    n.next_index[usize(i)] = n.log_len + 1
+                    n.match_index[usize(i)] = 0
+                    n.snap_next_offset[usize(i)] = 0
+                    i += 1
+                }
+                n.match_index[usize(n.node_id)] = n.log_len
+                let nop_idx = raft_append_local(inout n, RAFT_OP_NOP, 0, 0)
+                if nop_idx > 0 {
+                    n.match_index[usize(n.node_id)] = u64(nop_idx)
+                    n.next_index[usize(n.node_id)] = u64(nop_idx) + 1
+                }
+                raft_broadcast_append(inout n)
+            }
+        }
+        return
+    }
+
+    if hdr.msg_type == RAFT_MSG_SNAP_REQ {
+        var req = InstallSnapshotReq { term: 0, leader_id: 0, entry_count: 0, last_included_index: 0, last_included_term: 0, config_mask: 0, offset: 0, total_count: 0, done: 0, pad: [0; 7] }
+        if not raft_decode_snap_hdr(payload, plen, inout req) { return }
+        if req.term < n.current_term {
+            let si_copy = n.snapshot_index
+            raft_send_snap_resp(inout n, hdr.from_node, false, si_copy, 0)
+            return
+        }
+        if req.term > n.current_term {
+            if not raft_step_down(inout n, req.term) { return }
+        } else if n.role != RAFT_FOLLOWER {
+            n.role = RAFT_FOLLOWER
+            n.votes_mask = 0
+            n.pre_votes_mask = 0
+        }
+        n.leader_lease_ms = now + RAFT_ELECTION_MIN_MS
+        raft_reset_election_deadline(inout n)
+        if req.last_included_index <= n.snapshot_index {
+            let si_copy = n.snapshot_index
+            raft_send_snap_resp(inout n, hdr.from_node, true, si_copy, req.total_count)
+            return
+        }
+        if usize(req.entry_count) > RAFT_SNAP_CHUNK_KV or req.offset > req.total_count or u64(req.offset) + u64(req.entry_count) > u64(req.total_count) {
+            raft_send_snap_resp(inout n, hdr.from_node, false, 0, 0)
+            return
+        }
+        if req.offset == 0 or not n.rx_snap_active or n.rx_snap_index != req.last_included_index or n.rx_snap_term != req.last_included_term {
+            raft_snapshot_free(inout n.rx_snap)
+            n.rx_snap = raft_snapshot_empty()
+            n.rx_snap.last_included_index = req.last_included_index
+            n.rx_snap.last_included_term = req.last_included_term
+            n.rx_snap.config_mask = req.config_mask
+            n.rx_snap_active = true
+            n.rx_snap_index = req.last_included_index
+            n.rx_snap_term = req.last_included_term
+            if req.offset != 0 {
+                raft_send_snap_resp(inout n, hdr.from_node, true, 0, 0)
+                return
+            }
+        }
+        if usize(req.offset) != n.rx_snap.count {
+            let want_off = u32(n.rx_snap.count)
+            raft_send_snap_resp(inout n, hdr.from_node, true, 0, want_off)
+            return
+        }
+        if req.entry_count > 0 {
+            let base = n.rx_snap.count
+            let new_cnt = base + usize(req.entry_count)
+            raft_snapshot_reserve(inout n.rx_snap, new_cnt)
+            var i: usize = 0
+            while i < usize(req.entry_count) {
+                let off = RAFT_SNAP_HDR_SIZE + i * RAFT_SNAP_KV_SIZE
+                unsafe {
+                    let sp = ((payload as usize) + off) as *u64
+                    n.rx_snap.keys[base + i] = sp[0]
+                    n.rx_snap.vals[base + i] = sp[1]
+                }
+                i += 1
+            }
+            n.rx_snap.count = new_cnt
+        }
+        if req.done == 0 {
+            let nxt_off = u32(n.rx_snap.count)
+            raft_send_snap_resp(inout n, hdr.from_node, true, 0, nxt_off)
+            return
+        }
+        if n.rx_snap.count != usize(req.total_count) {
+            raft_snapshot_free(inout n.rx_snap)
+            n.rx_snap_active = false
+            raft_send_snap_resp(inout n, hdr.from_node, false, 0, 0)
+            return
+        }
+        let new_snap_pages = raft_snapshot_total_pages(n.rx_snap.count)
+        let old_log_pages = raft_log_page_count(n.log_len - n.snapshot_index)
+        var new_snap_start: u64 = 2
+        var new_log_start: u64 = RAFT_LOG_START_PAGE
+        raft_plan_cow_layout(
+            n.snap_start_page,
+            n.snap_page_count,
+            n.log_start_page,
+            old_log_pages,
+            new_snap_pages,
+            0,
+            inout new_snap_start,
+            inout new_log_start,
+        )
+        if not io_is_ok(raft_snapshot_save_at(n.dev, new_snap_start, n.rx_snap)) {
+            raft_snapshot_free(inout n.rx_snap)
+            n.rx_snap_active = false
+            let si_copy = n.snapshot_index
+            raft_send_snap_resp(inout n, hdr.from_node, false, si_copy, 0)
+            return
+        }
+        let old_snap_i = n.snapshot_index
+        let old_snap_t = n.snapshot_term
+        let old_ssp = n.snap_start_page
+        let old_spc = n.snap_page_count
+        let old_lsp = n.log_start_page
+        let old_log_len = n.log_len
+        let old_cfg = n.config_mask
+        n.snapshot_index = n.rx_snap.last_included_index
+        n.snapshot_term = n.rx_snap.last_included_term
+        n.snap_start_page = new_snap_start
+        n.snap_page_count = new_snap_pages
+        n.log_start_page = new_log_start
+        if n.rx_snap.config_mask != 0 {
+            n.config_mask = n.rx_snap.config_mask
+        }
+        n.log_len = n.rx_snap.last_included_index
+        if not raft_persist_meta(inout n) {
+            n.snapshot_index = old_snap_i
+            n.snapshot_term = old_snap_t
+            n.snap_start_page = old_ssp
+            n.snap_page_count = old_spc
+            n.log_start_page = old_lsp
+            n.log_len = old_log_len
+            n.config_mask = old_cfg
+            raft_snapshot_free(inout n.rx_snap)
+            n.rx_snap_active = false
+            let si_copy = n.snapshot_index
+            raft_send_snap_resp(inout n, hdr.from_node, false, si_copy, 0)
+            return
+        }
+        raft_snapshot_apply(n.rx_snap, n.mvcc)
+        if n.rx_snap.config_mask != 0 {
+            n.committed_config_mask = n.rx_snap.config_mask
+        }
+        n.commit_index = n.rx_snap.last_included_index
+        n.last_applied = n.rx_snap.last_included_index
+        n.config_pending = false
+        unsafe { n.log[0] = RaftLogEntry { term: n.rx_snap.last_included_term, key: 0, val: 0, op: RAFT_OP_NOP, pad0: 0, pad1: 0, crc32c: 0 } }
+        let applied_idx = n.rx_snap.last_included_index
+        raft_snapshot_free(inout n.rx_snap)
+        n.rx_snap_active = false
+        metrics_set(n.metrics, MET_RAFT_COMMIT_INDEX, n.commit_index)
+        raft_send_snap_resp(inout n, hdr.from_node, true, applied_idx, req.total_count)
+        return
+    }
+
+    if hdr.msg_type == RAFT_MSG_SNAP_RESP {
+        var resp = InstallSnapshotResp { term: 0, match_index: 0, next_offset: 0, success: 0, pad: [0; 11] }
+        if not raft_decode_snap_resp(payload, plen, inout resp) { return }
+        if resp.term > n.current_term {
+            let _sd = raft_step_down(inout n, resp.term)
+            return
+        }
+        if n.role != RAFT_LEADER or resp.term != n.current_term or usize(hdr.from_node) >= RAFT_MAX_CLUSTER { return }
+        let fi = usize(hdr.from_node)
+        if resp.success != 0 {
+            if resp.match_index >= n.snapshot_index and resp.match_index > 0 {
+                if resp.match_index > n.match_index[fi] {
+                    n.match_index[fi] = resp.match_index
+                }
+                if n.match_index[fi] + 1 > n.next_index[fi] {
+                    n.next_index[fi] = n.match_index[fi] + 1
+                }
+                n.snap_next_offset[fi] = 0
+            } else {
+                n.snap_next_offset[fi] = resp.next_offset
+                if n.next_index[fi] <= n.snapshot_index {
+                    raft_send_snapshot_to(inout n, hdr.from_node)
+                }
+            }
+        } else {
+            n.snap_next_offset[fi] = 0
+        }
+        return
+    }
+
+    if hdr.msg_type == RAFT_MSG_APPEND_REQ {
+        var req = AppendEntriesReq { term: 0, leader_id: 0, entry_count: 0, prev_log_index: 0, prev_log_term: 0, leader_commit: 0, req_seq: 0 }
+        if not raft_decode_append_hdr(payload, plen, inout req) { return }
+        if req.term < n.current_term {
+            let cidx = n.snapshot_index + 1
+            raft_send_append_resp(inout n, hdr.from_node, false, 0, cidx)
+            return
+        }
+        if req.term > n.current_term {
+            if not raft_step_down(inout n, req.term) { return }
+        } else if n.role != RAFT_FOLLOWER {
+            n.role = RAFT_FOLLOWER
+            n.votes_mask = 0
+            n.pre_votes_mask = 0
+        }
+        n.leader_lease_ms = now + RAFT_ELECTION_MIN_MS
+        raft_reset_election_deadline(inout n)
+
+        if req.prev_log_index < n.snapshot_index {
+            let si_copy = n.snapshot_index
+            raft_send_append_resp(inout n, hdr.from_node, true, si_copy, 0)
+            return
+        }
+        if req.prev_log_index > n.log_len {
+            raft_send_append_resp(inout n, hdr.from_node, false, 0, n.log_len + 1)
+            return
+        }
+        if req.prev_log_index > 0 {
+            let have_t = raft_log_term_at(n, req.prev_log_index)
+            if have_t != req.prev_log_term {
+                var cidx = req.prev_log_index
+                while cidx > n.snapshot_index + 1 and raft_log_term_at(n, cidx - 1) == have_t {
+                    cidx -= 1
+                }
+                raft_send_append_resp(inout n, hdr.from_node, false, 0, cidx)
+                return
+            }
+        }
+
+        var first_dirty: u64 = 0
+        var last_dirty: u64 = 0
+        var i: u32 = 0
+        while i < req.entry_count {
+            let eoff = RAFT_APPEND_HDR_SIZE + usize(i) * RAFT_ENTRY_SIZE
+            var ent = RaftLogEntry { term: 0, key: 0, val: 0, op: 0, pad0: 0, pad1: 0, crc32c: 0 }
+            let eok = unsafe { raft_decode_entry(((payload as usize) + eoff) as *u8, inout ent) }
+            if not eok { return }
+            let idx = req.prev_log_index + 1 + u64(i)
+            if idx <= n.snapshot_index {
+                i += 1
+                continue
+            }
+            let rel = idx - n.snapshot_index
+            if idx <= n.log_len {
+                if raft_log_term_at(n, idx) != ent.term {
+                    n.log_len = idx - 1
+                    raft_grow_log_rel(inout n, rel)
+                    unsafe { n.log[usize(rel)] = ent }
+                    n.log_len = idx
+                    if ent.op == RAFT_OP_ADD_NODE or ent.op == RAFT_OP_REMOVE_NODE {
+                        raft_apply_config_entry(inout n, ent.op, ent.key)
+                    }
+                    if first_dirty == 0 { first_dirty = idx }
+                    last_dirty = idx
+                }
+            } else {
+                raft_grow_log_rel(inout n, rel)
+                unsafe { n.log[usize(rel)] = ent }
+                n.log_len = idx
+                if ent.op == RAFT_OP_ADD_NODE or ent.op == RAFT_OP_REMOVE_NODE {
+                    raft_apply_config_entry(inout n, ent.op, ent.key)
+                }
+                if first_dirty == 0 { first_dirty = idx }
+                last_dirty = idx
+            }
+            i += 1
+        }
+        if first_dirty > 0 {
+            let serr = raft_storage_sync_range(n.dev, n.log_start_page, n.log as *RaftLogEntry, n.snapshot_index, n.log_len, first_dirty, last_dirty)
+            if not io_is_ok(serr) { return }
+            if not raft_persist_meta(inout n) { return }
+            raft_recompute_config_pending(inout n)
+        }
+        let verified_end = req.prev_log_index + u64(req.entry_count)
+        if req.leader_commit > n.commit_index {
+            var new_c = req.leader_commit
+            if verified_end < new_c { new_c = verified_end }
+            if new_c > n.log_len { new_c = n.log_len }
+            if new_c > n.commit_index {
+                n.commit_index = new_c
+                metrics_set(n.metrics, MET_RAFT_COMMIT_INDEX, new_c)
+                let _a = raft_apply_committed(inout n)
+            }
+        }
+        raft_send_append_resp(inout n, hdr.from_node, true, verified_end, 0)
+        return
+    }
+
+    if hdr.msg_type == RAFT_MSG_APPEND_RESP {
+        var resp = AppendEntriesResp { term: 0, match_index: 0, conflict_index: 0, success: 0, pad: [0; 7] }
+        if not raft_decode_append_resp(payload, plen, inout resp) { return }
+        if resp.term > n.current_term {
+            let _sd = raft_step_down(inout n, resp.term)
+            return
+        }
+        if n.role != RAFT_LEADER or resp.term != n.current_term { return }
+        if usize(hdr.from_node) >= RAFT_MAX_CLUSTER { return }
+        let fi = usize(hdr.from_node)
+        if resp.success != 0 {
+            if resp.match_index > n.match_index[fi] {
+                n.match_index[fi] = resp.match_index
+            }
+            if n.match_index[fi] + 1 > n.next_index[fi] {
+                n.next_index[fi] = n.match_index[fi] + 1
+            }
+            raft_advance_commit_leader(inout n)
+        } else {
+            var nxt = n.next_index[fi]
+            if nxt > 1 { nxt -= 1 }
+            if resp.conflict_index >= 1 and resp.conflict_index < nxt {
+                nxt = resp.conflict_index
+            }
+            if nxt < 1 { nxt = 1 }
+            n.next_index[fi] = nxt
+        }
+    }
+}

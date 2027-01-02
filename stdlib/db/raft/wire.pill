@@ -1,0 +1,449 @@
+// stdlib/db/raft/wire.pill — @packed Raft RPC wire structs, 32B log entries, Pre-Vote & InstallSnapshot codecs
+
+import std.crypto.crc32c { crc32c_bytes, crc32c_mask }
+import std.io.wire { read_u32_le, write_u32_le, read_u64_le, write_u64_le }
+
+pub const RAFT_MSG_VOTE_REQ: u8 = 1
+pub const RAFT_MSG_VOTE_RESP: u8 = 2
+pub const RAFT_MSG_APPEND_REQ: u8 = 3
+pub const RAFT_MSG_APPEND_RESP: u8 = 4
+pub const RAFT_MSG_PREVOTE_REQ: u8 = 5
+pub const RAFT_MSG_PREVOTE_RESP: u8 = 6
+pub const RAFT_MSG_SNAP_REQ: u8 = 7
+pub const RAFT_MSG_SNAP_RESP: u8 = 8
+
+pub const RAFT_OP_NOP: u8 = 0
+pub const RAFT_OP_PUT: u8 = 1
+pub const RAFT_OP_DEL: u8 = 2
+pub const RAFT_OP_ADD_NODE: u8 = 3
+pub const RAFT_OP_REMOVE_NODE: u8 = 4
+
+pub const RAFT_ENTRY_SIZE: usize = 32
+pub const RAFT_HDR_SIZE: usize = 16
+pub const RAFT_VOTE_REQ_SIZE: usize = 32
+pub const RAFT_VOTE_RESP_SIZE: usize = 16
+pub const RAFT_APPEND_HDR_SIZE: usize = 48
+pub const RAFT_APPEND_RESP_SIZE: usize = 32
+pub const RAFT_SNAP_HDR_SIZE: usize = 56
+pub const RAFT_SNAP_KV_SIZE: usize = 16
+pub const RAFT_SNAP_CHUNK_KV: usize = 128
+pub const RAFT_SNAP_RESP_SIZE: usize = 32
+
+@packed
+@no_padding
+pub struct RaftRpcHeader {
+    pub msg_type: u8,
+    pub flags: u8,
+    pub group_id: u16,
+    pub from_node: u32,
+    pub payload_len: u32,
+    pub crc32c: u32,
+}
+
+@packed
+@no_padding
+pub struct RaftLogEntry {
+    pub term: u64,
+    pub key: u64,
+    pub val: u64,
+    pub op: u8,
+    pub pad0: u8,
+    pub pad1: u16,
+    pub crc32c: u32,
+}
+
+@packed
+@no_padding
+pub struct RequestVoteReq {
+    pub term: u64,
+    pub candidate_id: u32,
+    pub pad0: u32,
+    pub last_log_index: u64,
+    pub last_log_term: u64,
+}
+
+@packed
+@no_padding
+pub struct RequestVoteResp {
+    pub term: u64,
+    pub vote_granted: u8,
+    pub pad: [u8; 7],
+}
+
+@packed
+@no_padding
+pub struct AppendEntriesReq {
+    pub term: u64,
+    pub leader_id: u32,
+    pub entry_count: u32,
+    pub prev_log_index: u64,
+    pub prev_log_term: u64,
+    pub leader_commit: u64,
+    pub req_seq: u64,
+}
+
+@packed
+@no_padding
+pub struct AppendEntriesResp {
+    pub term: u64,
+    pub match_index: u64,
+    pub conflict_index: u64,
+    pub success: u8,
+    pub pad: [u8; 7],
+}
+
+@packed
+@no_padding
+pub struct InstallSnapshotReq {
+    pub term: u64,
+    pub leader_id: u32,
+    pub entry_count: u32,
+    pub last_included_index: u64,
+    pub last_included_term: u64,
+    pub config_mask: u64,
+    pub offset: u32,
+    pub total_count: u32,
+    pub done: u8,
+    pub pad: [u8; 7],
+}
+
+@packed
+@no_padding
+pub struct InstallSnapshotResp {
+    pub term: u64,
+    pub match_index: u64,
+    pub next_offset: u32,
+    pub success: u8,
+    pub pad: [u8; 11],
+}
+
+@packed
+@no_padding
+pub struct RaftSnapKv {
+    pub key: u64,
+    pub val: u64,
+}
+
+pub const RAFT_HDR_SZ_CHK: usize = @size_of(RaftRpcHeader)
+pub const RAFT_ENTRY_SZ_CHK: usize = @size_of(RaftLogEntry)
+pub const RAFT_VREQ_SZ_CHK: usize = @size_of(RequestVoteReq)
+pub const RAFT_VRESP_SZ_CHK: usize = @size_of(RequestVoteResp)
+pub const RAFT_AREQ_SZ_CHK: usize = @size_of(AppendEntriesReq)
+pub const RAFT_ARESP_SZ_CHK: usize = @size_of(AppendEntriesResp)
+pub const RAFT_SREQ_SZ_CHK: usize = @size_of(InstallSnapshotReq)
+pub const RAFT_SRESP_SZ_CHK: usize = @size_of(InstallSnapshotResp)
+pub const RAFT_SKV_SZ_CHK: usize = @size_of(RaftSnapKv)
+
+const A_RHDR1: [u8; RAFT_HDR_SZ_CHK - 16] = [0; 0]
+const A_RHDR2: [u8; 16 - RAFT_HDR_SZ_CHK] = [0; 0]
+const A_RENT1: [u8; RAFT_ENTRY_SZ_CHK - 32] = [0; 0]
+const A_RENT2: [u8; 32 - RAFT_ENTRY_SZ_CHK] = [0; 0]
+const A_VREQ1: [u8; RAFT_VREQ_SZ_CHK - 32] = [0; 0]
+const A_VREQ2: [u8; 32 - RAFT_VREQ_SZ_CHK] = [0; 0]
+const A_VRESP1: [u8; RAFT_VRESP_SZ_CHK - 16] = [0; 0]
+const A_VRESP2: [u8; 16 - RAFT_VRESP_SZ_CHK] = [0; 0]
+const A_AREQ1: [u8; RAFT_AREQ_SZ_CHK - 48] = [0; 0]
+const A_AREQ2: [u8; 48 - RAFT_AREQ_SZ_CHK] = [0; 0]
+const A_ARESP1: [u8; RAFT_ARESP_SZ_CHK - 32] = [0; 0]
+const A_ARESP2: [u8; 32 - RAFT_ARESP_SZ_CHK] = [0; 0]
+const A_SREQ1: [u8; RAFT_SREQ_SZ_CHK - 56] = [0; 0]
+const A_SREQ2: [u8; 56 - RAFT_SREQ_SZ_CHK] = [0; 0]
+const A_SRESP1: [u8; RAFT_SRESP_SZ_CHK - 32] = [0; 0]
+const A_SRESP2: [u8; 32 - RAFT_SRESP_SZ_CHK] = [0; 0]
+const A_SKV1: [u8; RAFT_SKV_SZ_CHK - 16] = [0; 0]
+const A_SKV2: [u8; 16 - RAFT_SKV_SZ_CHK] = [0; 0]
+
+pub pea fn raft_entry_stamp(e: inout RaftLogEntry) {
+    unsafe {
+        e.pad0 = 0
+        e.pad1 = 0
+        let p = (&e.term) as *u8
+        e.crc32c = crc32c_mask(crc32c_bytes(p, 28))
+    }
+}
+
+pub pea fn raft_entry_valid(e: let RaftLogEntry) -> bool {
+    unsafe {
+        let p = (&e.term) as *u8
+        return crc32c_mask(crc32c_bytes(p, 28)) == e.crc32c
+    }
+}
+
+pub pea fn raft_encode_entry(dst: *mut u8, e: let RaftLogEntry) {
+    var tmp = e
+    raft_entry_stamp(inout tmp)
+    unsafe {
+        write_u64_le(dst, tmp.term)
+        write_u64_le(((dst as usize) + 8) as *mut u8, tmp.key)
+        write_u64_le(((dst as usize) + 16) as *mut u8, tmp.val)
+        dst[24] = tmp.op
+        dst[25] = 0
+        dst[26] = 0
+        dst[27] = 0
+        write_u32_le(((dst as usize) + 28) as *mut u8, tmp.crc32c)
+    }
+}
+
+pub pea fn raft_decode_entry(src: *u8, out: inout RaftLogEntry) -> bool {
+    unsafe {
+        let e = RaftLogEntry {
+            term: read_u64_le(src),
+            key: read_u64_le(((src as usize) + 8) as *u8),
+            val: read_u64_le(((src as usize) + 16) as *u8),
+            op: src[24],
+            pad0: src[25],
+            pad1: u16(src[26]) | (u16(src[27]) << 8),
+            crc32c: read_u32_le(((src as usize) + 28) as *u8),
+        }
+        if not raft_entry_valid(e) { return false }
+        out = e
+        return true
+    }
+}
+
+pub pea fn raft_encode_frame_group(dst: *mut u8, msg_type: u8, group_id: u16, from_node: u32, payload_len: u32) {
+    unsafe {
+        dst[0] = msg_type
+        dst[1] = 0
+        dst[2] = u8(group_id & 0xFF)
+        dst[3] = u8((group_id >> 8) & 0xFF)
+        write_u32_le(((dst as usize) + 4) as *mut u8, from_node)
+        write_u32_le(((dst as usize) + 8) as *mut u8, payload_len)
+        var crc: u32 = 0
+        if payload_len > 0 {
+            crc = crc32c_mask(crc32c_bytes(((dst as usize) + RAFT_HDR_SIZE) as *u8, u64(payload_len)))
+        } else {
+            crc = crc32c_mask(0)
+        }
+        write_u32_le(((dst as usize) + 12) as *mut u8, crc)
+    }
+}
+
+pub pea fn raft_encode_frame(dst: *mut u8, msg_type: u8, from_node: u32, payload_len: u32) {
+    raft_encode_frame_group(dst, msg_type, 0, from_node, payload_len)
+}
+
+pub pea fn raft_decode_header(src: *u8, total_len: usize, out: inout RaftRpcHeader) -> bool {
+    if total_len < RAFT_HDR_SIZE { return false }
+    unsafe {
+        let plen = read_u32_le(((src as usize) + 8) as *u8)
+        if RAFT_HDR_SIZE + usize(plen) != total_len { return false }
+        let want_crc = read_u32_le(((src as usize) + 12) as *u8)
+        var got_crc: u32 = 0
+        if plen > 0 {
+            got_crc = crc32c_mask(crc32c_bytes(((src as usize) + RAFT_HDR_SIZE) as *u8, u64(plen)))
+        } else {
+            got_crc = crc32c_mask(0)
+        }
+        if got_crc != want_crc { return false }
+        out = RaftRpcHeader {
+            msg_type: src[0],
+            flags: src[1],
+            group_id: u16(src[2]) | (u16(src[3]) << 8),
+            from_node: read_u32_le(((src as usize) + 4) as *u8),
+            payload_len: plen,
+            crc32c: want_crc,
+        }
+        return true
+    }
+}
+
+pub pea fn raft_encode_vote_req_group(dst: *mut u8, msg_type: u8, group_id: u16, from_node: u32, r: let RequestVoteReq) -> usize {
+    unsafe {
+        let p = ((dst as usize) + RAFT_HDR_SIZE) as *mut u8
+        write_u64_le(p, r.term)
+        write_u32_le(((p as usize) + 8) as *mut u8, r.candidate_id)
+        write_u32_le(((p as usize) + 12) as *mut u8, 0)
+        write_u64_le(((p as usize) + 16) as *mut u8, r.last_log_index)
+        write_u64_le(((p as usize) + 24) as *mut u8, r.last_log_term)
+        raft_encode_frame_group(dst, msg_type, group_id, from_node, u32(RAFT_VOTE_REQ_SIZE))
+        return RAFT_HDR_SIZE + RAFT_VOTE_REQ_SIZE
+    }
+}
+
+pub pea fn raft_encode_vote_req_typed(dst: *mut u8, msg_type: u8, from_node: u32, r: let RequestVoteReq) -> usize {
+    return raft_encode_vote_req_group(dst, msg_type, 0, from_node, r)
+}
+
+pub pea fn raft_encode_vote_req(dst: *mut u8, from_node: u32, r: let RequestVoteReq) -> usize {
+    return raft_encode_vote_req_typed(dst, RAFT_MSG_VOTE_REQ, from_node, r)
+}
+
+pub pea fn raft_decode_vote_req(payload: *u8, plen: usize, out: inout RequestVoteReq) -> bool {
+    if plen != RAFT_VOTE_REQ_SIZE { return false }
+    unsafe {
+        out = RequestVoteReq {
+            term: read_u64_le(payload),
+            candidate_id: read_u32_le(((payload as usize) + 8) as *u8),
+            pad0: 0,
+            last_log_index: read_u64_le(((payload as usize) + 16) as *u8),
+            last_log_term: read_u64_le(((payload as usize) + 24) as *u8),
+        }
+        return true
+    }
+}
+
+pub pea fn raft_encode_vote_resp_group(dst: *mut u8, msg_type: u8, group_id: u16, from_node: u32, r: let RequestVoteResp) -> usize {
+    unsafe {
+        let p = ((dst as usize) + RAFT_HDR_SIZE) as *mut u8
+        write_u64_le(p, r.term)
+        p[8] = r.vote_granted
+        var i: usize = 9
+        while i < 16 { p[i] = 0; i += 1 }
+        raft_encode_frame_group(dst, msg_type, group_id, from_node, u32(RAFT_VOTE_RESP_SIZE))
+        return RAFT_HDR_SIZE + RAFT_VOTE_RESP_SIZE
+    }
+}
+
+pub pea fn raft_encode_vote_resp_typed(dst: *mut u8, msg_type: u8, from_node: u32, r: let RequestVoteResp) -> usize {
+    return raft_encode_vote_resp_group(dst, msg_type, 0, from_node, r)
+}
+
+pub pea fn raft_encode_vote_resp(dst: *mut u8, from_node: u32, r: let RequestVoteResp) -> usize {
+    return raft_encode_vote_resp_typed(dst, RAFT_MSG_VOTE_RESP, from_node, r)
+}
+
+pub pea fn raft_decode_vote_resp(payload: *u8, plen: usize, out: inout RequestVoteResp) -> bool {
+    if plen != RAFT_VOTE_RESP_SIZE { return false }
+    unsafe {
+        out = RequestVoteResp {
+            term: read_u64_le(payload),
+            vote_granted: payload[8],
+            pad: [0; 7],
+        }
+        return true
+    }
+}
+
+pub pea fn raft_encode_append_hdr(dst: *mut u8, r: let AppendEntriesReq) {
+    unsafe {
+        let p = ((dst as usize) + RAFT_HDR_SIZE) as *mut u8
+        write_u64_le(p, r.term)
+        write_u32_le(((p as usize) + 8) as *mut u8, r.leader_id)
+        write_u32_le(((p as usize) + 12) as *mut u8, r.entry_count)
+        write_u64_le(((p as usize) + 16) as *mut u8, r.prev_log_index)
+        write_u64_le(((p as usize) + 24) as *mut u8, r.prev_log_term)
+        write_u64_le(((p as usize) + 32) as *mut u8, r.leader_commit)
+        write_u64_le(((p as usize) + 40) as *mut u8, r.req_seq)
+    }
+}
+
+pub pea fn raft_decode_append_hdr(payload: *u8, plen: usize, out: inout AppendEntriesReq) -> bool {
+    if plen < RAFT_APPEND_HDR_SIZE { return false }
+    unsafe {
+        let ec = read_u32_le(((payload as usize) + 12) as *u8)
+        if RAFT_APPEND_HDR_SIZE + usize(ec) * RAFT_ENTRY_SIZE != plen { return false }
+        out = AppendEntriesReq {
+            term: read_u64_le(payload),
+            leader_id: read_u32_le(((payload as usize) + 8) as *u8),
+            entry_count: ec,
+            prev_log_index: read_u64_le(((payload as usize) + 16) as *u8),
+            prev_log_term: read_u64_le(((payload as usize) + 24) as *u8),
+            leader_commit: read_u64_le(((payload as usize) + 32) as *u8),
+            req_seq: read_u64_le(((payload as usize) + 40) as *u8),
+        }
+        return true
+    }
+}
+
+pub pea fn raft_encode_append_resp_group(dst: *mut u8, group_id: u16, from_node: u32, r: let AppendEntriesResp) -> usize {
+    unsafe {
+        let p = ((dst as usize) + RAFT_HDR_SIZE) as *mut u8
+        write_u64_le(p, r.term)
+        write_u64_le(((p as usize) + 8) as *mut u8, r.match_index)
+        write_u64_le(((p as usize) + 16) as *mut u8, r.conflict_index)
+        p[24] = r.success
+        var i: usize = 25
+        while i < 32 { p[i] = 0; i += 1 }
+        raft_encode_frame_group(dst, RAFT_MSG_APPEND_RESP, group_id, from_node, u32(RAFT_APPEND_RESP_SIZE))
+        return RAFT_HDR_SIZE + RAFT_APPEND_RESP_SIZE
+    }
+}
+
+pub pea fn raft_encode_append_resp(dst: *mut u8, from_node: u32, r: let AppendEntriesResp) -> usize {
+    return raft_encode_append_resp_group(dst, 0, from_node, r)
+}
+
+pub pea fn raft_decode_append_resp(payload: *u8, plen: usize, out: inout AppendEntriesResp) -> bool {
+    if plen != RAFT_APPEND_RESP_SIZE { return false }
+    unsafe {
+        out = AppendEntriesResp {
+            term: read_u64_le(payload),
+            match_index: read_u64_le(((payload as usize) + 8) as *u8),
+            conflict_index: read_u64_le(((payload as usize) + 16) as *u8),
+            success: payload[24],
+            pad: [0; 7],
+        }
+        return true
+    }
+}
+
+pub pea fn raft_encode_snap_hdr(dst: *mut u8, r: let InstallSnapshotReq) {
+    unsafe {
+        let p = ((dst as usize) + RAFT_HDR_SIZE) as *mut u8
+        write_u64_le(p, r.term)
+        write_u32_le(((p as usize) + 8) as *mut u8, r.leader_id)
+        write_u32_le(((p as usize) + 12) as *mut u8, r.entry_count)
+        write_u64_le(((p as usize) + 16) as *mut u8, r.last_included_index)
+        write_u64_le(((p as usize) + 24) as *mut u8, r.last_included_term)
+        write_u64_le(((p as usize) + 32) as *mut u8, r.config_mask)
+        write_u32_le(((p as usize) + 40) as *mut u8, r.offset)
+        write_u32_le(((p as usize) + 44) as *mut u8, r.total_count)
+        p[48] = r.done
+        var i: usize = 49
+        while i < 56 { p[i] = 0; i += 1 }
+    }
+}
+
+pub pea fn raft_decode_snap_hdr(payload: *u8, plen: usize, out: inout InstallSnapshotReq) -> bool {
+    if plen < RAFT_SNAP_HDR_SIZE { return false }
+    unsafe {
+        let ec = read_u32_le(((payload as usize) + 12) as *u8)
+        if RAFT_SNAP_HDR_SIZE + usize(ec) * RAFT_SNAP_KV_SIZE != plen { return false }
+        out = InstallSnapshotReq {
+            term: read_u64_le(payload),
+            leader_id: read_u32_le(((payload as usize) + 8) as *u8),
+            entry_count: ec,
+            last_included_index: read_u64_le(((payload as usize) + 16) as *u8),
+            last_included_term: read_u64_le(((payload as usize) + 24) as *u8),
+            config_mask: read_u64_le(((payload as usize) + 32) as *u8),
+            offset: read_u32_le(((payload as usize) + 40) as *u8),
+            total_count: read_u32_le(((payload as usize) + 44) as *u8),
+            done: payload[48],
+            pad: [0; 7],
+        }
+        return true
+    }
+}
+
+pub pea fn raft_encode_snap_resp_group(dst: *mut u8, group_id: u16, from_node: u32, r: let InstallSnapshotResp) -> usize {
+    unsafe {
+        let p = ((dst as usize) + RAFT_HDR_SIZE) as *mut u8
+        write_u64_le(p, r.term)
+        write_u64_le(((p as usize) + 8) as *mut u8, r.match_index)
+        write_u32_le(((p as usize) + 16) as *mut u8, r.next_offset)
+        p[20] = r.success
+        var i: usize = 21
+        while i < 32 { p[i] = 0; i += 1 }
+        raft_encode_frame_group(dst, RAFT_MSG_SNAP_RESP, group_id, from_node, u32(RAFT_SNAP_RESP_SIZE))
+        return RAFT_HDR_SIZE + RAFT_SNAP_RESP_SIZE
+    }
+}
+
+pub pea fn raft_encode_snap_resp(dst: *mut u8, from_node: u32, r: let InstallSnapshotResp) -> usize {
+    return raft_encode_snap_resp_group(dst, 0, from_node, r)
+}
+
+pub pea fn raft_decode_snap_resp(payload: *u8, plen: usize, out: inout InstallSnapshotResp) -> bool {
+    if plen != RAFT_SNAP_RESP_SIZE { return false }
+    unsafe {
+        out = InstallSnapshotResp {
+            term: read_u64_le(payload),
+            match_index: read_u64_le(((payload as usize) + 8) as *u8),
+            next_offset: read_u32_le(((payload as usize) + 16) as *u8),
+            success: payload[20],
+            pad: [0; 11],
+        }
+        return true
+    }
+}

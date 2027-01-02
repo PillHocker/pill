@@ -1,0 +1,15 @@
+Stage 4 event-loop/stdlib wave, pilldb storage engine (OLC, io_uring/IOCP, OLAP, @verify, MVCC, CoW Raft, AVX2 SQL JIT, TLS 1.3 pgwire), and compiler/ARM64 fixes
+
+
+- Language & stdlib: contextual defer, @derive(Json), RwLock, UTF-16LE Windows fs,
+  linear-time regex, DEFLATE/gzip, zero-syscall Linux slab allocator, and event-loop
+  HTTP/1.1 multiplexing (IOCP/epoll)
+- Compiler & backends: @packed/@align/@soa/@no_padding/@page/@offset_of, CRC32C/bswap/
+  prefetch/SIMD byte-match intrinsics, VOP_MOVMASK/vec_filter, interval refinement
+  @verify, narrow-int MOP_VREDUCE + legacy --ast wrap-around fix, and ARM64 backend
+  upgrades (ADRP+ADD, large frames, >8 args, RORV, Linux AArch64 syscalls)
+- Storage & DB (pilldb): CoW B+Tree + CRC32C WAL + SwissTable buffer pool + DST,
+  OLC concurrency, async io_uring/IOCP block I/O, columnar OLAP, 64-shard MVCC +
+  zero-syscall epochs, crash-atomic CoW ping-pong Raft (RAFTMET4) + streaming
+  snapshots + MultiRaftNode, SQL + W^X AVX2 query JIT, and loopback pgwire with
+  constant-time hardened pure-Pill TLS 1.3 & SCRAM-SHA-256

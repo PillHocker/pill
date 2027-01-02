@@ -1,0 +1,219 @@
+// stdlib/db/query/plan.pill — Logical/physical query planner (IndexScan, MVCC-aware JIT heuristic)
+
+import std.db.sql.token { sql_decode_str_span }
+import std.db.sql.ast { * }
+import std.db.sql.index { sql_hash_text_ci }
+import std.db.sql.catalog { SqlTable, sql_find_col, sql_find_index_for_col }
+
+pub const PLAN_NONE: i32 = 0
+pub const PLAN_ROW_SCAN: i32 = 1
+pub const PLAN_SCALAR_AGG: i32 = 2
+pub const PLAN_GROUP_AGG: i32 = 3
+pub const PLAN_INDEX_SCAN: i32 = 4
+
+pub struct CompiledPredNode {
+    pub kind: u8,
+    pub op: u8,
+    pub left: i32,
+    pub right: i32,
+    pub col_idx: i32,
+    pub rhs_int: i64,
+}
+
+pub pea fn compiled_pred_zero() -> CompiledPredNode {
+    return CompiledPredNode { kind: 0, op: 0, left: -1, right: -1, col_idx: -1, rhs_int: 0 }
+}
+
+pub struct QueryPlan {
+    pub kind: i32,
+    pub table_idx: usize,
+    pub row_count: usize,
+    pub all_live: bool,
+    pub has_nulls_involved: bool,
+    pub index_slot: i32,
+    pub index_lookup_key: i64,
+    pub preds: [CompiledPredNode; 64],
+    pub pred_count: usize,
+    pub pred_root: i32,
+    pub pred_all_int: bool,
+    pub group_col_idx: i32,
+    pub group_col_is_int: bool,
+    pub agg_count: usize,
+    pub agg_kinds: [u8; 16],
+    pub agg_col_idxs: [i32; 16],
+    pub agg_all_int: bool,
+}
+
+pub pea fn query_plan_empty() -> QueryPlan {
+    return QueryPlan {
+        kind: PLAN_NONE,
+        table_idx: 0,
+        row_count: 0,
+        all_live: false,
+        has_nulls_involved: false,
+        index_slot: -1,
+        index_lookup_key: 0,
+        preds: [compiled_pred_zero(); 64],
+        pred_count: 0,
+        pred_root: -1,
+        pred_all_int: true,
+        group_col_idx: -1,
+        group_col_is_int: false,
+        agg_count: 0,
+        agg_kinds: [0; 16],
+        agg_col_idxs: [-1; 16],
+        agg_all_int: true,
+    }
+}
+
+pub fn plan_build_select(
+    src: [u8],
+    stmt: let SqlStmt,
+    tidx: usize,
+    t: *SqlTable,
+    out_plan: inout QueryPlan,
+) -> bool {
+    out_plan = query_plan_empty()
+    out_plan.table_idx = tidx
+    unsafe {
+        out_plan.row_count = t[0].row_count
+        out_plan.all_live = t[0].all_live
+    }
+
+    out_plan.pred_count = stmt.expr_count
+    out_plan.pred_root = stmt.where_root
+    var i: usize = 0
+    while i < stmt.expr_count {
+        let e = stmt.exprs[i]
+        var pn = compiled_pred_zero()
+        pn.kind = e.kind
+        pn.op = e.op
+        pn.left = e.left
+        pn.right = e.right
+        if e.kind == SQL_EXPR_IS_NULL or e.kind == SQL_EXPR_IS_NOT_NULL {
+            out_plan.has_nulls_involved = true
+            out_plan.pred_all_int = false
+        } else if e.kind == SQL_EXPR_CMP {
+            let cname = unsafe { make_slice(((src.ptr as usize) + e.col.start) as *u8, e.col.len) }
+            let ci = sql_find_col(t, cname)
+            if ci < 0 { return false }
+            pn.col_idx = ci
+            unsafe {
+                if t[0].cols[usize(ci)].has_nulls { out_plan.has_nulls_involved = true }
+            }
+            if e.has_subq and e.subq_is_correlated {
+                out_plan.pred_all_int = false
+            }
+            if e.rhs.is_str or e.rhs.is_null or e.has_subq {
+                out_plan.pred_all_int = false
+            } else {
+                unsafe {
+                    if t[0].cols[usize(ci)].col_type != SQL_COL_INT {
+                        out_plan.pred_all_int = false
+                    }
+                }
+                pn.rhs_int = e.rhs.int_val
+            }
+        }
+        out_plan.preds[i] = pn
+        i += 1
+    }
+
+    var any_agg = false
+    i = 0
+    while i < stmt.sel_count {
+        if stmt.sel_items[i].agg != SQL_AGG_NONE { any_agg = true }
+        i += 1
+    }
+
+    // Detect O(1) secondary hash index lookup for `WHERE indexed_col = <int_or_text_lit>`
+    if not any_agg and not stmt.has_group_by and stmt.where_root >= 0 {
+        let root_e = stmt.exprs[usize(stmt.where_root)]
+        if root_e.kind == SQL_EXPR_CMP and root_e.op == SQL_CMP_EQ and not root_e.rhs.is_null and not root_e.has_subq {
+            let cname = unsafe { make_slice(((src.ptr as usize) + root_e.col.start) as *u8, root_e.col.len) }
+            let ci = sql_find_col(t, cname)
+            if ci >= 0 {
+                let ix = sql_find_index_for_col(t, usize(ci))
+                if ix >= 0 {
+                    let ctype = unsafe { t[0].cols[usize(ci)].col_type }
+                    if ctype == SQL_COL_INT and not root_e.rhs.is_str {
+                        out_plan.kind = PLAN_INDEX_SCAN
+                        out_plan.index_slot = ix
+                        out_plan.index_lookup_key = root_e.rhs.int_val
+                        return true
+                    }
+                    if ctype == SQL_COL_TEXT and root_e.rhs.is_str {
+                        var ubuf: [u8; 63] = [0; 63]
+                        let ulen = sql_decode_str_span(src, root_e.rhs.str_span.start, root_e.rhs.str_span.len, inout ubuf)
+                        let h = sql_hash_text_ci(unsafe { make_slice((&ubuf[0]) as *u8, ulen) })
+                        out_plan.kind = PLAN_INDEX_SCAN
+                        out_plan.index_slot = ix
+                        out_plan.index_lookup_key = i64(h)
+                        return true
+                    }
+                }
+            }
+        }
+    }
+
+    if stmt.has_having {
+        // Run HAVING queries via the interpreter so arbitrary HAVING aggregates work cleanly.
+        out_plan.agg_all_int = false
+    }
+
+    if stmt.has_group_by {
+        out_plan.kind = PLAN_GROUP_AGG
+        let gname = unsafe { make_slice(((src.ptr as usize) + stmt.group_col.start) as *u8, stmt.group_col.len) }
+        let gi = sql_find_col(t, gname)
+        if gi < 0 { return false }
+        out_plan.group_col_idx = gi
+        unsafe {
+            out_plan.group_col_is_int = t[0].cols[usize(gi)].col_type == SQL_COL_INT
+            if t[0].cols[usize(gi)].has_nulls { out_plan.has_nulls_involved = true }
+        }
+        if not out_plan.group_col_is_int { out_plan.agg_all_int = false }
+    } else if any_agg {
+        out_plan.kind = PLAN_SCALAR_AGG
+    } else {
+        out_plan.kind = PLAN_ROW_SCAN
+        return true
+    }
+
+    var ac: usize = 0
+    i = 0
+    while i < stmt.sel_count {
+        let it = stmt.sel_items[i]
+        if it.agg != SQL_AGG_NONE {
+            out_plan.agg_kinds[ac] = it.agg
+            if it.is_star {
+                out_plan.agg_col_idxs[ac] = -1
+            } else {
+                let cname = unsafe { make_slice(((src.ptr as usize) + it.col.start) as *u8, it.col.len) }
+                let ci = sql_find_col(t, cname)
+                if ci < 0 { return false }
+                out_plan.agg_col_idxs[ac] = ci
+                unsafe {
+                    if t[0].cols[usize(ci)].col_type != SQL_COL_INT {
+                        out_plan.agg_all_int = false
+                    }
+                    if t[0].cols[usize(ci)].has_nulls { out_plan.has_nulls_involved = true }
+                }
+            }
+            ac += 1
+        }
+        i += 1
+    }
+    out_plan.agg_count = ac
+    return true
+}
+
+// Native AVX2 JIT supports BOTH clean (`all_live == true`) and MVCC versioned (`all_live == false`)
+// tables outside open write transactions, provided no referenced column has NULL bitmaps.
+pub pea fn plan_should_jit(plan: let QueryPlan, in_tx: bool) -> bool {
+    if in_tx or plan.has_nulls_involved { return false }
+    if not plan.pred_all_int or not plan.agg_all_int { return false }
+    if plan.kind != PLAN_SCALAR_AGG and plan.kind != PLAN_GROUP_AGG { return false }
+    if plan.agg_count == 0 or plan.agg_count > 8 { return false }
+    if plan.kind == PLAN_GROUP_AGG and not plan.group_col_is_int { return false }
+    return true
+}

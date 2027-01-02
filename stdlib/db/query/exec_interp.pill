@@ -1,0 +1,1174 @@
+// stdlib/db/query/exec_interp.pill — SQL execution engine, vectorized interpreter oracle & JIT dispatch
+// Supports NULL/IS [NOT] NULL (3-valued WHERE logic), secondary hash index lookups,
+// scalar subqueries folded into JIT-able constants, INNER JOIN dispatch, pg_catalog/SHOW/version(),
+// and MVCC-aware native AVX2 JIT execution.
+
+import std.core.alloc { * }
+import std.db.metrics { * }
+import std.db.mvcc.tx { mvcc_commit_ts }
+import std.db.sql.token { sql_eq_ci, sql_decode_str_span }
+import std.db.sql.ast { * }
+import std.db.sql.parser { sql_parse }
+import std.db.sql.index { sql_index_lookup }
+import std.db.sql.catalog { * }
+import std.db.query.plan { QueryPlan, query_plan_empty, PLAN_ROW_SCAN, PLAN_SCALAR_AGG, PLAN_GROUP_AGG, PLAN_INDEX_SCAN, plan_build_select, plan_should_jit }
+import std.db.query.join { exec_join }
+import std.db.query.codegen { JitExecResult, jit_compile_and_exec, jit_exec_result_free }
+
+const INT64_MIN_I: i64 = -9223372036854775807 - 1
+const INT64_MAX_I: i64 = 9223372036854775807
+
+fn eval_cmp_i64(a: i64, op: u8, b: i64) -> bool {
+    if op == SQL_CMP_EQ { return a == b }
+    if op == SQL_CMP_NE { return a != b }
+    if op == SQL_CMP_LT { return a < b }
+    if op == SQL_CMP_LE { return a <= b }
+    if op == SQL_CMP_GT { return a > b }
+    return a >= b
+}
+
+fn eval_cmp_str(a: [u8], op: u8, b: [u8]) -> bool {
+    let eq = sql_eq_ci(a, b)
+    if op == SQL_CMP_EQ { return eq }
+    if op == SQL_CMP_NE { return not eq }
+    var lim = a.len
+    if b.len < lim { lim = b.len }
+    var cmp: i32 = 0
+    var i: usize = 0
+    while i < lim {
+        if a[i] < b[i] { cmp = -1; break }
+        if a[i] > b[i] { cmp = 1; break }
+        i += 1
+    }
+    if cmp == 0 {
+        if a.len < b.len { cmp = -1 } else if a.len > b.len { cmp = 1 }
+    }
+    if op == SQL_CMP_LT { return cmp < 0 }
+    if op == SQL_CMP_LE { return cmp <= 0 }
+    if op == SQL_CMP_GT { return cmp > 0 }
+    return cmp >= 0
+}
+
+// Evaluates a single scalar subquery expression; when `outer_t` / `outer_row` are valid,
+// supports correlated `WHERE inner_col <op> outer_col`. Returns true if non-NULL result produced.
+fn eval_one_scalar_subq(
+    eng: let SqlEngine,
+    src: [u8],
+    e: let SqlExprNode,
+    outer_t: *SqlTable,
+    outer_row: usize,
+    out_val: inout i64,
+    out_is_null: inout bool,
+    err_out: inout [u8],
+) -> bool {
+    let stname = unsafe { make_slice(((src.ptr as usize) + e.subq_table.start) as *u8, e.subq_table.len) }
+    let stidx_i = sql_find_table(eng, stname)
+    if stidx_i < 0 {
+        err_out = "subquery table does not exist"
+        return false
+    }
+    let stp = unsafe { &eng.tables[usize(stidx_i)] }
+    var sci: i32 = -1
+    if not e.subq_is_star {
+        let scn = unsafe { make_slice(((src.ptr as usize) + e.subq_col.start) as *u8, e.subq_col.len) }
+        sci = sql_find_col(stp, scn)
+        if sci < 0 { err_out = "unknown column in subquery"; return false }
+    }
+    var wci: i32 = -1
+    if e.subq_has_where {
+        let wcn = unsafe { make_slice(((src.ptr as usize) + e.subq_wcol.start) as *u8, e.subq_wcol.len) }
+        wci = sql_find_col(stp, wcn)
+        if wci < 0 { err_out = "unknown WHERE column in subquery"; return false }
+    }
+    var oci: i32 = -1
+    var outer_is_null = false
+    var outer_int: i64 = 0
+    var outer_ubuf: [u8; 63] = [0; 63]
+    var outer_ulen: usize = 0
+    var outer_is_str = false
+    if e.subq_is_correlated {
+        let ocn = unsafe { make_slice(((src.ptr as usize) + e.subq_outer_col.start) as *u8, e.subq_outer_col.len) }
+        oci = sql_find_col(outer_t, ocn)
+        if oci < 0 { err_out = "unknown correlated outer column"; return false }
+        if sql_table_is_null(outer_t, outer_row, usize(oci)) {
+            outer_is_null = true
+        } else {
+            unsafe {
+                if outer_t[0].cols[usize(oci)].col_type == SQL_COL_INT {
+                    outer_int = sql_table_get_int(outer_t, outer_row, usize(oci))
+                } else {
+                    outer_is_str = true
+                    let cell = outer_t[0].cols[usize(oci)].str_chunks[outer_row / SQL_CHUNK_ROWS][outer_row % SQL_CHUNK_ROWS]
+                    outer_ulen = usize(cell.len)
+                    var j: usize = 0
+                    while j < outer_ulen { outer_ubuf[j] = cell.data[j]; j += 1 }
+                }
+            }
+        }
+    }
+    var acc: i64 = 0
+    if e.subq_agg == SQL_AGG_MIN { acc = INT64_MAX_I }
+    else if e.subq_agg == SQL_AGG_MAX { acc = INT64_MIN_I }
+    var seen = false
+    unsafe {
+        var r: usize = 0
+        while r < stp[0].row_count {
+            if sql_row_visible(eng, stp, r) {
+                var match_w = true
+                if e.subq_has_where {
+                    if sql_table_is_null(stp, r, usize(wci)) {
+                        match_w = false
+                    } else if e.subq_is_correlated {
+                        if outer_is_null {
+                            match_w = false
+                        } else if stp[0].cols[usize(wci)].col_type == SQL_COL_INT {
+                            if outer_is_str { match_w = false }
+                            else { match_w = eval_cmp_i64(sql_table_get_int(stp, r, usize(wci)), e.subq_wop, outer_int) }
+                        } else {
+                            if not outer_is_str { match_w = false }
+                            else {
+                                let cell = stp[0].cols[usize(wci)].str_chunks[r / SQL_CHUNK_ROWS][r % SQL_CHUNK_ROWS]
+                                let rv = make_slice((&cell.data[0]) as *u8, usize(cell.len))
+                                let lv = make_slice((&outer_ubuf[0]) as *u8, outer_ulen)
+                                match_w = eval_cmp_str(rv, e.subq_wop, lv)
+                            }
+                        }
+                    } else if e.subq_wlit.is_null {
+                        match_w = false
+                    } else if stp[0].cols[usize(wci)].col_type == SQL_COL_INT {
+                        if e.subq_wlit.is_str { match_w = false }
+                        else { match_w = eval_cmp_i64(sql_table_get_int(stp, r, usize(wci)), e.subq_wop, e.subq_wlit.int_val) }
+                    } else {
+                        if not e.subq_wlit.is_str { match_w = false }
+                        else {
+                            let cell = stp[0].cols[usize(wci)].str_chunks[r / SQL_CHUNK_ROWS][r % SQL_CHUNK_ROWS]
+                            let rv = make_slice((&cell.data[0]) as *u8, usize(cell.len))
+                            var ubuf: [u8; 63] = [0; 63]
+                            let ulen = sql_decode_str_span(src, e.subq_wlit.str_span.start, e.subq_wlit.str_span.len, inout ubuf)
+                            let lv = make_slice((&ubuf[0]) as *u8, ulen)
+                            match_w = eval_cmp_str(rv, e.subq_wop, lv)
+                        }
+                    }
+                }
+                if match_w {
+                    if e.subq_agg == SQL_AGG_COUNT {
+                        if sci < 0 or not sql_table_is_null(stp, r, usize(sci)) {
+                            acc += 1; seen = true
+                        }
+                    } else if sci >= 0 and not sql_table_is_null(stp, r, usize(sci)) {
+                        let v = sql_table_get_int(stp, r, usize(sci))
+                        seen = true
+                        if e.subq_agg == SQL_AGG_SUM { acc += v }
+                        else if e.subq_agg == SQL_AGG_MIN { if v < acc { acc = v } }
+                        else if e.subq_agg == SQL_AGG_MAX { if v > acc { acc = v } }
+                    }
+                }
+            }
+            r += 1
+        }
+    }
+    if e.subq_agg != SQL_AGG_COUNT and not seen {
+        out_is_null = true
+        out_val = 0
+    } else {
+        out_is_null = false
+        out_val = acc
+    }
+    return true
+}
+
+// 3-valued SQL logic: 1 = TRUE, 0 = FALSE, -1 = UNKNOWN (NULL)
+fn eval_where_node_3vl_ctx(eng_ptr: *SqlEngine, src: [u8], stmt: let SqlStmt, t: *SqlTable, row: usize, node_idx: i32) -> i32 {
+    if node_idx < 0 { return 1 }
+    let e = stmt.exprs[usize(node_idx)]
+    if e.kind == SQL_EXPR_AND {
+        let l = eval_where_node_3vl_ctx(eng_ptr, src, stmt, t, row, e.left)
+        let r = eval_where_node_3vl_ctx(eng_ptr, src, stmt, t, row, e.right)
+        if l == 0 or r == 0 { return 0 }
+        if l < 0 or r < 0 { return -1 }
+        return 1
+    }
+    if e.kind == SQL_EXPR_OR {
+        let l = eval_where_node_3vl_ctx(eng_ptr, src, stmt, t, row, e.left)
+        let r = eval_where_node_3vl_ctx(eng_ptr, src, stmt, t, row, e.right)
+        if l == 1 or r == 1 { return 1 }
+        if l < 0 or r < 0 { return -1 }
+        return 0
+    }
+    if e.kind == SQL_EXPR_NOT {
+        let v = eval_where_node_3vl_ctx(eng_ptr, src, stmt, t, row, e.left)
+        if v < 0 { return -1 }
+        if v == 1 { return 0 }
+        return 1
+    }
+    unsafe {
+        let cname = make_slice(((src.ptr as usize) + e.col.start) as *u8, e.col.len)
+        let ci = sql_find_col(t, cname)
+        if ci < 0 { return 0 }
+        let is_n = sql_table_is_null(t, row, usize(ci))
+        if e.kind == SQL_EXPR_IS_NULL {
+            if is_n { return 1 }
+            return 0
+        }
+        if e.kind == SQL_EXPR_IS_NOT_NULL {
+            if is_n { return 0 }
+            return 1
+        }
+        if is_n { return -1 }
+        if e.has_subq and e.subq_is_correlated and (eng_ptr as usize) != 0 {
+            var sval: i64 = 0
+            var snull = false
+            var serr = ""
+            if not eval_one_scalar_subq(eng_ptr[0], src, e, t, row, inout sval, inout snull, inout serr) {
+                return 0
+            }
+            if snull { return -1 }
+            if t[0].cols[usize(ci)].col_type != SQL_COL_INT { return 0 }
+            if eval_cmp_i64(sql_table_get_int(t, row, usize(ci)), e.op, sval) { return 1 }
+            return 0
+        }
+        if e.rhs.is_null { return -1 }
+        let ctype = t[0].cols[usize(ci)].col_type
+        if ctype == SQL_COL_INT {
+            if e.rhs.is_str { return 0 }
+            let v = sql_table_get_int(t, row, usize(ci))
+            if eval_cmp_i64(v, e.op, e.rhs.int_val) { return 1 }
+            return 0
+        }
+        if not e.rhs.is_str { return 0 }
+        let cell = t[0].cols[usize(ci)].str_chunks[row / SQL_CHUNK_ROWS][row % SQL_CHUNK_ROWS]
+        let rstr = make_slice((&cell.data[0]) as *u8, usize(cell.len))
+        var ubuf: [u8; 63] = [0; 63]
+        let ulen = sql_decode_str_span(src, e.rhs.str_span.start, e.rhs.str_span.len, inout ubuf)
+        let rhs = make_slice((&ubuf[0]) as *u8, ulen)
+        if eval_cmp_str(rstr, e.op, rhs) { return 1 }
+        return 0
+    }
+}
+
+fn eval_where_node(src: [u8], stmt: let SqlStmt, t: *SqlTable, row: usize, node_idx: i32) -> bool {
+    return eval_where_node_3vl_ctx(unsafe { 0 as *SqlEngine }, src, stmt, t, row, node_idx) == 1
+}
+
+fn eval_where_node_eng(eng: let SqlEngine, src: [u8], stmt: let SqlStmt, t: *SqlTable, row: usize, node_idx: i32) -> bool {
+    return eval_where_node_3vl_ctx(unsafe { &eng }, src, stmt, t, row, node_idx) == 1
+}
+
+fn add_select_col_header(src: [u8], t: *SqlTable, item: let SqlSelectItem, res: inout SqlResultSet) {
+    var col_type = SQL_COL_INT
+    if item.agg == SQL_AGG_NONE and not item.is_star {
+        let cname = unsafe { make_slice(((src.ptr as usize) + item.col.start) as *u8, item.col.len) }
+        let ci = sql_find_col(t, cname)
+        if ci >= 0 {
+            unsafe { col_type = t[0].cols[usize(ci)].col_type }
+        }
+    }
+    if item.alias.len > 0 {
+        let aname = unsafe { make_slice(((src.ptr as usize) + item.alias.start) as *u8, item.alias.len) }
+        let _idx = sql_res_add_col(inout res, aname, col_type)
+        return
+    }
+    if item.agg == SQL_AGG_SUM { let _i = sql_res_add_col(inout res, "sum", SQL_COL_INT); return }
+    if item.agg == SQL_AGG_COUNT { let _i = sql_res_add_col(inout res, "count", SQL_COL_INT); return }
+    if item.agg == SQL_AGG_MIN { let _i = sql_res_add_col(inout res, "min", SQL_COL_INT); return }
+    if item.agg == SQL_AGG_MAX { let _i = sql_res_add_col(inout res, "max", SQL_COL_INT); return }
+    let cname = unsafe { make_slice(((src.ptr as usize) + item.col.start) as *u8, item.col.len) }
+    let _i = sql_res_add_col(inout res, cname, col_type)
+}
+
+fn populate_result_from_jit(
+    src: [u8],
+    stmt: let SqlStmt,
+    t: *SqlTable,
+    plan: let QueryPlan,
+    jr: let JitExecResult,
+    res: inout SqlResultSet,
+) {
+    res.has_rows = true
+    var si: usize = 0
+    while si < stmt.sel_count {
+        add_select_col_header(src, t, stmt.sel_items[si], inout res)
+        si += 1
+    }
+    if plan.kind == PLAN_SCALAR_AGG {
+        let r = sql_res_push_row(inout res)
+        var ac: usize = 0
+        si = 0
+        while si < stmt.sel_count {
+            if stmt.sel_items[si].agg != SQL_AGG_NONE {
+                sql_res_set_int(inout res, r, si, jr.agg_out[ac])
+                ac += 1
+            } else {
+                sql_res_set_int(inout res, r, si, 0)
+            }
+            si += 1
+        }
+        sql_res_set_tag_u64(inout res, "SELECT ", 1)
+        res.rows_affected = 1
+        return
+    }
+    // GROUP BY: materialize occupied buckets
+    unsafe {
+        var bi: usize = 0
+        while bi < jr.gb_cap {
+            if jr.gb_used[bi] != 0 {
+                let r = sql_res_push_row(inout res)
+                var ac: usize = 0
+                si = 0
+                while si < stmt.sel_count {
+                    let it = stmt.sel_items[si]
+                    if it.agg != SQL_AGG_NONE {
+                        sql_res_set_int(inout res, r, si, jr.gb_vals[bi * 8 + ac])
+                        ac += 1
+                    } else {
+                        sql_res_set_int(inout res, r, si, jr.gb_keys[bi])
+                    }
+                    si += 1
+                }
+            }
+            bi += 1
+        }
+    }
+    apply_order_and_limit(src, stmt, inout res)
+    sql_res_set_tag_u64(inout res, "SELECT ", u64(res.row_count))
+    res.rows_affected = u64(res.row_count)
+}
+
+fn find_res_col(res: let SqlResultSet, name: [u8]) -> i32 {
+    var i: usize = 0
+    while i < res.col_count {
+        let cname = unsafe { make_slice((&res.col_names[i * 32]) as *u8, res.col_name_lens[i]) }
+        if sql_eq_ci(cname, name) { return i32(i) }
+        i += 1
+    }
+    return -1
+}
+
+fn swap_res_rows(res: inout SqlResultSet, a: usize, b: usize) {
+    if a == b { return }
+    let nc = res.col_count
+    unsafe {
+        var c: usize = 0
+        while c < nc {
+            let tmp = res.rows[a * nc + c]
+            res.rows[a * nc + c] = res.rows[b * nc + c]
+            res.rows[b * nc + c] = tmp
+            c += 1
+        }
+    }
+}
+
+fn apply_order_and_limit(src: [u8], stmt: let SqlStmt, res: inout SqlResultSet) {
+    if stmt.has_order_by and res.row_count > 1 {
+        let oname = unsafe { make_slice(((src.ptr as usize) + stmt.order_col.start) as *u8, stmt.order_col.len) }
+        var oci = find_res_col(res, oname)
+        if oci < 0 { oci = 0 }
+        let oc = usize(oci)
+        let nc = res.col_count
+        let desc = stmt.order_desc
+        // Shell sort over result rows (NULLs sort last)
+        var gap = res.row_count / 2
+        unsafe {
+            while gap > 0 {
+                var i = gap
+                while i < res.row_count {
+                    var j = i
+                    while j >= gap {
+                        let c_prev = res.rows[(j - gap) * nc + oc]
+                        let c_cur = res.rows[j * nc + oc]
+                        var do_swap = false
+                        if c_prev.is_null and not c_cur.is_null {
+                            do_swap = true
+                        } else if c_cur.is_null {
+                            do_swap = false
+                        } else if c_prev.is_int and c_cur.is_int {
+                            if desc { do_swap = c_prev.int_val < c_cur.int_val }
+                            else { do_swap = c_prev.int_val > c_cur.int_val }
+                        } else {
+                            let sp = make_slice((&c_prev.text[0]) as *u8, c_prev.text_len)
+                            let sc = make_slice((&c_cur.text[0]) as *u8, c_cur.text_len)
+                            if desc { do_swap = eval_cmp_str(sp, SQL_CMP_LT, sc) }
+                            else { do_swap = eval_cmp_str(sp, SQL_CMP_GT, sc) }
+                        }
+                        if do_swap {
+                            swap_res_rows(inout res, j - gap, j)
+                            j -= gap
+                        } else {
+                            break
+                        }
+                    }
+                    i += 1
+                }
+                gap = gap / 2
+            }
+        }
+    }
+    if stmt.has_limit and stmt.limit_val >= 0 and u64(res.row_count) > u64(stmt.limit_val) {
+        res.row_count = usize(stmt.limit_val)
+    }
+}
+
+fn push_projected_row(t: *SqlTable, r: usize, col_map: let [usize; 16], out_cnt: usize, res: inout SqlResultSet) {
+    let rr = sql_res_push_row(inout res)
+    unsafe {
+        var oc: usize = 0
+        while oc < out_cnt {
+            let tc = col_map[oc]
+            let is_int = t[0].cols[tc].col_type == SQL_COL_INT
+            if sql_table_is_null(t, r, tc) {
+                sql_res_set_null(inout res, rr, oc, is_int)
+            } else if is_int {
+                sql_res_set_int(inout res, rr, oc, sql_table_get_int(t, r, tc))
+            } else {
+                let cell = t[0].cols[tc].str_chunks[r / SQL_CHUNK_ROWS][r % SQL_CHUNK_ROWS]
+                let sv = make_slice((&cell.data[0]) as *u8, usize(cell.len))
+                sql_res_set_text(inout res, rr, oc, sv)
+            }
+            oc += 1
+        }
+    }
+}
+
+fn build_row_scan_headers(
+    src: [u8],
+    stmt: let SqlStmt,
+    t: *SqlTable,
+    col_map: inout [usize; 16],
+    out_cnt: inout usize,
+    res: inout SqlResultSet,
+) -> bool {
+    out_cnt = 0
+    unsafe {
+        var si: usize = 0
+        while si < stmt.sel_count {
+            let it = stmt.sel_items[si]
+            if it.is_star {
+                var tc: usize = 0
+                while tc < t[0].col_count and out_cnt < SQL_MAX_COLS {
+                    let cn = make_slice((&t[0].cols[tc].name[0]) as *u8, t[0].cols[tc].name_len)
+                    let _i = sql_res_add_col(inout res, cn, t[0].cols[tc].col_type)
+                    col_map[out_cnt] = tc
+                    out_cnt += 1
+                    tc += 1
+                }
+            } else {
+                let cn = make_slice(((src.ptr as usize) + it.col.start) as *u8, it.col.len)
+                let ci = sql_find_col(t, cn)
+                if ci < 0 { sql_res_set_err(inout res, "unknown column"); return false }
+                add_select_col_header(src, t, it, inout res)
+                col_map[out_cnt] = usize(ci)
+                out_cnt += 1
+            }
+            si += 1
+        }
+    }
+    return true
+}
+
+pub fn exec_select_interpreted(
+    eng: let SqlEngine,
+    src: [u8],
+    stmt: let SqlStmt,
+    t: *SqlTable,
+    plan: let QueryPlan,
+    res: inout SqlResultSet,
+) {
+    res.has_rows = true
+    unsafe {
+        if plan.kind == PLAN_INDEX_SCAN {
+            var col_map: [usize; 16] = [0; 16]
+            var out_cnt: usize = 0
+            if not build_row_scan_headers(src, stmt, t, inout col_map, inout out_cnt, inout res) { return }
+            metrics_inc(eng.metrics, MET_INDEX_LOOKUPS)
+            let ix = usize(plan.index_slot)
+            let max_r = t[0].indexes[ix].node_len
+            if max_r > 0 {
+                let rbuf = pill_alloc_zeroed(max_r * 8, 8) as *mut u64
+                if (rbuf as usize) != 0 {
+                    let hits = sql_index_lookup(t[0].indexes[ix], plan.index_lookup_key, rbuf, max_r)
+                    var hi: usize = 0
+                    while hi < hits {
+                        let r = usize(rbuf[hi])
+                        if sql_row_visible(eng, t, r) and eval_where_node_eng(eng, src, stmt, t, r, stmt.where_root) {
+                            push_projected_row(t, r, col_map, out_cnt, inout res)
+                        }
+                        hi += 1
+                    }
+                    pill_alloc_free(rbuf as *mut u8, max_r * 8, 8)
+                }
+            }
+            apply_order_and_limit(src, stmt, inout res)
+            sql_res_set_tag_u64(inout res, "SELECT ", u64(res.row_count))
+            res.rows_affected = u64(res.row_count)
+            return
+        }
+
+        if plan.kind == PLAN_ROW_SCAN {
+            var col_map: [usize; 16] = [0; 16]
+            var out_cnt: usize = 0
+            if not build_row_scan_headers(src, stmt, t, inout col_map, inout out_cnt, inout res) { return }
+            var r: usize = 0
+            while r < t[0].row_count {
+                if sql_row_visible(eng, t, r) and eval_where_node_eng(eng, src, stmt, t, r, stmt.where_root) {
+                    push_projected_row(t, r, col_map, out_cnt, inout res)
+                }
+                r += 1
+            }
+            apply_order_and_limit(src, stmt, inout res)
+            sql_res_set_tag_u64(inout res, "SELECT ", u64(res.row_count))
+            res.rows_affected = u64(res.row_count)
+            return
+        }
+
+        var si: usize = 0
+        while si < stmt.sel_count {
+            add_select_col_header(src, t, stmt.sel_items[si], inout res)
+            si += 1
+        }
+
+        if plan.kind == PLAN_SCALAR_AGG {
+            var acc: [i64; 8] = [0; 8]
+            var acc_seen: [bool; 8] = [false; 8]
+            var ai: usize = 0
+            while ai < plan.agg_count {
+                if plan.agg_kinds[ai] == SQL_AGG_MIN { acc[ai] = INT64_MAX_I }
+                else if plan.agg_kinds[ai] == SQL_AGG_MAX { acc[ai] = INT64_MIN_I }
+                ai += 1
+            }
+            var r: usize = 0
+            while r < t[0].row_count {
+                if sql_row_visible(eng, t, r) and eval_where_node_eng(eng, src, stmt, t, r, stmt.where_root) {
+                    ai = 0
+                    while ai < plan.agg_count {
+                        let ak = plan.agg_kinds[ai]
+                        let ci = plan.agg_col_idxs[ai]
+                        if ak == SQL_AGG_COUNT {
+                            if ci < 0 or not sql_table_is_null(t, r, usize(ci)) {
+                                acc[ai] = acc[ai] + 1
+                                acc_seen[ai] = true
+                            }
+                        } else if ci >= 0 and not sql_table_is_null(t, r, usize(ci)) {
+                            let v = sql_table_get_int(t, r, usize(ci))
+                            acc_seen[ai] = true
+                            if ak == SQL_AGG_SUM { acc[ai] = acc[ai] + v }
+                            else if ak == SQL_AGG_MIN { if v < acc[ai] { acc[ai] = v } }
+                            else if ak == SQL_AGG_MAX { if v > acc[ai] { acc[ai] = v } }
+                        }
+                        ai += 1
+                    }
+                }
+                r += 1
+            }
+            let rr = sql_res_push_row(inout res)
+            var ac: usize = 0
+            si = 0
+            while si < stmt.sel_count {
+                let ak = stmt.sel_items[si].agg
+                if ak != SQL_AGG_NONE {
+                    if ak != SQL_AGG_COUNT and not acc_seen[ac] and plan.has_nulls_involved {
+                        sql_res_set_null(inout res, rr, si, true)
+                    } else {
+                        sql_res_set_int(inout res, rr, si, acc[ac])
+                    }
+                    ac += 1
+                } else {
+                    sql_res_set_int(inout res, rr, si, 0)
+                }
+                si += 1
+            }
+            sql_res_set_tag_u64(inout res, "SELECT ", 1)
+            res.rows_affected = 1
+            return
+        }
+
+        // Interpreted GROUP BY (supports INT groups with dynamic open-addressing table, NULL-aware & HAVING).
+        var h_ci: i32 = -1
+        var h2_ci: i32 = -1
+        if stmt.has_having and not stmt.having_is_star {
+            let hn = make_slice(((src.ptr as usize) + stmt.having_col.start) as *u8, stmt.having_col.len)
+            h_ci = sql_find_col(t, hn)
+            if h_ci < 0 { sql_res_set_err(inout res, "unknown column in HAVING"); return }
+        }
+        if stmt.has_having and stmt.having_combinator != 0 and not stmt.having2_is_star {
+            let hn2 = make_slice(((src.ptr as usize) + stmt.having2_col.start) as *u8, stmt.having2_col.len)
+            h2_ci = sql_find_col(t, hn2)
+            if h2_ci < 0 { sql_res_set_err(inout res, "unknown column in HAVING"); return }
+        }
+        var gcap: usize = 256
+        var gcnt: usize = 0
+        var gused = pill_alloc_zeroed(gcap, 1)
+        var gkeys = pill_alloc_zeroed(gcap * 8, 8) as *mut i64
+        var gvals = pill_alloc_zeroed(gcap * 64, 8) as *mut i64
+        var gseen = pill_alloc_zeroed(gcap * 8, 1)
+        var gh1 = pill_alloc_zeroed(gcap * 8, 8) as *mut i64
+        var gh1_seen = pill_alloc_zeroed(gcap, 1)
+        var gh2 = pill_alloc_zeroed(gcap * 8, 8) as *mut i64
+        var gh2_seen = pill_alloc_zeroed(gcap, 1)
+        let gci = usize(plan.group_col_idx)
+        var r: usize = 0
+        while r < t[0].row_count {
+            if sql_row_visible(eng, t, r) and not sql_table_is_null(t, r, gci) and eval_where_node_eng(eng, src, stmt, t, r, stmt.where_root) {
+                let gk = sql_table_get_int(t, r, gci)
+                if (gcnt + 1) * 2 > gcap {
+                    let ncap = gcap * 2
+                    let nu = pill_alloc_zeroed(ncap, 1)
+                    let nk = pill_alloc_zeroed(ncap * 8, 8) as *mut i64
+                    let nv = pill_alloc_zeroed(ncap * 64, 8) as *mut i64
+                    let ns = pill_alloc_zeroed(ncap * 8, 1)
+                    let nh1 = pill_alloc_zeroed(ncap * 8, 8) as *mut i64
+                    let nh1s = pill_alloc_zeroed(ncap, 1)
+                    let nh2 = pill_alloc_zeroed(ncap * 8, 8) as *mut i64
+                    let nh2s = pill_alloc_zeroed(ncap, 1)
+                    var oi: usize = 0
+                    while oi < gcap {
+                        if gused[oi] != 0 {
+                            let ok = gkeys[oi]
+                            var s = usize((u64(ok) * 0x9E3779B97F4A7C15) >> 32) & (ncap - 1)
+                            while nu[s] != 0 { s = (s + 1) & (ncap - 1) }
+                            nu[s] = 1
+                            nk[s] = ok
+                            nh1[s] = gh1[oi]; nh1s[s] = gh1_seen[oi]
+                            nh2[s] = gh2[oi]; nh2s[s] = gh2_seen[oi]
+                            var a: usize = 0
+                            while a < 8 {
+                                nv[s * 8 + a] = gvals[oi * 8 + a]
+                                ns[s * 8 + a] = gseen[oi * 8 + a]
+                                a += 1
+                            }
+                        }
+                        oi += 1
+                    }
+                    pill_alloc_free(gused, gcap, 1)
+                    pill_alloc_free(gkeys as *mut u8, gcap * 8, 8)
+                    pill_alloc_free(gvals as *mut u8, gcap * 64, 8)
+                    pill_alloc_free(gseen, gcap * 8, 1)
+                    pill_alloc_free(gh1 as *mut u8, gcap * 8, 8); pill_alloc_free(gh1_seen, gcap, 1)
+                    pill_alloc_free(gh2 as *mut u8, gcap * 8, 8); pill_alloc_free(gh2_seen, gcap, 1)
+                    gused = nu; gkeys = nk; gvals = nv; gseen = ns
+                    gh1 = nh1; gh1_seen = nh1s; gh2 = nh2; gh2_seen = nh2s
+                    gcap = ncap
+                }
+                var slot = usize((u64(gk) * 0x9E3779B97F4A7C15) >> 32) & (gcap - 1)
+                while gused[slot] != 0 and gkeys[slot] != gk {
+                    slot = (slot + 1) & (gcap - 1)
+                }
+                if gused[slot] == 0 {
+                    gused[slot] = 1
+                    gkeys[slot] = gk
+                    gcnt += 1
+                    if stmt.having_agg == SQL_AGG_MIN { gh1[slot] = INT64_MAX_I }
+                    else if stmt.having_agg == SQL_AGG_MAX { gh1[slot] = INT64_MIN_I }
+                    if stmt.having2_agg == SQL_AGG_MIN { gh2[slot] = INT64_MAX_I }
+                    else if stmt.having2_agg == SQL_AGG_MAX { gh2[slot] = INT64_MIN_I }
+                    var ai: usize = 0
+                    while ai < plan.agg_count {
+                        if plan.agg_kinds[ai] == SQL_AGG_MIN { gvals[slot * 8 + ai] = INT64_MAX_I }
+                        else if plan.agg_kinds[ai] == SQL_AGG_MAX { gvals[slot * 8 + ai] = INT64_MIN_I }
+                        else { gvals[slot * 8 + ai] = 0 }
+                        gseen[slot * 8 + ai] = 0
+                        ai += 1
+                    }
+                }
+                var ai: usize = 0
+                while ai < plan.agg_count {
+                    let ak = plan.agg_kinds[ai]
+                    let ci = plan.agg_col_idxs[ai]
+                    if ak == SQL_AGG_COUNT {
+                        if ci < 0 or not sql_table_is_null(t, r, usize(ci)) {
+                            gvals[slot * 8 + ai] = gvals[slot * 8 + ai] + 1
+                            gseen[slot * 8 + ai] = 1
+                        }
+                    } else if ci >= 0 and not sql_table_is_null(t, r, usize(ci)) {
+                        let v = sql_table_get_int(t, r, usize(ci))
+                        gseen[slot * 8 + ai] = 1
+                        if ak == SQL_AGG_SUM { gvals[slot * 8 + ai] = gvals[slot * 8 + ai] + v }
+                        else if ak == SQL_AGG_MIN { if v < gvals[slot * 8 + ai] { gvals[slot * 8 + ai] = v } }
+                        else if ak == SQL_AGG_MAX { if v > gvals[slot * 8 + ai] { gvals[slot * 8 + ai] = v } }
+                    }
+                    ai += 1
+                }
+                if stmt.has_having {
+                    let hak = stmt.having_agg
+                    if hak == SQL_AGG_COUNT {
+                        if h_ci < 0 or not sql_table_is_null(t, r, usize(h_ci)) { gh1[slot] += 1; gh1_seen[slot] = 1 }
+                    } else if h_ci >= 0 and not sql_table_is_null(t, r, usize(h_ci)) {
+                        let hv = sql_table_get_int(t, r, usize(h_ci))
+                        gh1_seen[slot] = 1
+                        if hak == SQL_AGG_SUM { gh1[slot] += hv }
+                        else if hak == SQL_AGG_MIN { if hv < gh1[slot] { gh1[slot] = hv } }
+                        else if hak == SQL_AGG_MAX { if hv > gh1[slot] { gh1[slot] = hv } }
+                    }
+                    if stmt.having_combinator != 0 {
+                        let hak2 = stmt.having2_agg
+                        if hak2 == SQL_AGG_COUNT {
+                            if h2_ci < 0 or not sql_table_is_null(t, r, usize(h2_ci)) { gh2[slot] += 1; gh2_seen[slot] = 1 }
+                        } else if h2_ci >= 0 and not sql_table_is_null(t, r, usize(h2_ci)) {
+                            let hv2 = sql_table_get_int(t, r, usize(h2_ci))
+                            gh2_seen[slot] = 1
+                            if hak2 == SQL_AGG_SUM { gh2[slot] += hv2 }
+                            else if hak2 == SQL_AGG_MIN { if hv2 < gh2[slot] { gh2[slot] = hv2 } }
+                            else if hak2 == SQL_AGG_MAX { if hv2 > gh2[slot] { gh2[slot] = hv2 } }
+                        }
+                    }
+                }
+            }
+            r += 1
+        }
+        var bi: usize = 0
+        while bi < gcap {
+            if gused[bi] != 0 {
+                var pass_hv = true
+                if stmt.has_having {
+                    var ok1 = false
+                    if stmt.having_agg == SQL_AGG_COUNT or gh1_seen[bi] != 0 {
+                        ok1 = eval_cmp_i64(gh1[bi], stmt.having_op, stmt.having_rhs)
+                    }
+                    if stmt.having_combinator == 1 {
+                        var ok2 = false
+                        if stmt.having2_agg == SQL_AGG_COUNT or gh2_seen[bi] != 0 {
+                            ok2 = eval_cmp_i64(gh2[bi], stmt.having2_op, stmt.having2_rhs)
+                        }
+                        pass_hv = ok1 and ok2
+                    } else if stmt.having_combinator == 2 {
+                        var ok2 = false
+                        if stmt.having2_agg == SQL_AGG_COUNT or gh2_seen[bi] != 0 {
+                            ok2 = eval_cmp_i64(gh2[bi], stmt.having2_op, stmt.having2_rhs)
+                        }
+                        pass_hv = ok1 or ok2
+                    } else {
+                        pass_hv = ok1
+                    }
+                }
+                if pass_hv {
+                    let rr = sql_res_push_row(inout res)
+                    var ac: usize = 0
+                    si = 0
+                    while si < stmt.sel_count {
+                        let ak = stmt.sel_items[si].agg
+                        if ak != SQL_AGG_NONE {
+                            if ak != SQL_AGG_COUNT and gseen[bi * 8 + ac] == 0 and plan.has_nulls_involved {
+                                sql_res_set_null(inout res, rr, si, true)
+                            } else {
+                                sql_res_set_int(inout res, rr, si, gvals[bi * 8 + ac])
+                            }
+                            ac += 1
+                        } else {
+                            sql_res_set_int(inout res, rr, si, gkeys[bi])
+                        }
+                        si += 1
+                    }
+                }
+            }
+            bi += 1
+        }
+        pill_alloc_free(gused, gcap, 1)
+        pill_alloc_free(gkeys as *mut u8, gcap * 8, 8)
+        pill_alloc_free(gvals as *mut u8, gcap * 64, 8)
+        pill_alloc_free(gseen, gcap * 8, 1)
+        pill_alloc_free(gh1 as *mut u8, gcap * 8, 8); pill_alloc_free(gh1_seen, gcap, 1)
+        pill_alloc_free(gh2 as *mut u8, gcap * 8, 8); pill_alloc_free(gh2_seen, gcap, 1)
+        apply_order_and_limit(src, stmt, inout res)
+        sql_res_set_tag_u64(inout res, "SELECT ", u64(res.row_count))
+        res.rows_affected = u64(res.row_count)
+    }
+}
+
+fn eval_scalar_subqueries(eng: let SqlEngine, src: [u8], stmt: inout SqlStmt, err_out: inout [u8]) -> bool {
+    var i: usize = 0
+    while i < stmt.expr_count {
+        if stmt.exprs[i].has_subq and not stmt.exprs[i].subq_is_correlated {
+            var val: i64 = 0
+            var is_n = false
+            if not eval_one_scalar_subq(eng, src, stmt.exprs[i], unsafe { 0 as *SqlTable }, 0, inout val, inout is_n, inout err_out) {
+                return false
+            }
+            stmt.exprs[i].has_subq = false
+            stmt.exprs[i].rhs = SqlLiteral { is_str: false, is_null: is_n, int_val: val, str_span: sql_span_empty() }
+        }
+        i += 1
+    }
+    return true
+}
+
+fn exec_metrics_table(eng: let SqlEngine, res: inout SqlResultSet) {
+    res.has_rows = true
+    let _c0 = sql_res_add_col(inout res, "name", SQL_COL_TEXT)
+    let _c1 = sql_res_add_col(inout res, "value", SQL_COL_INT)
+    let cnt = metrics_row_count()
+    var i: usize = 0
+    while i < cnt {
+        let r = sql_res_push_row(inout res)
+        sql_res_set_text(inout res, r, 0, metrics_name(i))
+        sql_res_set_int(inout res, r, 1, i64(metrics_get(eng.metrics, i)))
+        i += 1
+    }
+    sql_res_set_tag_u64(inout res, "SELECT ", u64(cnt))
+    res.rows_affected = u64(cnt)
+}
+
+fn exec_pg_tables(eng: let SqlEngine, is_pg_class: bool, res: inout SqlResultSet) {
+    res.has_rows = true
+    if is_pg_class {
+        let _c0 = sql_res_add_col(inout res, "relname", SQL_COL_TEXT)
+        let _c1 = sql_res_add_col(inout res, "relkind", SQL_COL_TEXT)
+    } else {
+        let _c0 = sql_res_add_col(inout res, "schemaname", SQL_COL_TEXT)
+        let _c1 = sql_res_add_col(inout res, "tablename", SQL_COL_TEXT)
+    }
+    var cnt: u64 = 0
+    unsafe {
+        var i: usize = 0
+        while i < eng.table_count {
+            if eng.tables[i].active {
+                let tname = make_slice((&eng.tables[i].name[0]) as *u8, eng.tables[i].name_len)
+                let r = sql_res_push_row(inout res)
+                if is_pg_class {
+                    sql_res_set_text(inout res, r, 0, tname)
+                    sql_res_set_text(inout res, r, 1, "r")
+                } else {
+                    sql_res_set_text(inout res, r, 0, "public")
+                    sql_res_set_text(inout res, r, 1, tname)
+                }
+                cnt += 1
+            }
+            i += 1
+        }
+    }
+    let rm = sql_res_push_row(inout res)
+    if is_pg_class {
+        sql_res_set_text(inout res, rm, 0, "_pill_metrics")
+        sql_res_set_text(inout res, rm, 1, "v")
+    } else {
+        sql_res_set_text(inout res, rm, 0, "public")
+        sql_res_set_text(inout res, rm, 1, "_pill_metrics")
+    }
+    cnt += 1
+    sql_res_set_tag_u64(inout res, "SELECT ", cnt)
+    res.rows_affected = cnt
+}
+
+fn exec_show_param(src: [u8], stmt: let SqlStmt, res: inout SqlResultSet) {
+    res.has_rows = true
+    var pname = "setting"
+    if stmt.show_param.len > 0 {
+        pname = unsafe { make_slice(((src.ptr as usize) + stmt.show_param.start) as *u8, stmt.show_param.len) }
+    }
+    let _c0 = sql_res_add_col(inout res, pname, SQL_COL_TEXT)
+    let r = sql_res_push_row(inout res)
+    var val = ""
+    if sql_eq_ci(pname, "server_version") { val = "16.0 (pilldb)" }
+    else if sql_eq_ci(pname, "server_encoding") or sql_eq_ci(pname, "client_encoding") { val = "UTF8" }
+    else if sql_eq_ci(pname, "standard_conforming_strings") { val = "on" }
+    else if sql_eq_ci(pname, "transaction_isolation") { val = "snapshot isolation" }
+    else if sql_eq_ci(pname, "max_connections") { val = "64" }
+    sql_res_set_text(inout res, r, 0, val)
+    sql_res_set_tag(inout res, "SHOW")
+    res.rows_affected = 1
+}
+
+pub fn sql_exec(eng: inout SqlEngine, query: [u8]) -> SqlResultSet {
+    var res = sql_result_new()
+    sql_exec_into(inout eng, query, inout res)
+    return res
+}
+
+pub fn sql_exec_into(eng: inout SqlEngine, query: [u8], res: inout SqlResultSet) {
+    var stmt = sql_stmt_empty()
+    let pst = sql_parse(query, inout stmt)
+    if not pst.ok {
+        sql_res_set_err(inout res, pst.err_msg)
+        return
+    }
+    metrics_inc(eng.metrics, MET_SQL_QUERIES)
+
+    if stmt.kind == SQL_STMT_EMPTY {
+        sql_res_set_tag(inout res, "")
+        return
+    }
+    if stmt.kind == SQL_STMT_SET {
+        sql_res_set_tag(inout res, "SET")
+        return
+    }
+    if stmt.kind == SQL_STMT_SHOW {
+        exec_show_param(query, stmt, inout res)
+        return
+    }
+    if stmt.kind == SQL_STMT_BEGIN {
+        sql_tx_begin(inout eng)
+        sql_res_set_tag(inout res, "BEGIN")
+        return
+    }
+    if stmt.kind == SQL_STMT_COMMIT {
+        sql_tx_commit(inout eng)
+        sql_res_set_tag(inout res, "COMMIT")
+        return
+    }
+    if stmt.kind == SQL_STMT_ROLLBACK {
+        sql_tx_rollback(inout eng)
+        sql_res_set_tag(inout res, "ROLLBACK")
+        return
+    }
+    if stmt.kind == SQL_STMT_SELECT and stmt.is_version_query {
+        res.has_rows = true
+        let _c0 = sql_res_add_col(inout res, "version", SQL_COL_TEXT)
+        let r = sql_res_push_row(inout res)
+        sql_res_set_text(inout res, r, 0, "PostgreSQL 16.0 (pilldb 0.3.x)")
+        sql_res_set_tag(inout res, "SELECT 1")
+        res.rows_affected = 1
+        return
+    }
+
+    let tname = unsafe { make_slice(((query.ptr as usize) + stmt.table.start) as *u8, stmt.table.len) }
+
+    if stmt.kind == SQL_STMT_CREATE {
+        var cstarts: [usize; 16] = [0; 16]
+        var clens: [usize; 16] = [0; 16]
+        var i: usize = 0
+        while i < stmt.col_count {
+            cstarts[i] = stmt.col_names[i].start
+            clens[i] = stmt.col_names[i].len
+            i += 1
+        }
+        let rc = sql_create_table(
+            inout eng, tname, query,
+            (&cstarts[0]) as *usize, (&clens[0]) as *usize, (&stmt.col_types[0]) as *u8,
+            stmt.col_count, stmt.if_not_exists,
+        )
+        if rc < 0 {
+            sql_res_set_err(inout res, "CREATE TABLE failed (duplicate or table limit)")
+            return
+        }
+        sql_res_set_tag(inout res, "CREATE TABLE")
+        return
+    }
+
+    if stmt.kind == SQL_STMT_CREATE_INDEX {
+        let iname = unsafe { make_slice(((query.ptr as usize) + stmt.index_name.start) as *u8, stmt.index_name.len) }
+        let cname = unsafe { make_slice(((query.ptr as usize) + stmt.index_col.start) as *u8, stmt.index_col.len) }
+        let rc = sql_create_index(inout eng, iname, tname, cname, stmt.if_not_exists)
+        if rc < 0 {
+            sql_res_set_err(inout res, "CREATE INDEX failed (missing table/INT col, duplicate, or limit)")
+            return
+        }
+        sql_res_set_tag(inout res, "CREATE INDEX")
+        return
+    }
+
+    if stmt.kind == SQL_STMT_SELECT {
+        if sql_eq_ci(tname, "_pill_metrics") {
+            exec_metrics_table(eng, inout res)
+            return
+        }
+        if sql_eq_ci(tname, "pg_tables") {
+            exec_pg_tables(eng, false, inout res)
+            return
+        }
+        if sql_eq_ci(tname, "pg_class") {
+            exec_pg_tables(eng, true, inout res)
+            return
+        }
+    }
+
+    let tidx_i = sql_find_table(eng, tname)
+    if tidx_i < 0 {
+        sql_res_set_err(inout res, "table does not exist")
+        return
+    }
+    let tidx = usize(tidx_i)
+
+    if stmt.kind == SQL_STMT_INSERT {
+        let row_i = sql_table_alloc_row(inout eng, tidx)
+        if row_i < 0 { sql_res_set_err(inout res, "row allocation failed"); return }
+        let row = usize(row_i)
+        unsafe {
+            let tp = &eng.tables[tidx]
+            if stmt.col_count > 0 {
+                if stmt.col_count != stmt.val_count {
+                    sql_res_set_err(inout res, "column count does not match value count")
+                    return
+                }
+                var i: usize = 0
+                while i < stmt.col_count {
+                    let cn = make_slice(((query.ptr as usize) + stmt.col_names[i].start) as *u8, stmt.col_names[i].len)
+                    let ci = sql_find_col(tp, cn)
+                    if ci < 0 { sql_res_set_err(inout res, "unknown column in INSERT"); return }
+                    let lit = stmt.vals[i]
+                    if lit.is_null {
+                        sql_table_set_null(tp, row, usize(ci), true)
+                    } else if tp[0].cols[usize(ci)].col_type == SQL_COL_INT {
+                        sql_table_set_null(tp, row, usize(ci), false)
+                        sql_table_set_int(tp, row, usize(ci), lit.int_val)
+                    } else {
+                        var ubuf: [u8; 63] = [0; 63]
+                        let ulen = sql_decode_str_span(query, lit.str_span.start, lit.str_span.len, inout ubuf)
+                        let sv = make_slice((&ubuf[0]) as *u8, ulen)
+                        sql_table_set_null(tp, row, usize(ci), false)
+                        sql_table_set_text(tp, row, usize(ci), sv)
+                    }
+                    i += 1
+                }
+            } else {
+                if stmt.val_count != tp[0].col_count {
+                    sql_res_set_err(inout res, "INSERT value count mismatch")
+                    return
+                }
+                var i: usize = 0
+                while i < stmt.val_count {
+                    let lit = stmt.vals[i]
+                    if lit.is_null {
+                        sql_table_set_null(tp, row, i, true)
+                    } else if tp[0].cols[i].col_type == SQL_COL_INT {
+                        sql_table_set_null(tp, row, i, false)
+                        sql_table_set_int(tp, row, i, lit.int_val)
+                    } else {
+                        var ubuf: [u8; 63] = [0; 63]
+                        let ulen = sql_decode_str_span(query, lit.str_span.start, lit.str_span.len, inout ubuf)
+                        let sv = make_slice((&ubuf[0]) as *u8, ulen)
+                        sql_table_set_null(tp, row, i, false)
+                        sql_table_set_text(tp, row, i, sv)
+                    }
+                    i += 1
+                }
+            }
+            sql_table_index_row(tp, row)
+        }
+        sql_res_set_tag(inout res, "INSERT 0 1")
+        res.rows_affected = 1
+        return
+    }
+
+    if stmt.kind == SQL_STMT_UPDATE {
+        var matched: u64 = 0
+        unsafe {
+            let tp = &eng.tables[tidx]
+            let orig_rows = tp[0].row_count
+            var r: usize = 0
+            while r < orig_rows {
+                if sql_row_visible(eng, tp, r) and eval_where_node(query, stmt, tp, r, stmt.where_root) {
+                    let nr_i = sql_table_alloc_row(inout eng, tidx)
+                    if nr_i < 0 { break }
+                    let nr = usize(nr_i)
+                    var c: usize = 0
+                    while c < tp[0].col_count {
+                        if sql_table_is_null(tp, r, c) {
+                            sql_table_set_null(tp, nr, c, true)
+                        } else if tp[0].cols[c].col_type == SQL_COL_INT {
+                            sql_table_set_int(tp, nr, c, sql_table_get_int(tp, r, c))
+                        } else {
+                            let cell = tp[0].cols[c].str_chunks[r / SQL_CHUNK_ROWS][r % SQL_CHUNK_ROWS]
+                            let sv = make_slice((&cell.data[0]) as *u8, usize(cell.len))
+                            sql_table_set_text(tp, nr, c, sv)
+                        }
+                        c += 1
+                    }
+                    var ai: usize = 0
+                    while ai < stmt.assign_count {
+                        let a = stmt.assigns[ai]
+                        let cn = make_slice(((query.ptr as usize) + a.col.start) as *u8, a.col.len)
+                        let ci = sql_find_col(tp, cn)
+                        if ci >= 0 {
+                            if a.val.is_null {
+                                sql_table_set_null(tp, nr, usize(ci), true)
+                            } else if tp[0].cols[usize(ci)].col_type == SQL_COL_INT {
+                                sql_table_set_null(tp, nr, usize(ci), false)
+                                sql_table_set_int(tp, nr, usize(ci), a.val.int_val)
+                            } else {
+                                var ubuf: [u8; 63] = [0; 63]
+                                let ulen = sql_decode_str_span(query, a.val.str_span.start, a.val.str_span.len, inout ubuf)
+                                let sv = make_slice((&ubuf[0]) as *u8, ulen)
+                                sql_table_set_null(tp, nr, usize(ci), false)
+                                sql_table_set_text(tp, nr, usize(ci), sv)
+                            }
+                        }
+                        ai += 1
+                    }
+                    sql_table_index_row(tp, nr)
+                    sql_table_expire_row(inout eng, tidx, r)
+                    matched += 1
+                }
+                r += 1
+            }
+        }
+        sql_res_set_tag_u64(inout res, "UPDATE ", matched)
+        res.rows_affected = matched
+        return
+    }
+
+    if stmt.kind == SQL_STMT_DELETE {
+        var matched: u64 = 0
+        unsafe {
+            let tp = &eng.tables[tidx]
+            var r: usize = 0
+            while r < tp[0].row_count {
+                if sql_row_visible(eng, tp, r) and eval_where_node(query, stmt, tp, r, stmt.where_root) {
+                    sql_table_expire_row(inout eng, tidx, r)
+                    matched += 1
+                }
+                r += 1
+            }
+        }
+        sql_res_set_tag_u64(inout res, "DELETE ", matched)
+        res.rows_affected = matched
+        return
+    }
+
+    // Fold scalar subqueries into integer constants BEFORE planning so outer queries still JIT.
+    var subq_err = ""
+    if not eval_scalar_subqueries(eng, query, inout stmt, inout subq_err) {
+        sql_res_set_err(inout res, subq_err)
+        return
+    }
+
+    if stmt.has_join {
+        let jtname = unsafe { make_slice(((query.ptr as usize) + stmt.join_table.start) as *u8, stmt.join_table.len) }
+        let jtidx_i = sql_find_table(eng, jtname)
+        if jtidx_i < 0 {
+            sql_res_set_err(inout res, "JOIN table does not exist")
+            return
+        }
+        let t1 = unsafe { &eng.tables[tidx] }
+        let t2 = unsafe { &eng.tables[usize(jtidx_i)] }
+        exec_join(eng, query, stmt, t1, t2, inout res)
+        if not res.is_error {
+            apply_order_and_limit(query, stmt, inout res)
+            sql_res_set_tag_u64(inout res, "SELECT ", u64(res.row_count))
+            res.rows_affected = u64(res.row_count)
+        }
+        return
+    }
+
+    // SELECT
+    var plan = plan_build_init()
+    let tp = unsafe { &eng.tables[tidx] }
+    if not plan_build_select(query, stmt, tidx, tp, inout plan) {
+        sql_res_set_err(inout res, "invalid column in SELECT")
+        return
+    }
+    if plan_should_jit(plan, eng.in_tx) {
+        let read_ts = mvcc_commit_ts(eng.mvcc)
+        var jr = jit_exec_empty()
+        if jit_compile_and_exec(tp, plan, read_ts, true, inout jr) {
+            metrics_inc(eng.metrics, MET_JIT_COMPILES)
+            metrics_add(eng.metrics, MET_JIT_COMPILE_NS, jr.compile_ns)
+            res.last_jit_used = true
+            res.last_jit_compile_ns = jr.compile_ns
+            populate_result_from_jit(query, stmt, tp, plan, jr, inout res)
+            jit_exec_result_free(inout jr)
+            return
+        }
+        jit_exec_result_free(inout jr)
+    }
+    exec_select_interpreted(eng, query, stmt, tp, plan, inout res)
+}
+
+fn plan_build_init() -> QueryPlan {
+    return query_plan_empty()
+}
+
+fn jit_exec_empty() -> JitExecResult {
+    return JitExecResult {
+        ok: false, compile_ns: 0, exec_ns: 0, agg_out: [0; 8],
+        gb_keys: unsafe { 0 as *mut i64 }, gb_vals: unsafe { 0 as *mut i64 },
+        gb_used: unsafe { 0 as *mut u8 }, gb_cap: 0, gb_count: 0,
+    }
+}

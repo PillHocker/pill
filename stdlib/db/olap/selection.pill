@@ -1,0 +1,25 @@
+// stdlib/db/olap/selection.pill — Fixed-size 2048-row selection vector for vectorized OLAP pipelines
+
+pub const BATCH_SIZE: usize = 2048
+pub const VALIDITY_WORDS: usize = 32
+
+@align(32)
+pub struct SelectionVec {
+    pub indices: [u16; 2048],
+    pub count: u16,
+}
+
+pub pea fn sel_empty() -> SelectionVec {
+    return SelectionVec { indices: [0; 2048], count: 0 }
+}
+
+pub pea fn sel_reset(s: inout SelectionVec) {
+    s.count = 0
+}
+
+pub pea fn sel_push(s: inout SelectionVec, idx: u16) {
+    if usize(s.count) < BATCH_SIZE {
+        s.indices[usize(s.count)] = idx
+        s.count += 1
+    }
+}

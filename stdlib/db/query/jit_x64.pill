@@ -1,0 +1,438 @@
+// stdlib/db/query/jit_x64.pill — Pure-Pill x86-64 & 256-bit AVX2 machine-code emitter
+
+import std.db.query.jit_mem { JitCodeBuf }
+
+pub const X64_RAX: u8 = 0
+pub const X64_RCX: u8 = 1
+pub const X64_RDX: u8 = 2
+pub const X64_RBX: u8 = 3
+pub const X64_RSP: u8 = 4
+pub const X64_RBP: u8 = 5
+pub const X64_RSI: u8 = 6
+pub const X64_RDI: u8 = 7
+pub const X64_R8: u8 = 8
+pub const X64_R9: u8 = 9
+pub const X64_R10: u8 = 10
+pub const X64_R11: u8 = 11
+pub const X64_R12: u8 = 12
+pub const X64_R13: u8 = 13
+pub const X64_R14: u8 = 14
+pub const X64_R15: u8 = 15
+
+pub const CC_B: u8 = 0x2
+pub const CC_AE: u8 = 0x3
+pub const CC_E: u8 = 0x4
+pub const CC_NE: u8 = 0x5
+pub const CC_BE: u8 = 0x6
+pub const CC_A: u8 = 0x7
+pub const CC_L: u8 = 0xC
+pub const CC_GE: u8 = 0xD
+pub const CC_LE: u8 = 0xE
+pub const CC_G: u8 = 0xF
+
+pub fn jit_emit8(b: inout JitCodeBuf, v: u8) -> bool {
+    if b.len >= b.cap { return false }
+    unsafe { b.ptr[b.len] = v }
+    b.len += 1
+    return true
+}
+
+pub fn jit_emit32(b: inout JitCodeBuf, v: u32) -> bool {
+    if b.len + 4 > b.cap { return false }
+    unsafe {
+        b.ptr[b.len] = u8(v & 0xFF)
+        b.ptr[b.len + 1] = u8((v >> 8) & 0xFF)
+        b.ptr[b.len + 2] = u8((v >> 16) & 0xFF)
+        b.ptr[b.len + 3] = u8((v >> 24) & 0xFF)
+    }
+    b.len += 4
+    return true
+}
+
+pub fn jit_emit64(b: inout JitCodeBuf, v: u64) -> bool {
+    if not jit_emit32(inout b, u32(v & 0xFFFFFFFF)) { return false }
+    return jit_emit32(inout b, u32((v >> 32) & 0xFFFFFFFF))
+}
+
+pub fn jit_patch_rel32(b: inout JitCodeBuf, patch_off: usize, target_off: usize) {
+    let rel = i64(target_off) - i64(patch_off + 4)
+    let rv = u32(i32(rel))
+    unsafe {
+        b.ptr[patch_off] = u8(rv & 0xFF)
+        b.ptr[patch_off + 1] = u8((rv >> 8) & 0xFF)
+        b.ptr[patch_off + 2] = u8((rv >> 16) & 0xFF)
+        b.ptr[patch_off + 3] = u8((rv >> 24) & 0xFF)
+    }
+}
+
+fn jit_rex(b: inout JitCodeBuf, w: u8, reg: u8, idx: u8, rm: u8) {
+    let byte = 0x40 | (w << 3) | (((reg >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1) | ((rm >> 3) & 1)
+    let _e = jit_emit8(inout b, byte)
+}
+
+fn jit_rex_opt(b: inout JitCodeBuf, reg: u8, idx: u8, rm: u8) {
+    let bits = (((reg >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1) | ((rm >> 3) & 1)
+    if bits != 0 {
+        let _e = jit_emit8(inout b, 0x40 | bits)
+    }
+}
+
+fn jit_modrm_reg(b: inout JitCodeBuf, reg: u8, rm: u8) {
+    let _e = jit_emit8(inout b, 0xC0 | ((reg & 7) << 3) | (rm & 7))
+}
+
+fn jit_modrm_mem(b: inout JitCodeBuf, reg: u8, base: u8, disp: i32) {
+    let b3 = base & 7
+    let r3 = reg & 7
+    if disp == 0 and b3 != 5 {
+        let _e = jit_emit8(inout b, (r3 << 3) | b3)
+        if b3 == 4 { let _s = jit_emit8(inout b, 0x24) }
+    } else if disp >= -128 and disp <= 127 {
+        let _e = jit_emit8(inout b, 0x40 | (r3 << 3) | b3)
+        if b3 == 4 { let _s = jit_emit8(inout b, 0x24) }
+        let _d = jit_emit8(inout b, u8(disp & 0xFF))
+    } else {
+        let _e = jit_emit8(inout b, 0x80 | (r3 << 3) | b3)
+        if b3 == 4 { let _s = jit_emit8(inout b, 0x24) }
+        let _d = jit_emit32(inout b, u32(disp))
+    }
+}
+
+fn jit_modrm_sib(b: inout JitCodeBuf, reg: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+    let b3 = base & 7
+    let r3 = reg & 7
+    let i3 = idx & 7
+    let sib = ((scale & 3) << 6) | (i3 << 3) | b3
+    if disp == 0 and b3 != 5 {
+        let _e = jit_emit8(inout b, (r3 << 3) | 4)
+        let _s = jit_emit8(inout b, sib)
+    } else if disp >= -128 and disp <= 127 {
+        let _e = jit_emit8(inout b, 0x40 | (r3 << 3) | 4)
+        let _s = jit_emit8(inout b, sib)
+        let _d = jit_emit8(inout b, u8(disp & 0xFF))
+    } else {
+        let _e = jit_emit8(inout b, 0x80 | (r3 << 3) | 4)
+        let _s = jit_emit8(inout b, sib)
+        let _d = jit_emit32(inout b, u32(disp))
+    }
+}
+
+fn jit_vex3(b: inout JitCodeBuf, mmmmm: u8, pp: u8, w: u8, l: u8, vvvv: u8, reg: u8, idx: u8, rm: u8) {
+    let r = (reg >> 3) & 1
+    let x = (idx >> 3) & 1
+    let bb = (rm >> 3) & 1
+    let _e0 = jit_emit8(inout b, 0xC4)
+    let _e1 = jit_emit8(inout b, ((r ^ 1) << 7) | ((x ^ 1) << 6) | ((bb ^ 1) << 5) | (mmmmm & 0x1F))
+    let _e2 = jit_emit8(inout b, ((w & 1) << 7) | (((vvvv ^ 0xF) & 0xF) << 3) | ((l & 1) << 2) | (pp & 3))
+}
+
+// --- GPR instructions ---
+pub fn jit_push(b: inout JitCodeBuf, r: u8) {
+    if r >= 8 { let _x = jit_emit8(inout b, 0x41) }
+    let _e = jit_emit8(inout b, 0x50 + (r & 7))
+}
+
+pub fn jit_pop(b: inout JitCodeBuf, r: u8) {
+    if r >= 8 { let _x = jit_emit8(inout b, 0x41) }
+    let _e = jit_emit8(inout b, 0x58 + (r & 7))
+}
+
+pub fn jit_ret(b: inout JitCodeBuf) {
+    let _e = jit_emit8(inout b, 0xC3)
+}
+
+pub fn jit_mov_rr(b: inout JitCodeBuf, dst: u8, src: u8) {
+    jit_rex(inout b, 1, src, 0, dst)
+    let _o = jit_emit8(inout b, 0x89)
+    jit_modrm_reg(inout b, src, dst)
+}
+
+pub fn jit_mov_ri64(b: inout JitCodeBuf, dst: u8, imm: i64) {
+    let _r = jit_emit8(inout b, 0x48 | ((dst >> 3) & 1))
+    let _o = jit_emit8(inout b, 0xB8 + (dst & 7))
+    let _i = jit_emit64(inout b, u64(imm))
+}
+
+pub fn jit_xor_r32(b: inout JitCodeBuf, dst: u8, src: u8) {
+    jit_rex_opt(inout b, src, 0, dst)
+    let _o = jit_emit8(inout b, 0x31)
+    jit_modrm_reg(inout b, src, dst)
+}
+
+pub fn jit_mov_load(b: inout JitCodeBuf, dst: u8, base: u8, disp: i32) {
+    jit_rex(inout b, 1, dst, 0, base)
+    let _o = jit_emit8(inout b, 0x8B)
+    jit_modrm_mem(inout b, dst, base, disp)
+}
+
+pub fn jit_mov_load_u8(b: inout JitCodeBuf, dst: u8, base: u8, idx: u8) {
+    jit_rex(inout b, 1, dst, idx, base)
+    let _o0 = jit_emit8(inout b, 0x0F)
+    let _o1 = jit_emit8(inout b, 0xB6)
+    jit_modrm_sib(inout b, dst, base, idx, 0, 0)
+}
+
+pub fn jit_mov_store_u8(b: inout JitCodeBuf, base: u8, idx: u8, imm: u8) {
+    jit_rex_opt(inout b, 0, idx, base)
+    let _o = jit_emit8(inout b, 0xC6)
+    jit_modrm_sib(inout b, 0, base, idx, 0, 0)
+    let _i = jit_emit8(inout b, imm)
+}
+
+pub fn jit_mov_store(b: inout JitCodeBuf, base: u8, disp: i32, src: u8) {
+    jit_rex(inout b, 1, src, 0, base)
+    let _o = jit_emit8(inout b, 0x89)
+    jit_modrm_mem(inout b, src, base, disp)
+}
+
+pub fn jit_mov_load_sib8(b: inout JitCodeBuf, dst: u8, base: u8, idx: u8, disp: i32) {
+    jit_rex(inout b, 1, dst, idx, base)
+    let _o = jit_emit8(inout b, 0x8B)
+    jit_modrm_sib(inout b, dst, base, idx, 3, disp)
+}
+
+pub fn jit_mov_store_sib8(b: inout JitCodeBuf, base: u8, idx: u8, disp: i32, src: u8) {
+    jit_rex(inout b, 1, src, idx, base)
+    let _o = jit_emit8(inout b, 0x89)
+    jit_modrm_sib(inout b, src, base, idx, 3, disp)
+}
+
+pub fn jit_add_rr(b: inout JitCodeBuf, dst: u8, src: u8) {
+    jit_rex(inout b, 1, src, 0, dst)
+    let _o = jit_emit8(inout b, 0x01)
+    jit_modrm_reg(inout b, src, dst)
+}
+
+pub fn jit_add_ri32(b: inout JitCodeBuf, dst: u8, imm: i32) {
+    jit_rex(inout b, 1, 0, 0, dst)
+    let _o = jit_emit8(inout b, 0x81)
+    jit_modrm_reg(inout b, 0, dst)
+    let _i = jit_emit32(inout b, u32(imm))
+}
+
+pub fn jit_sub_rr(b: inout JitCodeBuf, dst: u8, src: u8) {
+    jit_rex(inout b, 1, src, 0, dst)
+    let _o = jit_emit8(inout b, 0x29)
+    jit_modrm_reg(inout b, src, dst)
+}
+
+pub fn jit_sub_ri32(b: inout JitCodeBuf, dst: u8, imm: i32) {
+    jit_rex(inout b, 1, 0, 0, dst)
+    let _o = jit_emit8(inout b, 0x81)
+    jit_modrm_reg(inout b, 5, dst)
+    let _i = jit_emit32(inout b, u32(imm))
+}
+
+pub fn jit_and_rr(b: inout JitCodeBuf, dst: u8, src: u8) {
+    jit_rex(inout b, 1, src, 0, dst)
+    let _o = jit_emit8(inout b, 0x21)
+    jit_modrm_reg(inout b, src, dst)
+}
+
+pub fn jit_and_r32(b: inout JitCodeBuf, dst: u8, src: u8) {
+    jit_rex_opt(inout b, src, 0, dst)
+    let _o = jit_emit8(inout b, 0x21)
+    jit_modrm_reg(inout b, src, dst)
+}
+
+pub fn jit_and_rsp_imm8(b: inout JitCodeBuf, imm: u8) {
+    jit_rex(inout b, 1, 0, 0, X64_RSP)
+    let _o = jit_emit8(inout b, 0x83)
+    jit_modrm_reg(inout b, 4, X64_RSP)
+    let _i = jit_emit8(inout b, imm)
+}
+
+pub fn jit_or_rr(b: inout JitCodeBuf, dst: u8, src: u8) {
+    jit_rex(inout b, 1, src, 0, dst)
+    let _o = jit_emit8(inout b, 0x09)
+    jit_modrm_reg(inout b, src, dst)
+}
+
+pub fn jit_xor_rr(b: inout JitCodeBuf, dst: u8, src: u8) {
+    jit_rex(inout b, 1, src, 0, dst)
+    let _o = jit_emit8(inout b, 0x31)
+    jit_modrm_reg(inout b, src, dst)
+}
+
+pub fn jit_xor_ri8(b: inout JitCodeBuf, dst: u8, imm: u8) {
+    jit_rex(inout b, 1, 0, 0, dst)
+    let _o = jit_emit8(inout b, 0x83)
+    jit_modrm_reg(inout b, 6, dst)
+    let _i = jit_emit8(inout b, imm)
+}
+
+pub fn jit_imul_rr(b: inout JitCodeBuf, dst: u8, src: u8) {
+    jit_rex(inout b, 1, dst, 0, src)
+    let _o0 = jit_emit8(inout b, 0x0F)
+    let _o1 = jit_emit8(inout b, 0xAF)
+    jit_modrm_reg(inout b, dst, src)
+}
+
+pub fn jit_shr_ri8(b: inout JitCodeBuf, dst: u8, sh: u8) {
+    jit_rex(inout b, 1, 0, 0, dst)
+    let _o = jit_emit8(inout b, 0xC1)
+    jit_modrm_reg(inout b, 5, dst)
+    let _i = jit_emit8(inout b, sh)
+}
+
+pub fn jit_shl_ri8(b: inout JitCodeBuf, dst: u8, sh: u8) {
+    jit_rex(inout b, 1, 0, 0, dst)
+    let _o = jit_emit8(inout b, 0xC1)
+    jit_modrm_reg(inout b, 4, dst)
+    let _i = jit_emit8(inout b, sh)
+}
+
+pub fn jit_cmp_rr(b: inout JitCodeBuf, lhs: u8, rhs: u8) {
+    jit_rex(inout b, 1, rhs, 0, lhs)
+    let _o = jit_emit8(inout b, 0x39)
+    jit_modrm_reg(inout b, rhs, lhs)
+}
+
+pub fn jit_cmp_rm(b: inout JitCodeBuf, lhs: u8, base: u8, disp: i32) {
+    jit_rex(inout b, 1, lhs, 0, base)
+    let _o = jit_emit8(inout b, 0x3B)
+    jit_modrm_mem(inout b, lhs, base, disp)
+}
+
+pub fn jit_test_r32(b: inout JitCodeBuf, a: u8, bb: u8) {
+    jit_rex_opt(inout b, bb, 0, a)
+    let _o = jit_emit8(inout b, 0x85)
+    jit_modrm_reg(inout b, bb, a)
+}
+
+pub fn jit_test_rr(b: inout JitCodeBuf, a: u8, bb: u8) {
+    jit_rex(inout b, 1, bb, 0, a)
+    let _o = jit_emit8(inout b, 0x85)
+    jit_modrm_reg(inout b, bb, a)
+}
+
+pub fn jit_lea_rbp_disp(b: inout JitCodeBuf, dst: u8, disp: i32) {
+    jit_rex(inout b, 1, dst, 0, X64_RBP)
+    let _o = jit_emit8(inout b, 0x8D)
+    jit_modrm_mem(inout b, dst, X64_RBP, disp)
+}
+
+pub fn jit_lea_sib8(b: inout JitCodeBuf, dst: u8, base: u8, idx: u8) {
+    jit_rex(inout b, 1, dst, idx, base)
+    let _o = jit_emit8(inout b, 0x8D)
+    jit_modrm_sib(inout b, dst, base, idx, 3, 0)
+}
+
+pub fn jit_setcc_zext(b: inout JitCodeBuf, cc: u8, dst: u8) {
+    // setcc r8 (dst low byte), then movzx dst, dst_b
+    let bits = (dst >> 3) & 1
+    if bits != 0 or dst >= 4 {
+        let _r = jit_emit8(inout b, 0x40 | bits)
+    }
+    let _o0 = jit_emit8(inout b, 0x0F)
+    let _o1 = jit_emit8(inout b, 0x90 + (cc & 0xF))
+    jit_modrm_reg(inout b, 0, dst)
+    jit_rex(inout b, 1, dst, 0, dst)
+    let _z0 = jit_emit8(inout b, 0x0F)
+    let _z1 = jit_emit8(inout b, 0xB6)
+    jit_modrm_reg(inout b, dst, dst)
+}
+
+pub fn jit_cmovcc(b: inout JitCodeBuf, cc: u8, dst: u8, src: u8) {
+    jit_rex(inout b, 1, dst, 0, src)
+    let _o0 = jit_emit8(inout b, 0x0F)
+    let _o1 = jit_emit8(inout b, 0x40 + (cc & 0xF))
+    jit_modrm_reg(inout b, dst, src)
+}
+
+pub fn jit_tzcnt_r32(b: inout JitCodeBuf, dst: u8, src: u8) {
+    let _p = jit_emit8(inout b, 0xF3)
+    jit_rex_opt(inout b, dst, 0, src)
+    let _o0 = jit_emit8(inout b, 0x0F)
+    let _o1 = jit_emit8(inout b, 0xBC)
+    jit_modrm_reg(inout b, dst, src)
+}
+
+pub fn jit_jmp_rel32(b: inout JitCodeBuf) -> usize {
+    let _o = jit_emit8(inout b, 0xE9)
+    let patch = b.len
+    let _p = jit_emit32(inout b, 0)
+    return patch
+}
+
+pub fn jit_jcc_rel32(b: inout JitCodeBuf, cc: u8) -> usize {
+    let _o0 = jit_emit8(inout b, 0x0F)
+    let _o1 = jit_emit8(inout b, 0x80 + (cc & 0xF))
+    let patch = b.len
+    let _p = jit_emit32(inout b, 0)
+    return patch
+}
+
+// --- 256-bit AVX2 VEX3 instructions ---
+pub fn jit_vmovq_xmm_r64(b: inout JitCodeBuf, xmm: u8, src: u8) {
+    jit_vex3(inout b, 1, 1, 1, 0, 0, xmm, 0, src)
+    let _o = jit_emit8(inout b, 0x6E)
+    jit_modrm_reg(inout b, xmm, src)
+}
+
+pub fn jit_vpbroadcastq_ymm(b: inout JitCodeBuf, ymm: u8, xmm_src: u8) {
+    jit_vex3(inout b, 2, 1, 0, 1, 0, ymm, 0, xmm_src)
+    let _o = jit_emit8(inout b, 0x59)
+    jit_modrm_reg(inout b, ymm, xmm_src)
+}
+
+pub fn jit_vmovdqu_load(b: inout JitCodeBuf, ymm: u8, base: u8, idx: u8) {
+    // vmovdqu ymm, [base + idx*8]
+    jit_vex3(inout b, 1, 2, 0, 1, 0, ymm, idx, base)
+    let _o = jit_emit8(inout b, 0x6F)
+    jit_modrm_sib(inout b, ymm, base, idx, 3, 0)
+}
+
+pub fn jit_vmovdqu_load_rsp(b: inout JitCodeBuf, ymm: u8, disp: i32) {
+    jit_vex3(inout b, 1, 2, 0, 1, 0, ymm, 0, X64_RSP)
+    let _o = jit_emit8(inout b, 0x6F)
+    jit_modrm_mem(inout b, ymm, X64_RSP, disp)
+}
+
+pub fn jit_vmovdqu_store_rsp(b: inout JitCodeBuf, disp: i32, ymm: u8) {
+    jit_vex3(inout b, 1, 2, 0, 1, 0, ymm, 0, X64_RSP)
+    let _o = jit_emit8(inout b, 0x7F)
+    jit_modrm_mem(inout b, ymm, X64_RSP, disp)
+}
+
+pub fn jit_vpcmpgtq(b: inout JitCodeBuf, dst: u8, a: u8, bb: u8) {
+    jit_vex3(inout b, 2, 1, 0, 1, a, dst, 0, bb)
+    let _o = jit_emit8(inout b, 0x37)
+    jit_modrm_reg(inout b, dst, bb)
+}
+
+pub fn jit_vpcmpeqq(b: inout JitCodeBuf, dst: u8, a: u8, bb: u8) {
+    jit_vex3(inout b, 2, 1, 0, 1, a, dst, 0, bb)
+    let _o = jit_emit8(inout b, 0x29)
+    jit_modrm_reg(inout b, dst, bb)
+}
+
+pub fn jit_vpand(b: inout JitCodeBuf, dst: u8, a: u8, bb: u8) {
+    jit_vex3(inout b, 1, 1, 0, 1, a, dst, 0, bb)
+    let _o = jit_emit8(inout b, 0xDB)
+    jit_modrm_reg(inout b, dst, bb)
+}
+
+pub fn jit_vpor(b: inout JitCodeBuf, dst: u8, a: u8, bb: u8) {
+    jit_vex3(inout b, 1, 1, 0, 1, a, dst, 0, bb)
+    let _o = jit_emit8(inout b, 0xEB)
+    jit_modrm_reg(inout b, dst, bb)
+}
+
+pub fn jit_vpxor(b: inout JitCodeBuf, dst: u8, a: u8, bb: u8) {
+    jit_vex3(inout b, 1, 1, 0, 1, a, dst, 0, bb)
+    let _o = jit_emit8(inout b, 0xEF)
+    jit_modrm_reg(inout b, dst, bb)
+}
+
+pub fn jit_vmovmskpd(b: inout JitCodeBuf, dst_r32: u8, src_ymm: u8) {
+    jit_vex3(inout b, 1, 1, 0, 1, 0, dst_r32, 0, src_ymm)
+    let _o = jit_emit8(inout b, 0x50)
+    jit_modrm_reg(inout b, dst_r32, src_ymm)
+}
+
+pub fn jit_vzeroupper(b: inout JitCodeBuf) {
+    let _e0 = jit_emit8(inout b, 0xC5)
+    let _e1 = jit_emit8(inout b, 0xF8)
+    let _e2 = jit_emit8(inout b, 0x77)
+}

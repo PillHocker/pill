@@ -1,0 +1,322 @@
+// stdlib/io/wire.pill — Zero-allocation endian-safe binary and LEB128 varint codecs
+
+import std.core.math { bswap32, bswap64 }
+
+pub pea fn read_u16_le(ptr: *u8) -> u16 {
+    if (ptr as usize) == 0 { return 0 }
+    // SAFETY: caller guarantees at least 2 readable bytes at `ptr`.
+    unsafe {
+        return u16(ptr[0]) | (u16(ptr[1]) << 8)
+    }
+}
+
+pub pea fn read_u32_le(ptr: *u8) -> u32 {
+    if (ptr as usize) == 0 { return 0 }
+    // SAFETY: caller guarantees at least 4 readable bytes at `ptr`.
+    unsafe {
+        return u32(ptr[0])
+            | (u32(ptr[1]) << 8)
+            | (u32(ptr[2]) << 16)
+            | (u32(ptr[3]) << 24)
+    }
+}
+
+pub pea fn read_u64_le(ptr: *u8) -> u64 {
+    if (ptr as usize) == 0 { return 0 }
+    // SAFETY: caller guarantees at least 8 readable bytes at `ptr`.
+    unsafe {
+        let lo = u64(read_u32_le(ptr))
+        let hi = u64(read_u32_le(((ptr as usize) + 4) as *u8))
+        return lo | (hi << 32)
+    }
+}
+
+pub pea fn write_u16_le(ptr: *mut u8, val: u16) {
+    if (ptr as usize) == 0 { return }
+    // SAFETY: caller guarantees at least 2 writable bytes at `ptr`.
+    unsafe {
+        ptr[0] = u8(val & 0xFF)
+        ptr[1] = u8((val >> 8) & 0xFF)
+    }
+}
+
+pub pea fn write_u32_le(ptr: *mut u8, val: u32) {
+    if (ptr as usize) == 0 { return }
+    // SAFETY: caller guarantees at least 4 writable bytes at `ptr`.
+    unsafe {
+        ptr[0] = u8(val & 0xFF)
+        ptr[1] = u8((val >> 8) & 0xFF)
+        ptr[2] = u8((val >> 16) & 0xFF)
+        ptr[3] = u8((val >> 24) & 0xFF)
+    }
+}
+
+pub pea fn write_u64_le(ptr: *mut u8, val: u64) {
+    if (ptr as usize) == 0 { return }
+    // SAFETY: caller guarantees at least 8 writable bytes at `ptr`.
+    unsafe {
+        write_u32_le(ptr, u32(val & 0xFFFFFFFF))
+        write_u32_le(((ptr as usize) + 4) as *mut u8, u32((val >> 32) & 0xFFFFFFFF))
+    }
+}
+
+pub pea fn read_u16_be(ptr: *u8) -> u16 {
+    if (ptr as usize) == 0 { return 0 }
+    // SAFETY: caller guarantees at least 2 readable bytes at `ptr`.
+    unsafe {
+        return (u16(ptr[0]) << 8) | u16(ptr[1])
+    }
+}
+
+pub pea fn read_u32_be(ptr: *u8) -> u32 {
+    if (ptr as usize) == 0 { return 0 }
+    return bswap32(read_u32_le(ptr))
+}
+
+pub pea fn read_u64_be(ptr: *u8) -> u64 {
+    if (ptr as usize) == 0 { return 0 }
+    return bswap64(read_u64_le(ptr))
+}
+
+pub pea fn write_u16_be(ptr: *mut u8, val: u16) {
+    if (ptr as usize) == 0 { return }
+    // SAFETY: caller guarantees at least 2 writable bytes at `ptr`.
+    unsafe {
+        ptr[0] = u8((val >> 8) & 0xFF)
+        ptr[1] = u8(val & 0xFF)
+    }
+}
+
+pub pea fn write_u32_be(ptr: *mut u8, val: u32) {
+    if (ptr as usize) == 0 { return }
+    write_u32_le(ptr, bswap32(val))
+}
+
+pub pea fn write_u64_be(ptr: *mut u8, val: u64) {
+    if (ptr as usize) == 0 { return }
+    write_u64_le(ptr, bswap64(val))
+}
+
+pub pea fn varint_u64_len(val: u64) -> u64 {
+    var v = val
+    var n: u64 = 1
+    while v >= 0x80 {
+        v = v >> 7
+        n += 1
+    }
+    return n
+}
+
+// Encodes unsigned LEB128 into `dst[0..cap]`. Returns bytes written (1..10) or -1 on error.
+pub pea fn encode_varint_u64(dst: *mut u8, cap: u64, val: u64) -> i64 {
+    if (dst as usize) == 0 { return -1 }
+    var v = val
+    var i: u64 = 0
+    // SAFETY: `i < cap` guards every write into `dst`.
+    unsafe {
+        while v >= 0x80 {
+            if i >= cap { return -1 }
+            dst[usize(i)] = u8((v & 0x7F) | 0x80)
+            v = v >> 7
+            i += 1
+        }
+        if i >= cap { return -1 }
+        dst[usize(i)] = u8(v)
+        return i64(i + 1)
+    }
+}
+
+// Decodes unsigned LEB128 from `src[0..len]`. Returns bytes read (1..10) or -1 on error/overflow.
+pub pea fn decode_varint_u64(src: *u8, len: u64, out: inout u64) -> i64 {
+    if (src as usize) == 0 or len == 0 { return -1 }
+    var res: u64 = 0
+    var shift: u64 = 0
+    var i: u64 = 0
+    // SAFETY: `i < len` guards every read from `src`.
+    unsafe {
+        while i < len and i < 10 {
+            let b = src[usize(i)]
+            if i == 9 and b > 1 {
+                return -1
+            }
+            res = res | (u64(b & 0x7F) << shift)
+            if (b & 0x80) == 0 {
+                out = res
+                return i64(i + 1)
+            }
+            shift += 7
+            i += 1
+        }
+    }
+    return -1
+}
+
+pub struct SliceCursor {
+    pub ptr: *mut u8,
+    pub pos: u64,
+    pub len: u64,
+}
+
+pub pea fn cursor_from_slice(s: [u8]) -> SliceCursor {
+    return SliceCursor { ptr: s.ptr as *mut u8, pos: 0, len: u64(s.len) }
+}
+
+pub pea fn cursor_from_raw(ptr: *mut u8, len: u64) -> SliceCursor {
+    return SliceCursor { ptr: ptr, pos: 0, len: len }
+}
+
+pub pea fn cursor_remaining(c: let SliceCursor) -> u64 {
+    if c.pos >= c.len { return 0 }
+    return c.len - c.pos
+}
+
+pub pea fn cursor_read_u8(c: inout SliceCursor, out: inout u8) -> bool {
+    if (c.ptr as usize) == 0 or c.pos >= c.len { return false }
+    // SAFETY: `c.pos < c.len` and `c.ptr` is non-null.
+    unsafe { out = c.ptr[usize(c.pos)] }
+    c.pos += 1
+    return true
+}
+
+pub pea fn cursor_read_u16_le(c: inout SliceCursor, out: inout u16) -> bool {
+    if (c.ptr as usize) == 0 or cursor_remaining(c) < 2 { return false }
+    // SAFETY: at least 2 bytes remain at `c.ptr + c.pos`.
+    unsafe { out = read_u16_le(((c.ptr as usize) + usize(c.pos)) as *u8) }
+    c.pos += 2
+    return true
+}
+
+pub pea fn cursor_read_u32_le(c: inout SliceCursor, out: inout u32) -> bool {
+    if (c.ptr as usize) == 0 or cursor_remaining(c) < 4 { return false }
+    unsafe { out = read_u32_le(((c.ptr as usize) + usize(c.pos)) as *u8) }
+    c.pos += 4
+    return true
+}
+
+pub pea fn cursor_read_u64_le(c: inout SliceCursor, out: inout u64) -> bool {
+    if (c.ptr as usize) == 0 or cursor_remaining(c) < 8 { return false }
+    unsafe { out = read_u64_le(((c.ptr as usize) + usize(c.pos)) as *u8) }
+    c.pos += 8
+    return true
+}
+
+pub pea fn cursor_read_u16_be(c: inout SliceCursor, out: inout u16) -> bool {
+    if (c.ptr as usize) == 0 or cursor_remaining(c) < 2 { return false }
+    unsafe { out = read_u16_be(((c.ptr as usize) + usize(c.pos)) as *u8) }
+    c.pos += 2
+    return true
+}
+
+pub pea fn cursor_read_u32_be(c: inout SliceCursor, out: inout u32) -> bool {
+    if (c.ptr as usize) == 0 or cursor_remaining(c) < 4 { return false }
+    unsafe { out = read_u32_be(((c.ptr as usize) + usize(c.pos)) as *u8) }
+    c.pos += 4
+    return true
+}
+
+pub pea fn cursor_read_u64_be(c: inout SliceCursor, out: inout u64) -> bool {
+    if (c.ptr as usize) == 0 or cursor_remaining(c) < 8 { return false }
+    unsafe { out = read_u64_be(((c.ptr as usize) + usize(c.pos)) as *u8) }
+    c.pos += 8
+    return true
+}
+
+pub pea fn cursor_read_varint_u64(c: inout SliceCursor, out: inout u64) -> bool {
+    if (c.ptr as usize) == 0 or c.pos >= c.len { return false }
+    let rem = c.len - c.pos
+    var n: i64 = 0
+    unsafe { n = decode_varint_u64(((c.ptr as usize) + usize(c.pos)) as *u8, rem, inout out) }
+    if n < 0 { return false }
+    c.pos += u64(n)
+    return true
+}
+
+pub pea fn cursor_read_bytes(c: inout SliceCursor, dst: *mut u8, n: u64) -> bool {
+    if n == 0 { return true }
+    if (c.ptr as usize) == 0 or (dst as usize) == 0 or cursor_remaining(c) < n { return false }
+    // SAFETY: `n` bytes fit inside both source remaining range and caller-provided `dst`.
+    unsafe {
+        let src = ((c.ptr as usize) + usize(c.pos)) as *u8
+        var i: u64 = 0
+        while i < n {
+            dst[usize(i)] = src[usize(i)]
+            i += 1
+        }
+    }
+    c.pos += n
+    return true
+}
+
+pub pea fn cursor_write_u8(c: inout SliceCursor, val: u8) -> bool {
+    if (c.ptr as usize) == 0 or c.pos >= c.len { return false }
+    unsafe { c.ptr[usize(c.pos)] = val }
+    c.pos += 1
+    return true
+}
+
+pub pea fn cursor_write_u16_le(c: inout SliceCursor, val: u16) -> bool {
+    if (c.ptr as usize) == 0 or cursor_remaining(c) < 2 { return false }
+    unsafe { write_u16_le(((c.ptr as usize) + usize(c.pos)) as *mut u8, val) }
+    c.pos += 2
+    return true
+}
+
+pub pea fn cursor_write_u32_le(c: inout SliceCursor, val: u32) -> bool {
+    if (c.ptr as usize) == 0 or cursor_remaining(c) < 4 { return false }
+    unsafe { write_u32_le(((c.ptr as usize) + usize(c.pos)) as *mut u8, val) }
+    c.pos += 4
+    return true
+}
+
+pub pea fn cursor_write_u64_le(c: inout SliceCursor, val: u64) -> bool {
+    if (c.ptr as usize) == 0 or cursor_remaining(c) < 8 { return false }
+    unsafe { write_u64_le(((c.ptr as usize) + usize(c.pos)) as *mut u8, val) }
+    c.pos += 8
+    return true
+}
+
+pub pea fn cursor_write_u16_be(c: inout SliceCursor, val: u16) -> bool {
+    if (c.ptr as usize) == 0 or cursor_remaining(c) < 2 { return false }
+    unsafe { write_u16_be(((c.ptr as usize) + usize(c.pos)) as *mut u8, val) }
+    c.pos += 2
+    return true
+}
+
+pub pea fn cursor_write_u32_be(c: inout SliceCursor, val: u32) -> bool {
+    if (c.ptr as usize) == 0 or cursor_remaining(c) < 4 { return false }
+    unsafe { write_u32_be(((c.ptr as usize) + usize(c.pos)) as *mut u8, val) }
+    c.pos += 4
+    return true
+}
+
+pub pea fn cursor_write_u64_be(c: inout SliceCursor, val: u64) -> bool {
+    if (c.ptr as usize) == 0 or cursor_remaining(c) < 8 { return false }
+    unsafe { write_u64_be(((c.ptr as usize) + usize(c.pos)) as *mut u8, val) }
+    c.pos += 8
+    return true
+}
+
+pub pea fn cursor_write_varint_u64(c: inout SliceCursor, val: u64) -> bool {
+    if (c.ptr as usize) == 0 or c.pos >= c.len { return false }
+    let rem = c.len - c.pos
+    var n: i64 = 0
+    unsafe { n = encode_varint_u64(((c.ptr as usize) + usize(c.pos)) as *mut u8, rem, val) }
+    if n < 0 { return false }
+    c.pos += u64(n)
+    return true
+}
+
+pub pea fn cursor_write_bytes(c: inout SliceCursor, src: *u8, n: u64) -> bool {
+    if n == 0 { return true }
+    if (c.ptr as usize) == 0 or (src as usize) == 0 or cursor_remaining(c) < n { return false }
+    unsafe {
+        let dst = ((c.ptr as usize) + usize(c.pos)) as *mut u8
+        var i: u64 = 0
+        while i < n {
+            dst[usize(i)] = src[usize(i)]
+            i += 1
+        }
+    }
+    c.pos += n
+    return true
+}

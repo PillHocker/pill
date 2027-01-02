@@ -1,0 +1,185 @@
+// benchmarks/db/async_io/async_io_bench.pill — AsyncBlockDevice QD=1 vs QD=64 random 4 KiB read benchmark
+// Uses Linux io_uring on --target=linux and Windows IOCP on Windows.
+// Usage: async_io_bench <file_path> <qd: 1..64> <num_reads>
+
+import std.core.alloc { * }
+import std.core.fs { FILE_RDWR, FILE_CREAT, FILE_TRUNC }
+import std.core.io { * }
+import std.core.os { os_monotonic_ns }
+import std.crypto.crc32c { * }
+import std.env { env_args }
+import std.io.block { PAGE_SIZE, PageBuf, IoError, io_is_ok }
+import std.io.async_block { IoCompletion, io_completion_zero, AsyncBlockDevice }
+import std.async.io.block_device { * }
+
+const NUM_PAGES: u64 = 4096 // 16 MiB
+
+fn parse_u64(s: [u8]) -> u64 {
+    var v: u64 = 0
+    var i: usize = 0
+    while i < s.len {
+        let b = s[i]
+        if b >= b'0' and b <= b'9' { v = v * 10 + u64(b - b'0') }
+        i += 1
+    }
+    return v
+}
+
+fn fill_page(p: inout PageBuf, pid: u64) {
+    var i: usize = 4
+    while i < 4096 {
+        p.data[i] = u8(((pid * 37) + u64(i * 13)) & 255)
+        i += 1
+    }
+    let crc = unsafe { crc32c_bytes((&p.data[4]) as *u8, 4092) }
+    p.data[0] = u8(crc & 255)
+    p.data[1] = u8((crc >> 8) & 255)
+    p.data[2] = u8((crc >> 16) & 255)
+    p.data[3] = u8((crc >> 24) & 255)
+}
+
+fn check_page_crc(p: let PageBuf) -> u32 {
+    let want = u32(p.data[0]) | (u32(p.data[1]) << 8) | (u32(p.data[2]) << 16) | (u32(p.data[3]) << 24)
+    let got = unsafe { crc32c_bytes((&p.data[4]) as *u8, 4092) }
+    if got != want { return 0 }
+    return got
+}
+
+fn main() -> i32 {
+    var args = env_args()
+    if args.len() < 4 {
+        println("usage: async_io_bench <file_path> <qd> <num_reads>")
+        return 1
+    }
+    let sl = args.as_slice()
+    let path = sl[1].as_bytes()
+    var qd = parse_u64(sl[2].as_bytes())
+    if qd < 1 { qd = 1 }
+    if qd > 64 { qd = 64 }
+    let num_reads = parse_u64(sl[3].as_bytes())
+
+    var dev = async_file_open(path, FILE_RDWR() | FILE_CREAT() | FILE_TRUNC(), 64)
+    if not dev.is_valid() { return 2 }
+    let dh = dev.handle()
+    let bufs = unsafe { pill_alloc_zeroed(64 * 4096, 4096) as *mut PageBuf }
+    if (bufs as usize) == 0 { return 3 }
+
+    // 1. Populate 16 MiB (4,096 CRC32C-stamped pages) in batches of 64.
+    var pid: u64 = 0
+    var err_code: i32 = 0
+    var crc_xor: u64 = 0
+    var total_ns: u64 = 0
+    var errors: i64 = 0
+    let rc = ply AsyncBlockDevice(async_os_submit_read, async_os_submit_write, async_os_submit_sync, async_os_flush_and_poll) {
+        var comps: [IoCompletion; 64] = [io_completion_zero(); 64]
+        while pid < NUM_PAGES and err_code == 0 {
+            var batch = NUM_PAGES - pid
+            if batch > 64 { batch = 64 }
+            var j: u64 = 0
+            unsafe {
+                while j < batch {
+                    var wp = ((bufs as usize) + usize(j) * 4096) as *mut PageBuf
+                    fill_page(inout wp[0], pid + j)
+                    if not io_is_ok(AsyncBlockDevice.submit_write(dh, j, pid + j, wp as *PageBuf)) {
+                        err_code = 4
+                    }
+                    j += 1
+                }
+            }
+            var got_w: u64 = 0
+            while got_w < batch and err_code == 0 {
+                let n = AsyncBlockDevice.flush_and_poll(dh, inout comps, batch - got_w)
+                if n == 0 { err_code = 5; break }
+                var ci: u64 = 0
+                while ci < n {
+                    if not io_is_ok(comps[usize(ci)].err) { err_code = 6 }
+                    ci += 1
+                }
+                got_w += n
+            }
+            pid += batch
+        }
+        if err_code == 0 {
+            let _se = AsyncBlockDevice.submit_sync(dh, 999999)
+            let sn = AsyncBlockDevice.flush_and_poll(dh, inout comps, 1)
+            if sn != 1 or not io_is_ok(comps[0].err) { err_code = 7 }
+        }
+
+        // 2. Random 4 KiB read benchmark keeping up to `qd` requests in flight.
+        if err_code == 0 {
+            var x: u64 = 0x517CC1B727220A95
+            var submitted: u64 = 0
+            var completed: u64 = 0
+            var in_flight: u64 = 0
+            var free_slots: [u64; 64] = [0; 64]
+            var free_top: usize = 64
+            var fi: usize = 0
+            while fi < 64 { free_slots[fi] = u64(fi); fi += 1 }
+
+            let t0 = os_monotonic_ns()
+            while completed < num_reads and err_code == 0 {
+                while in_flight < qd and submitted < num_reads and free_top > 0 {
+                    free_top -= 1
+                    let slot = free_slots[free_top]
+                    x = x * 6364136223846793005 + 1442695040888963407
+                    let target_pid = (x >> 32) % NUM_PAGES
+                    let dst = unsafe { ((bufs as usize) + usize(slot) * 4096) as *mut PageBuf }
+                    if not io_is_ok(AsyncBlockDevice.submit_read(dh, slot, target_pid, dst)) {
+                        err_code = 8
+                        break
+                    }
+                    submitted += 1
+                    in_flight += 1
+                }
+                let min_c: u64 = 1
+                let n = AsyncBlockDevice.flush_and_poll(dh, inout comps, min_c)
+                if n == 0 { err_code = 9; break }
+                var ci: u64 = 0
+                while ci < n {
+                    let c = comps[usize(ci)]
+                    let slot = c.req_id
+                    if not io_is_ok(c.err) or c.bytes != u32(PAGE_SIZE) or slot >= 64 {
+                        errors += 1
+                    } else {
+                        let rp = unsafe { ((bufs as usize) + usize(slot) * 4096) as *mut PageBuf }
+                        let crc = unsafe { check_page_crc(rp[0]) }
+                        if crc == 0 { errors += 1 } else { crc_xor = crc_xor ^ u64(crc) }
+                    }
+                    free_slots[free_top] = slot
+                    free_top += 1
+                    in_flight -= 1
+                    completed += 1
+                    ci += 1
+                }
+            }
+            let t1 = os_monotonic_ns()
+            total_ns = t1 - t0
+        }
+        err_code
+    }
+    let _cl = async_file_close(inout dev)
+    unsafe { pill_alloc_free(bufs as *mut u8, 64 * 4096, 4096) }
+    if rc != 0 { return rc }
+
+    var iops: u64 = 0
+    var mb_s: u64 = 0
+    if total_ns > 0 {
+        iops = (num_reads * 1000000000) / total_ns
+        mb_s = (num_reads * 4096 * 1000) / total_ns // MB/s (decimal: bytes * 1e9 / (ns * 1e6))
+    }
+    print("reads=")
+    print_u64_digits(num_reads)
+    print(" ns=")
+    print_u64_digits(total_ns)
+    print(" iops=")
+    print_u64_digits(iops)
+    print(" mb_s=")
+    print_u64_digits(mb_s)
+    print(" check=")
+    print_u64_digits(crc_xor)
+    print(" errors=")
+    print_i64(errors)
+    println("")
+    if errors != 0 { return 10 }
+    return 0
+}

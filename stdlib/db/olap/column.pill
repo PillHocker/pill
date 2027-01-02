@@ -1,0 +1,66 @@
+// stdlib/db/olap/column.pill — Native `@soa` 32-byte-aligned columnar batches & NULL validity bitmasks
+
+import std.db.olap.selection { BATCH_SIZE, VALIDITY_WORDS }
+
+@soa
+pub struct ColumnI64 {
+    pub data: [i64; 2048],
+    pub validity: [u64; 32],
+    pub has_nulls: bool,
+}
+
+@soa
+pub struct ColumnU64 {
+    pub data: [u64; 2048],
+    pub validity: [u64; 32],
+    pub has_nulls: bool,
+}
+
+@soa
+pub struct ColumnI32 {
+    pub data: [i32; 2048],
+    pub validity: [u64; 32],
+    pub has_nulls: bool,
+}
+
+@soa
+pub struct ColumnBatch {
+    pub len: usize,
+    pub col_group: ColumnU64,
+    pub col_price: ColumnI64,
+    pub col_amount: ColumnI64,
+}
+
+pub const COL_I64_ALIGN_CHECK: usize = @align_of(ColumnI64)
+pub const BATCH_OFF_GROUP: usize = @offset_of(ColumnBatch, col_group)
+pub const BATCH_OFF_PRICE: usize = @offset_of(ColumnBatch, col_price)
+pub const BATCH_OFF_AMOUNT: usize = @offset_of(ColumnBatch, col_amount)
+
+const ASSERT_COL_I64_AL: [u8; COL_I64_ALIGN_CHECK - 32] = [0; 0]
+const ASSERT_COL_I64_AL2: [u8; 32 - COL_I64_ALIGN_CHECK] = [0; 0]
+const ASSERT_BATCH_OFF_G: [u8; BATCH_OFF_GROUP % 32] = [0; 0]
+const ASSERT_BATCH_OFF_P: [u8; BATCH_OFF_PRICE % 32] = [0; 0]
+const ASSERT_BATCH_OFF_A: [u8; BATCH_OFF_AMOUNT % 32] = [0; 0]
+
+pub pea fn col_set_all_valid(bits: inout [u64; 32]) {
+    var i: usize = 0
+    while i < VALIDITY_WORDS {
+        bits[i] = 0xFFFFFFFFFFFFFFFF
+        i += 1
+    }
+}
+
+pub pea fn col_set_null(bits: inout [u64; 32], idx: usize) {
+    if idx < BATCH_SIZE {
+        let w = idx >> 6
+        let b = u64(idx & 63)
+        bits[w] = bits[w] & (0xFFFFFFFFFFFFFFFF ^ (u64(1) << b))
+    }
+}
+
+pub pea fn col_is_valid(bits: let [u64; 32], idx: usize) -> bool {
+    if idx >= BATCH_SIZE { return false }
+    let w = idx >> 6
+    let b = u64(idx & 63)
+    return ((bits[w] >> b) & 1) != 0
+}

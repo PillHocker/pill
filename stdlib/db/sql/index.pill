@@ -1,0 +1,152 @@
+// stdlib/db/sql/index.pill — Secondary SwissTable hash index with duplicate-key row chains
+
+import std.core.alloc { * }
+import std.core.os { os_panic }
+import std.db.sql.token { sql_lower }
+import std.ds.swisstable { SwissTable, swiss_init, swiss_empty, swiss_get, swiss_put }
+
+pub pea fn sql_hash_text_ci(s: [u8]) -> u64 {
+    var h: u64 = 14695981039346656037
+    var i: usize = 0
+    while i < s.len {
+        h = (h ^ u64(sql_lower(s[i]))) * 1099511628211
+        i += 1
+    }
+    var z = h + 0x9E3779B97F4A7C15
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    return z ^ (z >> 31)
+}
+
+pub struct SqlHashIndex {
+    pub active: bool,
+    pub name: [u8; 64],
+    pub name_len: usize,
+    pub col_idx: usize,
+    pub col_type: u8,
+    pub table: SwissTable,
+    pub node_rows: *mut u64,
+    pub node_next: *mut i64, // -1 = end of chain
+    pub node_dead: *mut u8,
+    pub node_len: usize,
+    pub node_cap: usize,
+}
+
+pub pea fn sql_index_empty() -> SqlHashIndex {
+    return SqlHashIndex {
+        active: false,
+        name: [0; 64],
+        name_len: 0,
+        col_idx: 0,
+        col_type: 1,
+        table: swiss_empty(),
+        node_rows: unsafe { 0 as *mut u64 },
+        node_next: unsafe { 0 as *mut i64 },
+        node_dead: unsafe { 0 as *mut u8 },
+        node_len: 0,
+        node_cap: 0,
+    }
+}
+
+pub fn sql_index_init(name: [u8], col_idx: usize, col_type: u8) -> SqlHashIndex {
+    var idx = sql_index_empty()
+    idx.active = true
+    var nl = name.len
+    if nl > 63 { nl = 63 }
+    var i: usize = 0
+    while i < nl { idx.name[i] = name[i]; i += 1 }
+    idx.name_len = nl
+    idx.col_idx = col_idx
+    idx.col_type = col_type
+    idx.table = swiss_init(128)
+    return idx
+}
+
+pub fn sql_index_free(idx: *mut SqlHashIndex) {
+    unsafe {
+        var ip = idx
+        if not ip[0].active { return }
+        ip[0].active = false
+        if ip[0].node_cap > 0 and (ip[0].node_rows as usize) != 0 {
+            pill_alloc_free(ip[0].node_rows as *mut u8, ip[0].node_cap * 8, 8)
+            pill_alloc_free(ip[0].node_next as *mut u8, ip[0].node_cap * 8, 8)
+            pill_alloc_free(ip[0].node_dead, ip[0].node_cap, 1)
+        }
+        ip[0].node_rows = 0 as *mut u64
+        ip[0].node_next = 0 as *mut i64
+        ip[0].node_dead = 0 as *mut u8
+        ip[0].node_len = 0
+        ip[0].node_cap = 0
+        let tbl = ip[0].table
+        ip[0].table = swiss_empty()
+        let _dt = tbl
+    }
+}
+
+pub fn sql_index_insert(idx: *mut SqlHashIndex, key: i64, row_idx: usize) {
+    unsafe {
+        var ip = idx
+        if not ip[0].active { return }
+        if ip[0].node_len >= ip[0].node_cap {
+            let oc = ip[0].node_cap
+            var nc = oc * 2
+            if nc < 64 { nc = 64 }
+            let nr = pill_alloc_zeroed(nc * 8, 8) as *mut u64
+            let nn = pill_alloc_zeroed(nc * 8, 8) as *mut i64
+            let nd = pill_alloc_zeroed(nc, 1)
+            if (nr as usize) == 0 or (nn as usize) == 0 or (nd as usize) == 0 {
+                os_panic("panic: SqlHashIndex OOM\n")
+            }
+            var i: usize = 0
+            while i < ip[0].node_len {
+                nr[i] = ip[0].node_rows[i]
+                nn[i] = ip[0].node_next[i]
+                nd[i] = ip[0].node_dead[i]
+                i += 1
+            }
+            if oc > 0 and (ip[0].node_rows as usize) != 0 {
+                pill_alloc_free(ip[0].node_rows as *mut u8, oc * 8, 8)
+                pill_alloc_free(ip[0].node_next as *mut u8, oc * 8, 8)
+                pill_alloc_free(ip[0].node_dead, oc, 1)
+            }
+            ip[0].node_rows = nr
+            ip[0].node_next = nn
+            ip[0].node_dead = nd
+            ip[0].node_cap = nc
+        }
+        var head_u: u64 = 0
+        var prev: i64 = -1
+        if swiss_get(ip[0].table, u64(key), inout head_u) {
+            prev = i64(head_u) - 1 // stored as nid + 1 so 0 means absent
+        }
+        let nid = ip[0].node_len
+        ip[0].node_rows[nid] = u64(row_idx)
+        ip[0].node_next[nid] = prev
+        ip[0].node_dead[nid] = 0
+        ip[0].node_len = nid + 1
+        var tbl = ip[0].table
+        ip[0].table = swiss_empty()
+        let _ok = swiss_put(inout tbl, u64(key), u64(nid + 1))
+        ip[0].table = tbl
+    }
+}
+
+pub fn sql_index_lookup(idx: let SqlHashIndex, key: i64, out_rows: *mut u64, max_rows: usize) -> usize {
+    if not idx.active or max_rows == 0 { return 0 }
+    var head_u: u64 = 0
+    if not swiss_get(idx.table, u64(key), inout head_u) or head_u == 0 {
+        return 0
+    }
+    var cnt: usize = 0
+    var cur: i64 = i64(head_u) - 1
+    unsafe {
+        while cur >= 0 and cnt < max_rows {
+            if idx.node_dead[usize(cur)] == 0 {
+                out_rows[cnt] = idx.node_rows[usize(cur)]
+                cnt += 1
+            }
+            cur = idx.node_next[usize(cur)]
+        }
+    }
+    return cnt
+}

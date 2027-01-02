@@ -1,0 +1,243 @@
+// stdlib/db/raft/snapshot.pill — Unbounded dynamic CRC32C-verified Raft snapshots
+// Layout: page 2 holds the 48-byte header; pages 3 .. 2 + data_pages hold 256 (key, val) pairs each.
+
+import std.core.alloc { pill_alloc_zeroed, pill_alloc_free }
+import std.core.os { os_panic }
+import std.crypto.crc32c { crc32c_init, crc32c_update, crc32c_finish, crc32c_mask }
+import std.io.block { IoError, BlockDevice, PageBuf, page_buf_zero, page_buf_clear, io_is_ok }
+import std.io.wire { read_u32_le, write_u32_le, read_u64_le, write_u64_le }
+import std.db.mvcc.tx { MvccHandle, mvcc_handle_valid, mvcc_live_count, mvcc_snapshot_live_kv, mvcc_restore_snapshot_kv }
+
+pub const RAFT_SNAP_MAGIC: u64 = 0x52414654534E4132 // "RAFTSNA2"
+pub const RAFT_SNAP_START_PAGE: u64 = 2
+pub const RAFT_SNAP_DATA_START_PAGE: u64 = 3
+pub const RAFT_SNAP_KV_PER_PAGE: usize = 256
+pub const RAFT_SNAP_DEFAULT_LOG_START: u64 = 6
+
+pub struct RaftSnapshot {
+    pub last_included_index: u64,
+    pub last_included_term: u64,
+    pub config_mask: u64,
+    pub count: usize,
+    pub cap: usize,
+    pub keys: *mut u64,
+    pub vals: *mut u64,
+}
+
+pub pea fn raft_snapshot_empty() -> RaftSnapshot {
+    return RaftSnapshot {
+        last_included_index: 0,
+        last_included_term: 0,
+        config_mask: 0,
+        count: 0,
+        cap: 0,
+        keys: unsafe { 0 as *mut u64 },
+        vals: unsafe { 0 as *mut u64 },
+    }
+}
+
+pub fn raft_snapshot_free(s: inout RaftSnapshot) {
+    unsafe {
+        if (s.keys as usize) != 0 and s.cap > 0 {
+            pill_alloc_free(s.keys as *mut u8, s.cap * 8, 8)
+        }
+        if (s.vals as usize) != 0 and s.cap > 0 {
+            pill_alloc_free(s.vals as *mut u8, s.cap * 8, 8)
+        }
+    }
+    s.keys = unsafe { 0 as *mut u64 }
+    s.vals = unsafe { 0 as *mut u64 }
+    s.count = 0
+    s.cap = 0
+}
+
+pub fn raft_snapshot_reserve(s: inout RaftSnapshot, need: usize) {
+    if need <= s.cap { return }
+    var ncap = s.cap
+    if ncap < 64 { ncap = 64 }
+    while ncap < need { ncap = ncap * 2 }
+    unsafe {
+        let nk = pill_alloc_zeroed(ncap * 8, 8) as *mut u64
+        let nv = pill_alloc_zeroed(ncap * 8, 8) as *mut u64
+        if (nk as usize) == 0 or (nv as usize) == 0 {
+            if (nk as usize) != 0 { pill_alloc_free(nk as *mut u8, ncap * 8, 8) }
+            if (nv as usize) != 0 { pill_alloc_free(nv as *mut u8, ncap * 8, 8) }
+            os_panic("panic: RaftSnapshot OOM\n")
+        }
+        var i: usize = 0
+        while i < s.count {
+            nk[i] = s.keys[i]
+            nv[i] = s.vals[i]
+            i += 1
+        }
+        if (s.keys as usize) != 0 and s.cap > 0 {
+            pill_alloc_free(s.keys as *mut u8, s.cap * 8, 8)
+        }
+        if (s.vals as usize) != 0 and s.cap > 0 {
+            pill_alloc_free(s.vals as *mut u8, s.cap * 8, 8)
+        }
+        s.keys = nk
+        s.vals = nv
+        s.cap = ncap
+    }
+}
+
+pub pea fn raft_snapshot_data_pages(count: usize) -> u64 {
+    if count == 0 { return 0 }
+    return (u64(count) + u64(RAFT_SNAP_KV_PER_PAGE) - 1) / u64(RAFT_SNAP_KV_PER_PAGE)
+}
+
+pub pea fn raft_snapshot_total_pages(count: usize) -> u64 {
+    return 1 + raft_snapshot_data_pages(count)
+}
+
+pub pea fn raft_snapshot_end_page(count: usize) -> u64 {
+    return RAFT_SNAP_DATA_START_PAGE + raft_snapshot_data_pages(count)
+}
+
+pub pea fn raft_snapshot_log_start_for(count: usize) -> u64 {
+    let ep = raft_snapshot_end_page(count)
+    if ep > RAFT_SNAP_DEFAULT_LOG_START { return ep }
+    return RAFT_SNAP_DEFAULT_LOG_START
+}
+
+pub fn raft_snapshot_capture(mvcc: MvccHandle, idx: u64, term: u64, cfg_mask: u64) -> RaftSnapshot {
+    var s = raft_snapshot_empty()
+    s.last_included_index = idx
+    s.last_included_term = term
+    s.config_mask = cfg_mask
+    if not mvcc_handle_valid(mvcc) { return s }
+    var est = mvcc_live_count(mvcc)
+    if est == 0 { return s }
+    while true {
+        let cap = est + 16
+        raft_snapshot_reserve(inout s, cap)
+        let got = unsafe { mvcc_snapshot_live_kv(mvcc, s.keys, s.vals, cap) }
+        if got < cap or mvcc_live_count(mvcc) <= got {
+            s.count = got
+            return s
+        }
+        est = cap * 2
+    }
+    return s
+}
+
+pub fn raft_snapshot_apply(snap: let RaftSnapshot, mvcc: MvccHandle) {
+    if not mvcc_handle_valid(mvcc) { return }
+    unsafe {
+        mvcc_restore_snapshot_kv(mvcc, snap.keys as *u64, snap.vals as *u64, snap.count)
+    }
+}
+
+fn snap_compute_crc(hdr40: *u8, snap: let RaftSnapshot) -> u32 {
+    var acc = crc32c_init()
+    acc = crc32c_update(acc, hdr40, 40)
+    unsafe {
+        if snap.count > 0 {
+            acc = crc32c_update(acc, snap.keys as *u8, u64(snap.count * 8))
+            acc = crc32c_update(acc, snap.vals as *u8, u64(snap.count * 8))
+        }
+    }
+    return crc32c_mask(crc32c_finish(acc))
+}
+
+// Writes snapshot header to `start_page` (>= 2) and KV pairs across `start_page + 1 .. start_page + data_pages`, then syncs.
+// Caller plans a non-overlapping `start_page` disjoint from the currently committed snapshot and log regions.
+pub fn raft_snapshot_save_at(dev: u64, start_page: u64, snap: let RaftSnapshot) -> IoError / BlockDevice {
+    if start_page < 2 { return IoError.Unknown }
+    let data_pgs = raft_snapshot_data_pages(snap.count)
+    var pg0 = page_buf_zero()
+    unsafe {
+        let h = (&pg0.data[0]) as *mut u8
+        write_u64_le(h, RAFT_SNAP_MAGIC)
+        write_u64_le(((h as usize) + 8) as *mut u8, snap.last_included_index)
+        write_u64_le(((h as usize) + 16) as *mut u8, snap.last_included_term)
+        write_u64_le(((h as usize) + 24) as *mut u8, snap.config_mask)
+        write_u32_le(((h as usize) + 32) as *mut u8, u32(snap.count))
+        write_u32_le(((h as usize) + 36) as *mut u8, u32(data_pgs))
+        let crc = snap_compute_crc(h as *u8, snap)
+        write_u32_le(((h as usize) + 40) as *mut u8, crc)
+    }
+    let e0 = BlockDevice.write_page(dev, start_page, pg0)
+    if not io_is_ok(e0) { return e0 }
+
+    var pg = page_buf_zero()
+    var p: u64 = 0
+    while p < data_pgs {
+        page_buf_clear(inout pg)
+        let base = usize(p) * RAFT_SNAP_KV_PER_PAGE
+        var j: usize = 0
+        while j < RAFT_SNAP_KV_PER_PAGE and (base + j) < snap.count {
+            let off = j * 16
+            unsafe {
+                write_u64_le(&pg.data[off], snap.keys[base + j])
+                write_u64_le(&pg.data[off + 8], snap.vals[base + j])
+            }
+            j += 1
+        }
+        let ew = BlockDevice.write_page(dev, start_page + 1 + p, pg)
+        if not io_is_ok(ew) { return ew }
+        p += 1
+    }
+    return BlockDevice.sync(dev)
+}
+
+pub fn raft_snapshot_save(dev: u64, snap: let RaftSnapshot) -> IoError / BlockDevice {
+    return raft_snapshot_save_at(dev, RAFT_SNAP_START_PAGE, snap)
+}
+
+pub fn raft_snapshot_load_at(dev: u64, start_page: u64, out: inout RaftSnapshot) -> bool / BlockDevice {
+    raft_snapshot_free(inout out)
+    out = raft_snapshot_empty()
+    if start_page < 2 { return false }
+    var pg0 = page_buf_zero()
+    if not io_is_ok(BlockDevice.read_page(dev, start_page, inout pg0)) { return false }
+    var cnt: usize = 0
+    var data_pgs: u64 = 0
+    var want_crc: u32 = 0
+    unsafe {
+        let h = (&pg0.data[0]) as *u8
+        if read_u64_le(h) != RAFT_SNAP_MAGIC { return false }
+        cnt = usize(read_u32_le(((h as usize) + 32) as *u8))
+        data_pgs = u64(read_u32_le(((h as usize) + 36) as *u8))
+        // Sanity check: avoid bogus allocation on corrupted page
+        if cnt > 16777216 or data_pgs != raft_snapshot_data_pages(cnt) { return false }
+        out.last_included_index = read_u64_le(((h as usize) + 8) as *u8)
+        out.last_included_term = read_u64_le(((h as usize) + 16) as *u8)
+        out.config_mask = read_u64_le(((h as usize) + 24) as *u8)
+        want_crc = read_u32_le(((h as usize) + 40) as *u8)
+    }
+    if cnt > 0 {
+        raft_snapshot_reserve(inout out, cnt)
+        out.count = cnt
+        var pg = page_buf_zero()
+        var p: u64 = 0
+        while p < data_pgs {
+            if not io_is_ok(BlockDevice.read_page(dev, start_page + 1 + p, inout pg)) {
+                raft_snapshot_free(inout out)
+                return false
+            }
+            let base = usize(p) * RAFT_SNAP_KV_PER_PAGE
+            var j: usize = 0
+            while j < RAFT_SNAP_KV_PER_PAGE and (base + j) < cnt {
+                let off = j * 16
+                unsafe {
+                    out.keys[base + j] = read_u64_le((&pg.data[off]) as *u8)
+                    out.vals[base + j] = read_u64_le((&pg.data[off + 8]) as *u8)
+                }
+                j += 1
+            }
+            p += 1
+        }
+    }
+    let got_crc = unsafe { snap_compute_crc((&pg0.data[0]) as *u8, out) }
+    if got_crc != want_crc {
+        raft_snapshot_free(inout out)
+        return false
+    }
+    return true
+}
+
+pub fn raft_snapshot_load(dev: u64, out: inout RaftSnapshot) -> bool / BlockDevice {
+    return raft_snapshot_load_at(dev, RAFT_SNAP_START_PAGE, inout out)
+}

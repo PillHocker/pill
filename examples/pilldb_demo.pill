@@ -1,0 +1,49 @@
+// examples/pilldb_demo.pill — Self-contained pilldb demo using FaultSimDevice + ply BlockDevice
+// Leaves zero files on disk.
+
+import std.core.io { * }
+import std.io.block { * }
+import std.sim.disk { * }
+import std.db.db { * }
+import std.db.fuzz_dst { * }
+
+fn main() -> i32 {
+    var sim = sim_disk_init(2027, fault_config_none())
+    let h = sim.handle()
+    let ok = ply BlockDevice(sim_read_page, sim_write_page, sim_sync, sim_num_pages, sim_truncate_pages) {
+        var db = db_open(h, 16)
+        if not db.ok { false }
+        else {
+            var i: u64 = 1
+            var all_ok = true
+            while i <= 1000 {
+                if not io_is_ok(db_put_uncommitted(inout db, i, i * 10)) { all_ok = false; break }
+                if (i % 100) == 0 {
+                    if not io_is_ok(db_commit(inout db)) { all_ok = false; break }
+                }
+                i += 1
+            }
+            if all_ok {
+                var sum: u64 = 0
+                var cnt: u64 = 0
+                if not io_is_ok(db_range_sum(inout db, 1, 1000, inout sum)) { all_ok = false }
+                if not io_is_ok(db_range_count_gt(inout db, 1, 1000, 5000, inout cnt)) { all_ok = false }
+                if sum != 5005000 or cnt != 500 { all_ok = false }
+            }
+            all_ok
+        }
+    }
+    if not ok {
+        println("pilldb_demo failed")
+        return 1
+    }
+
+    // Run 10 deterministic power-loss / torn-write crash simulations.
+    let res = dst_run_many(1, 10, 100, 16)
+    if not res.ok {
+        println("pilldb DST failed")
+        return 2
+    }
+    println("pilldb_demo ok")
+    return 0
+}

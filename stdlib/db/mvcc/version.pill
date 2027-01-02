@@ -1,0 +1,75 @@
+// stdlib/db/mvcc/version.pill — @packed 24-byte MVCC version header & snapshot visibility rule
+
+import std.core.alloc { * }
+import std.core.os { os_panic }
+
+pub const TS_LIVE: u64 = 0xFFFFFFFFFFFFFFFF
+
+@packed
+@no_padding
+pub struct VersionHeader {
+    pub create_ts: u64,
+    pub expire_ts: u64,
+    pub prev_version_ptr: u64,
+}
+
+pub const VER_HDR_SIZE_CHECK: usize = @size_of(VersionHeader)
+pub const VER_HDR_EXP_OFF_CHECK: usize = @offset_of(VersionHeader, expire_ts)
+pub const VER_HDR_PREV_OFF_CHECK: usize = @offset_of(VersionHeader, prev_version_ptr)
+
+const ASSERT_VER_HDR_SZ: [u8; VER_HDR_SIZE_CHECK - 24] = [0; 0]
+const ASSERT_VER_HDR_SZ2: [u8; 24 - VER_HDR_SIZE_CHECK] = [0; 0]
+const ASSERT_VER_HDR_EXP: [u8; VER_HDR_EXP_OFF_CHECK - 8] = [0; 0]
+const ASSERT_VER_HDR_EXP2: [u8; 8 - VER_HDR_EXP_OFF_CHECK] = [0; 0]
+const ASSERT_VER_HDR_PREV: [u8; VER_HDR_PREV_OFF_CHECK - 16] = [0; 0]
+const ASSERT_VER_HDR_PREV2: [u8; 16 - VER_HDR_PREV_OFF_CHECK] = [0; 0]
+
+pub struct VersionNode {
+    pub hdr: VersionHeader,
+    pub key: u64,
+    pub val: u64,
+    pub deleted: u8,
+    pub _pad: [u8; 7],
+}
+
+// Snapshot visibility rule (zero-alloc `pea`): visible iff create_ts <= read_ts < expire_ts.
+pub pea fn version_is_visible(hdr: let VersionHeader, read_ts: u64) -> bool {
+    return hdr.create_ts <= read_ts and read_ts < hdr.expire_ts
+}
+
+pub fn version_node_alloc(
+    key: u64,
+    val: u64,
+    deleted: u8,
+    create_ts: u64,
+    expire_ts: u64,
+    prev: *mut VersionNode,
+) -> *mut VersionNode {
+    unsafe {
+        let nsz = @size_of(VersionNode)
+        let p = pill_alloc_zeroed(usize(nsz), 8) as *mut VersionNode
+        if (p as usize) == 0 {
+            os_panic("panic: MVCC VersionNode OOM\n")
+        }
+        p[0] = VersionNode {
+            hdr: VersionHeader {
+                create_ts: create_ts,
+                expire_ts: expire_ts,
+                prev_version_ptr: u64(prev as usize),
+            },
+            key: key,
+            val: val,
+            deleted: deleted,
+            _pad: [0; 7],
+        }
+        return p
+    }
+}
+
+pub fn version_node_free(node: *mut VersionNode) {
+    if (node as usize) == 0 { return }
+    unsafe {
+        let nsz = @size_of(VersionNode)
+        pill_alloc_free(node as *mut u8, usize(nsz), 8)
+    }
+}

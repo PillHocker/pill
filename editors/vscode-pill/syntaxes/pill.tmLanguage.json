@@ -270,7 +270,7 @@
       "patterns": [
         { "name": "keyword.control.conditional.pill", "match": "\\b(if|else|match|ply|with)\\b" },
         { "name": "keyword.control.loop.pill", "match": "\\b(while|for|plow|in|break|continue)\\b" },
-        { "name": "keyword.control.flow.pill", "match": "\\b(return|yield|pea)\\b" },
+        { "name": "keyword.control.flow.pill", "match": "\\b(return|defer|yield|pea)\\b" },
         { "name": "keyword.control.import.pill", "match": "\\bimport\\b" },
         { "name": "keyword.other.effect.pill", "match": "\\b(with|comptime|subscript)\\b" },
         { "name": "storage.type.pill", "match": "\\b(fn|struct|enum|effect|trait|impl|let|var|const)\\b" },

@@ -1,17 +1,105 @@
-// stdlib/core/alloc_linux.pill — Default Linux mmap allocator backing stdlib containers
+// stdlib/core/alloc_linux.pill — Zero-syscall 8-shard x 10-class Linux slab allocator
+// Backed by a 4 KB zero-file-size RW .bss PT_LOAD page (pill_linux_heap_state).
+// Allocations > 16384 B or align > 32 fall back to direct mmap/munmap.
+// Guard-page checking mode (--check-memory) uses stdlib/core/alloc_check_linux.pill instead.
 
+import std.sync.atomic { * }
+
+extern "C" fn pill_linux_heap_state() -> *mut u8
 extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8
 extern "C" fn munmap(addr: *mut u8, len: u64) -> i32
 
-pub fn pill_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
-    let _al = align
-    var req = size
-    if req == 0 { req = 1 }
-    if req > 0x7FFFFFFFFFFFFFFF {
-        // SAFETY: null pointer sentinel signals overflow to caller.
-        return unsafe { 0 as *mut u8 }
+// 192 bytes per shard (3 cache lines) x 8 shards = offsets 0..1535 in .bss page.
+struct AllocShard {
+    lock: i32,
+    pad: i32,
+    heads: [u64; 10],
+    counts: [u32; 10],
+    pad_tail: [u64; 8],
+}
+
+// 64 bytes per global overflow bin (1 cache line) x 10 classes = offsets 2048..2687 in .bss page.
+struct AllocGlobalBin {
+    lock: i32,
+    count: i32,
+    head: u64,
+    pad_tail: [u64; 6],
+}
+
+pea fn alloc_cls_size(cls: usize) -> usize {
+    if cls == 0 { return 32 }
+    if cls == 1 { return 64 }
+    if cls == 2 { return 128 }
+    if cls == 3 { return 256 }
+    if cls == 4 { return 512 }
+    if cls == 5 { return 1024 }
+    if cls == 6 { return 2048 }
+    if cls == 7 { return 4096 }
+    if cls == 8 { return 8192 }
+    return 16384
+}
+
+pea fn alloc_cls_cap(cls: usize) -> u32 {
+    if cls <= 3 { return 256 }
+    if cls <= 6 { return 64 }
+    return 16
+}
+
+pea fn alloc_size_class(req: usize, align: usize) -> isize {
+    if align > 32 or req > 16384 { return -1 }
+    if req <= 32 { return 0 }
+    if req <= 64 { return 1 }
+    if req <= 128 { return 2 }
+    if req <= 256 { return 3 }
+    if req <= 512 { return 4 }
+    if req <= 1024 { return 5 }
+    if req <= 2048 { return 6 }
+    if req <= 4096 { return 7 }
+    if req <= 8192 { return 8 }
+    return 9
+}
+
+fn alloc_lock(l: *mut i32) {
+    unsafe {
+        while atomic_i32_ptr_cas(l, 0, 1, ORDER_ACQUIRE()) != 0 {
+            spin_hint()
+        }
     }
-    // SAFETY: PROT_READ|PROT_WRITE (3), MAP_PRIVATE|MAP_ANONYMOUS (34) returns zeroed pages or MAP_FAILED (-1).
+}
+
+fn alloc_unlock(l: *mut i32) {
+    unsafe {
+        atomic_i32_ptr_store(l, 0, ORDER_RELEASE())
+    }
+}
+
+fn alloc_shard_id() -> usize {
+    // Each thread's 2 MiB stack lives in a distinct 2 MiB range -> zero-syscall shard hash.
+    var sp_mark: u64 = 0
+    let addr = unsafe { (&sp_mark) as usize }
+    let h = ((addr >> 20) * 2654435761) >> 24
+    return h & 7
+}
+
+fn alloc_zero_bytes(ptr: *mut u8, n: usize) {
+    unsafe {
+        let qp = ptr as *mut u64
+        let words = n >> 3
+        var i: usize = 0
+        while i < words {
+            qp[i] = 0
+            i += 1
+        }
+        var b = words << 3
+        while b < n {
+            ptr[b] = 0
+            b += 1
+        }
+    }
+}
+
+fn alloc_direct_mmap(req: usize) -> *mut u8 {
+    // PROT_READ|PROT_WRITE (3), MAP_PRIVATE|MAP_ANONYMOUS (34)
     let raw = unsafe { mmap(0, u64(req), 3, 34, -1, 0) }
     if (raw as usize) == 0 or i64(raw as usize) < 0 {
         return unsafe { 0 as *mut u8 }
@@ -19,12 +107,178 @@ pub fn pill_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
     return raw
 }
 
-pub fn pill_alloc_free(ptr: *mut u8, size: usize, align: usize) {
-    let _al = align
+pub fn pill_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
     var req = size
     if req == 0 { req = 1 }
-    if (ptr as usize) != 0 and req <= 0x7FFFFFFFFFFFFFFF {
-        // SAFETY: `ptr` was mapped with length `req` by `pill_alloc_zeroed`.
+    if req > 0x7FFFFFFFFFFFFFFF {
+        return unsafe { 0 as *mut u8 }
+    }
+    let cls_s = alloc_size_class(req, align)
+    if cls_s < 0 {
+        return alloc_direct_mmap(req)
+    }
+    let cls = usize(cls_s)
+    let bsz = alloc_cls_size(cls)
+    let cap = alloc_cls_cap(cls)
+    let sid = alloc_shard_id()
+    unsafe {
+        let base = pill_linux_heap_state()
+        let shard = ((base as usize) + sid * 192) as *mut AllocShard
+        let gbin = ((base as usize) + 2048 + cls * 64) as *mut AllocGlobalBin
+
+        // Fast path: pop from this thread's shard freelist.
+        alloc_lock(&shard[0].lock)
+        let h0 = shard[0].heads[cls]
+        if h0 != 0 {
+            let p = h0 as *mut u8
+            shard[0].heads[cls] = (p as *mut u64)[0]
+            shard[0].counts[cls] -= 1
+            alloc_unlock(&shard[0].lock)
+            alloc_zero_bytes(p, req)
+            return p
+        }
+        alloc_unlock(&shard[0].lock)
+
+        // Medium path: steal a batch from global overflow bin.
+        var steal_max = cap >> 1
+        if steal_max > 32 { steal_max = 32 }
+        if steal_max < 1 { steal_max = 1 }
+        alloc_lock(&gbin[0].lock)
+        let gh = gbin[0].head
+        if gh != 0 {
+            let first = gh as *mut u8
+            let rest_head = (first as *mut u64)[0]
+            var taken: u32 = 1
+            var batch_head: u64 = 0
+            var batch_tail: u64 = 0
+            var batch_cnt: u32 = 0
+            var cur = rest_head
+            while cur != 0 and taken < steal_max {
+                let node = cur as *mut u64
+                if batch_head == 0 { batch_head = cur }
+                batch_tail = cur
+                batch_cnt += 1
+                cur = node[0]
+                taken += 1
+            }
+            gbin[0].head = cur
+            gbin[0].count -= i32(taken)
+            alloc_unlock(&gbin[0].lock)
+
+            if batch_head != 0 {
+                alloc_lock(&shard[0].lock)
+                let bt = batch_tail as *mut u64
+                bt[0] = shard[0].heads[cls]
+                shard[0].heads[cls] = batch_head
+                shard[0].counts[cls] += batch_cnt
+                alloc_unlock(&shard[0].lock)
+            }
+            alloc_zero_bytes(first, req)
+            return first
+        }
+        alloc_unlock(&gbin[0].lock)
+
+        // Slow path: mmap one 64 KB zero-filled slab, return block 0 directly without zeroing.
+        let slab = alloc_direct_mmap(65536)
+        if (slab as usize) == 0 {
+            return slab
+        }
+        let nblocks = 65536 / bsz
+        if nblocks > 1 {
+            // Link blocks 1..keep into local shard, overflow keep+1..nblocks-1 into global bin.
+            var shard_keep = usize(cap)
+            if shard_keep > nblocks - 1 { shard_keep = nblocks - 1 }
+            var sh_head: u64 = 0
+            var sh_cnt: u32 = 0
+            var bi: usize = 1
+            while bi <= shard_keep {
+                let bp = ((slab as usize) + bi * bsz) as *mut u64
+                bp[0] = sh_head
+                sh_head = u64(bp as usize)
+                sh_cnt += 1
+                bi += 1
+            }
+            alloc_lock(&shard[0].lock)
+            let tail_p = ((slab as usize) + bsz) as *mut u64
+            tail_p[0] = shard[0].heads[cls]
+            shard[0].heads[cls] = sh_head
+            shard[0].counts[cls] += sh_cnt
+            alloc_unlock(&shard[0].lock)
+
+            if bi < nblocks {
+                let ov_tail = ((slab as usize) + bi * bsz) as *mut u64
+                var ov_head: u64 = 0
+                var ov_cnt: i32 = 0
+                while bi < nblocks {
+                    let bp = ((slab as usize) + bi * bsz) as *mut u64
+                    bp[0] = ov_head
+                    ov_head = u64(bp as usize)
+                    ov_cnt += 1
+                    bi += 1
+                }
+                alloc_lock(&gbin[0].lock)
+                ov_tail[0] = gbin[0].head
+                gbin[0].head = ov_head
+                gbin[0].count += ov_cnt
+                alloc_unlock(&gbin[0].lock)
+            }
+        }
+        return slab
+    }
+}
+
+pub fn pill_alloc_free(ptr: *mut u8, size: usize, align: usize) {
+    if (ptr as usize) == 0 { return }
+    var req = size
+    if req == 0 { req = 1 }
+    if req > 0x7FFFFFFFFFFFFFFF { return }
+    let cls_s = alloc_size_class(req, align)
+    if cls_s < 0 {
         unsafe { munmap(ptr, u64(req)) }
+        return
+    }
+    let cls = usize(cls_s)
+    let cap = alloc_cls_cap(cls)
+    let sid = alloc_shard_id()
+    unsafe {
+        let base = pill_linux_heap_state()
+        let shard = ((base as usize) + sid * 192) as *mut AllocShard
+        let gbin = ((base as usize) + 2048 + cls * 64) as *mut AllocGlobalBin
+
+        var detach_head: u64 = 0
+        var detach_tail: u64 = 0
+        var detach_cnt: u32 = 0
+
+        alloc_lock(&shard[0].lock)
+        let p64 = ptr as *mut u64
+        p64[0] = shard[0].heads[cls]
+        shard[0].heads[cls] = u64(ptr as usize)
+        shard[0].counts[cls] += 1
+        if shard[0].counts[cls] > cap {
+            let half = cap >> 1
+            if half > 0 {
+                detach_head = shard[0].heads[cls]
+                var cur = detach_head
+                var step: u32 = 1
+                while step < half {
+                    cur = (cur as *mut u64)[0]
+                    step += 1
+                }
+                detach_tail = cur
+                shard[0].heads[cls] = (cur as *mut u64)[0]
+                shard[0].counts[cls] -= half
+                detach_cnt = half
+            }
+        }
+        alloc_unlock(&shard[0].lock)
+
+        if detach_head != 0 {
+            alloc_lock(&gbin[0].lock)
+            let dt = detach_tail as *mut u64
+            dt[0] = gbin[0].head
+            gbin[0].head = detach_head
+            gbin[0].count += i32(detach_cnt)
+            alloc_unlock(&gbin[0].lock)
+        }
     }
 }

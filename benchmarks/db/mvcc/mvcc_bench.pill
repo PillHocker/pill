@@ -1,0 +1,126 @@
+// benchmarks/db/mvcc/mvcc_bench.pill — Multi-core MVCC OLTP scaling benchmark (T=1,2,4,8)
+// Usage: mvcc_bench <read|mixed> <threads> <ops_per_thread>
+
+import std.core.io { * }
+import std.core.os { os_monotonic_ns }
+import std.env { env_args }
+import std.sync.atomic { * }
+import std.sync.mutex { SharedAtomicI64 }
+import std.thread { * }
+import std.db.metrics { * }
+import std.db.mvcc.tx { * }
+
+fn parse_u64(s: [u8]) -> u64 {
+    var v: u64 = 0
+    var i: usize = 0
+    while i < s.len {
+        let ch = s[i]
+        if ch >= b'0' and ch <= b'9' { v = v * 10 + u64(ch - b'0') }
+        i += 1
+    }
+    return v
+}
+
+fn eq_str(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len { if a[i] != b[i] { return false }; i += 1 }
+    return true
+}
+
+fn main() -> i32 {
+    var args = env_args()
+    if args.len < 4 { return 1 }
+    let sl = args.as_slice()
+    let mixed = eq_str(sl[1].as_bytes(), "mixed")
+    var nt = usize(parse_u64(sl[2].as_bytes()))
+    if nt < 1 { nt = 1 }
+    if nt > 16 { nt = 16 }
+    let ops_per_t = parse_u64(sl[3].as_bytes())
+    let num_keys: u64 = 10000
+
+    var metrics = metrics_new()
+    let mh = metrics.handle()
+    var store = mvcc_new(16384, mh)
+    let sh = store.handle()
+    var seed_tx = mvcc_tx_begin(sh, TxMode.ReadWrite)
+    var k: u64 = 0
+    while k < num_keys {
+        let _p = mvcc_tx_put(inout seed_tx, k, k + 1)
+        k += 1
+    }
+    let _c = mvcc_tx_commit(inout seed_tx)
+
+    let next_tid = SharedAtomicI64.new(0)
+    let ready = SharedAtomicI64.new(0)
+    let go = SharedAtomicI64.new(0)
+    let errors = SharedAtomicI64.new(0)
+    let conflicts = SharedAtomicI64.new(0)
+    let nt_i = i64(nt)
+    var t0: u64 = 0
+    var t1: u64 = 0
+    let t0_r = unsafe { &t0 }
+    let t1_r = unsafe { &t1 }
+
+    scope(|s: sink Scope| {
+        var wi: usize = 0
+        while wi < nt {
+            s.spawn(|| {
+                let tid = next_tid.fetch_add(1, ORDER_ACQ_REL())
+                let _r = ready.fetch_add(1, ORDER_ACQ_REL())
+                while go.load(ORDER_ACQUIRE()) == 0 { spin_hint() }
+                var x: u64 = 0x9E3779B97F4A7C15 ^ (u64(tid + 1) * 0xBF58476D1CE4E5B9)
+                var i: u64 = 0
+                while i < ops_per_t {
+                    x = x * 6364136223846793005 + 1442695040888963407
+                    let key = (x >> 32) % num_keys
+                    if mixed and ((x >> 16) % 10) == 0 {
+                        var tw = mvcc_tx_begin(sh, TxMode.ReadWrite)
+                        let _p = mvcc_tx_put(inout tw, key, key + 2 + (i & 1023))
+                        match mvcc_tx_commit(inout tw) {
+                            CommitResult.Ok(_ts) => {},
+                            CommitResult.Conflict => { let _cf = conflicts.fetch_add(1, ORDER_ACQ_REL()) },
+                            CommitResult.IoErr => { let _er = errors.fetch_add(1, ORDER_ACQ_REL()) },
+                        }
+                    } else {
+                        var tr = mvcc_tx_begin(sh, TxMode.ReadOnly)
+                        var v: u64 = 0
+                        if not mvcc_tx_get(inout tr, key, inout v) or v < key + 1 {
+                            let _er = errors.fetch_add(1, ORDER_ACQ_REL())
+                        }
+                        mvcc_tx_rollback(inout tr)
+                    }
+                    i += 1
+                }
+            })
+            wi += 1
+        }
+        while ready.load(ORDER_ACQUIRE()) < nt_i { spin_hint() }
+        let s_ns = os_monotonic_ns()
+        unsafe { t0_r[0] = s_ns }
+        go.store(1, ORDER_RELEASE())
+    })
+    let e_ns = os_monotonic_ns()
+    unsafe { t1_r[0] = e_ns }
+
+    let rec = mvcc_gc(sh)
+    let elapsed = t1 - t0
+    let total_ops = u64(nt) * ops_per_t
+    var ops_s: u64 = 0
+    if elapsed > 0 { ops_s = (total_ops * 1000000000) / elapsed }
+    print("ops=")
+    print_u64_digits(total_ops)
+    print(" ns=")
+    print_u64_digits(elapsed)
+    print(" ops_per_s=")
+    print_u64_digits(ops_s)
+    print(" conflicts=")
+    print_i64(conflicts.load(ORDER_ACQUIRE()))
+    print(" gc_reclaimed=")
+    print_u64_digits(rec)
+    print(" errors=")
+    print_i64(errors.load(ORDER_ACQUIRE()))
+    println("")
+    if errors.load(ORDER_ACQUIRE()) != 0 { return 2 }
+    return 0
+}

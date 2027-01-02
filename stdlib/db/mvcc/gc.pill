@@ -1,0 +1,48 @@
+// stdlib/db/mvcc/gc.pill — Epoch-safe MVCC version-chain garbage collector
+// Reclaims strictly versions with `expire_ts < min_active_read_ts`.
+
+import std.ds.swisstable { SwissTable, swiss_get }
+import std.db.mvcc.version { VersionNode, version_node_free }
+
+// Caller must hold exclusive write lock on the MVCC store so no reader traverses freed nodes.
+// Returns the number of VersionNode records reclaimed.
+pub fn mvcc_gc_reclaim(
+    index: let SwissTable,
+    keys: *u64,
+    key_count: usize,
+    min_active_read_ts: u64,
+) -> u64 {
+    var reclaimed: u64 = 0
+    unsafe {
+        var i: usize = 0
+        while i < key_count {
+            let k = keys[i]
+            var head_u: u64 = 0
+            if swiss_get(index, k, inout head_u) and head_u != 0 {
+                var prev = head_u as *mut VersionNode
+                var cur_u = prev[0].hdr.prev_version_ptr
+                while cur_u != 0 {
+                    let cur = cur_u as *mut VersionNode
+                    if cur[0].hdr.expire_ts < min_active_read_ts {
+                        // Version chains are ordered newest-to-oldest, so cur and all older nodes
+                        // satisfy expire_ts < min_active_read_ts and cannot be seen by any active reader.
+                        prev[0].hdr.prev_version_ptr = 0
+                        var drop_u = cur_u
+                        while drop_u != 0 {
+                            let dn = drop_u as *mut VersionNode
+                            let nxt_u = dn[0].hdr.prev_version_ptr
+                            version_node_free(dn)
+                            reclaimed += 1
+                            drop_u = nxt_u
+                        }
+                        break
+                    }
+                    prev = cur
+                    cur_u = cur[0].hdr.prev_version_ptr
+                }
+            }
+            i += 1
+        }
+    }
+    return reclaimed
+}

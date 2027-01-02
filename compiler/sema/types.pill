@@ -319,6 +319,7 @@ pub struct TypeEnv {
     pub subscripts: IntPool,
     pub struct_drop_fn: IntPool,
     pub struct_layout_done: IntPool,
+    pub struct_has_padding: IntPool,
     pub enum_layout_done: IntPool,
 
     pub methods: *mut MethodEntry,
@@ -405,6 +406,7 @@ pub struct TypeEnv {
     pub loop_depth: i32,
     pub checked_fns: i32,
     pub unsafe_depth: i32,
+    pub defer_depth: i32,
 
     pub target_linux: bool,
     pub fn_sigs: *mut FnSigEntry,
@@ -487,6 +489,7 @@ pub fn ty_env_new() -> TypeEnv {
             subscripts: intpool_new(16),
             struct_drop_fn: intpool_new(64),
             struct_layout_done: intpool_new(64),
+            struct_has_padding: intpool_new(64),
             enum_layout_done: intpool_new(64),
 
             methods: mem_alloc(usize(64 * 40)) as *mut MethodEntry,
@@ -573,6 +576,7 @@ pub fn ty_env_new() -> TypeEnv {
             loop_depth: 0,
             checked_fns: 0,
             unsafe_depth: 0,
+            defer_depth: 0,
 
             target_linux: false,
             fn_sigs: mem_alloc(usize(32 * 32)) as *mut FnSigEntry,
@@ -752,6 +756,7 @@ fn ty_add_struct(env: inout TypeEnv, se: StructEntry) -> i32 {
         env.structs_len += 1
         intpool_push(inout env.struct_drop_fn, -1)
         intpool_push(inout env.struct_layout_done, 0)
+        intpool_push(inout env.struct_has_padding, 0)
         arglist_push(inout env.struct_gen_base, "")
         intpool_push(inout env.struct_gen_args_start, 0)
         intpool_push(inout env.struct_gen_args_count, 0)
@@ -2848,9 +2853,16 @@ fn ty_resolve_ref(env: inout TypeEnv, ar: inout AstArena, ref_id: i32, diag: ino
                 env.subst_names.len = saved_sn
                 env.subst_tids.len = saved_st
 
+                let is_packed = (sd.pad & 4096) != 0
+                let is_soa = (sd.pad & 8192) != 0
+                let is_no_padding = (sd.pad & 16384) != 0
+                let is_page = (sd.pad & 32768) != 0
+                let explicit_al = i32(sd.int_val & 0xFFFFFFFF)
+                let page_sz = i32((sd.int_val >> 32) & 0xFFFFFFFF)
                 let fstart = i32(env.fields_len)
                 var off: i32 = 0
                 var max_al: i32 = 1
+                var has_pad = false
                 fi = 0
                 while fi < sd.b {
                     let fid = ar.extra.ptr[usize(sd.a + fi)]
@@ -2858,21 +2870,49 @@ fn ty_resolve_ref(env: inout TypeEnv, ar: inout AstArena, ref_id: i32, diag: ino
                     let ft = env.types[usize(ftid)]
                     var al = ft.align
                     if al < 1 { al = 1 }
-                    off = align_up_i32(off, al)
+                    if is_soa and (ft.kind == TY_ARRAY() or (ft.kind == TY_STRUCT() and ft.align >= 32)) and al < 32 {
+                        al = 32
+                    }
+                    if not is_packed {
+                        let aligned = align_up_i32(off, al)
+                        if aligned != off { has_pad = true }
+                        off = aligned
+                        if al > max_al { max_al = al }
+                    }
+                    if ty_type_has_padding(env, ftid) { has_pad = true }
                     ty_add_field(inout env, FieldEntry { name: ast_name(ar, fid), ty_id: ftid, offset: off })
                     off += ft.size
-                    if al > max_al { max_al = al }
                     fi += 1
                 }
                 mem_free(ftids.ptr as *mut u8)
+                if is_packed { max_al = 1 }
+                if is_soa and max_al < 32 { max_al = 32 }
+                if explicit_al > max_al { max_al = explicit_al }
+                if is_page and page_sz > max_al { max_al = page_sz }
+                let final_sz = align_up_i32(off, max_al)
+                let tail_pad = final_sz != off
                 let sym = i32(env.structs_len)
                 let tid = ty_add_type(inout env, TypeEntry {
-                    kind: TY_STRUCT(), size: align_up_i32(off, max_al), align: max_al,
+                    kind: TY_STRUCT(), size: final_sz, align: max_al,
                     signed_or_mut: 0, elem_or_sym: sym, pad: 0,
                 })
                 let _st = ty_add_struct(inout env, StructEntry {
                     name: mname, fields_start: fstart, fields_count: sd.b, ty_id: tid, decl_id: gd.decl_id,
                 })
+                if has_pad or tail_pad {
+                    env.struct_has_padding.ptr[usize(sym)] = 1
+                }
+                if is_no_padding and (has_pad or tail_pad) {
+                    diag_error(inout diag, ast_file(ar, gd.decl_id), sd.line, sd.col, "@no_padding contract violated: struct contains implicit padding")
+                }
+                if is_page {
+                    if has_pad {
+                        diag_error(inout diag, ast_file(ar, gd.decl_id), sd.line, sd.col, "@page(N) contract violated: struct contains implicit internal padding")
+                    }
+                    if off != page_sz or final_sz != page_sz {
+                        diag_error(inout diag, ast_file(ar, gd.decl_id), sd.line, sd.col, "@page(N) contract violated: struct size must equal page size")
+                    }
+                }
                 env.struct_raw_names.ptr[usize(sym)] = mname
                 env.struct_file_ids.ptr[usize(sym)] = gd_fid
                 env.struct_is_pub.ptr[usize(sym)] = env.gen_decl_is_pub.ptr[usize(gsi)]
@@ -3495,6 +3535,23 @@ fn ty_ensure_type_layout(env: inout TypeEnv, ar: inout AstArena, tid: i32, diag:
     }
 }
 
+fn ty_type_has_padding(env: let TypeEnv, tid: i32) -> bool {
+    unsafe {
+        if tid < 0 or usize(tid) >= env.types_len { return false }
+        let t = env.types[usize(tid)]
+        if t.kind == TY_STRUCT() {
+            if t.elem_or_sym >= 0 and usize(t.elem_or_sym) < env.struct_has_padding.len {
+                return env.struct_has_padding.ptr[usize(t.elem_or_sym)] != 0
+            }
+            return false
+        }
+        if t.kind == TY_ARRAY() {
+            return ty_type_has_padding(env, t.elem_or_sym)
+        }
+        return false
+    }
+}
+
 fn ty_layout_struct(env: inout TypeEnv, ar: inout AstArena, si: usize, diag: inout DiagBuf) {
     unsafe {
         if si >= env.structs_len {
@@ -3532,9 +3589,16 @@ fn ty_layout_struct(env: inout TypeEnv, ar: inout AstArena, si: usize, diag: ino
             intpool_push(inout ftids, ftid)
             fi += 1
         }
+        let is_packed = (d.pad & 4096) != 0
+        let is_soa = (d.pad & 8192) != 0
+        let is_no_padding = (d.pad & 16384) != 0
+        let is_page = (d.pad & 32768) != 0
+        let explicit_al = i32(d.int_val & 0xFFFFFFFF)
+        let page_sz = i32((d.int_val >> 32) & 0xFFFFFFFF)
         let fstart = i32(env.fields_len)
         var off: i32 = 0
         var max_al: i32 = 1
+        var has_pad = false
         fi = 0
         while fi < d.b {
             let fid = ar.extra.ptr[usize(d.a + fi)]
@@ -3542,17 +3606,45 @@ fn ty_layout_struct(env: inout TypeEnv, ar: inout AstArena, si: usize, diag: ino
             let ft = env.types[usize(ftid)]
             var al = ft.align
             if al < 1 { al = 1 }
-            off = align_up_i32(off, al)
+            if is_soa and (ft.kind == TY_ARRAY() or (ft.kind == TY_STRUCT() and ft.align >= 32)) and al < 32 {
+                al = 32
+            }
+            if not is_packed {
+                let aligned = align_up_i32(off, al)
+                if aligned != off { has_pad = true }
+                off = aligned
+                if al > max_al { max_al = al }
+            }
+            if ty_type_has_padding(env, ftid) { has_pad = true }
             ty_add_field(inout env, FieldEntry { name: ast_name(ar, fid), ty_id: ftid, offset: off })
             off += ft.size
-            if al > max_al { max_al = al }
             fi += 1
         }
         mem_free(ftids.ptr as *mut u8)
+        if is_packed { max_al = 1 }
+        if is_soa and max_al < 32 { max_al = 32 }
+        if explicit_al > max_al { max_al = explicit_al }
+        if is_page and page_sz > max_al { max_al = page_sz }
+        let final_sz = align_up_i32(off, max_al)
+        let tail_pad = final_sz != off
+        if has_pad or tail_pad {
+            env.struct_has_padding.ptr[si] = 1
+        }
+        if is_no_padding and (has_pad or tail_pad) {
+            diag_error(inout diag, ast_file(ar, did), d.line, d.col, "@no_padding contract violated: struct contains implicit padding")
+        }
+        if is_page {
+            if has_pad {
+                diag_error(inout diag, ast_file(ar, did), d.line, d.col, "@page(N) contract violated: struct contains implicit internal padding")
+            }
+            if off != page_sz or final_sz != page_sz {
+                diag_error(inout diag, ast_file(ar, did), d.line, d.col, "@page(N) contract violated: struct size must equal page size")
+            }
+        }
         env.structs[si].fields_start = fstart
         env.structs[si].fields_count = d.b
         let tid = env.structs[si].ty_id
-        env.types[usize(tid)].size = align_up_i32(off, max_al)
+        env.types[usize(tid)].size = final_sz
         env.types[usize(tid)].align = max_al
         env.struct_layout_done.ptr[si] = 1
         env.cur_file_id = saved_cf
@@ -3713,6 +3805,7 @@ fn ty_check_fn_body_saved(env: inout TypeEnv, ar: inout AstArena, fidx: i32, dia
         let saved_loop = env.loop_depth
         let saved_cf = env.cur_file_id
         let saved_unsafe = env.unsafe_depth
+        let saved_defer = env.defer_depth
         let saved_locals_bytes = saved_locals_len * 32
         var saved_locals_buf = 0 as *mut u8
         if saved_locals_bytes > 0 {
@@ -3725,6 +3818,7 @@ fn ty_check_fn_body_saved(env: inout TypeEnv, ar: inout AstArena, fidx: i32, dia
         env.cur_ret_ty = fe.ret_ty_id
         env.loop_depth = 0
         env.unsafe_depth = 0
+        env.defer_depth = 0
         var pi: i32 = 0
         while pi < fe.params_count {
             let pe = env.params[usize(fe.params_start + pi)]
@@ -3745,6 +3839,7 @@ fn ty_check_fn_body_saved(env: inout TypeEnv, ar: inout AstArena, fidx: i32, dia
         env.loop_depth = saved_loop
         env.cur_file_id = saved_cf
         env.unsafe_depth = saved_unsafe
+        env.defer_depth = saved_defer
     }
 }
 
@@ -4934,6 +5029,472 @@ fn ty_ensure_derive_impl(env: inout TypeEnv, ar: inout AstArena, target_tid: i32
         }
         mem_free(sdecls.ptr as *mut u8)
         let _unused_site = site_nid
+        return ok
+    }
+}
+
+fn ty_find_named_struct_tid(env: let TypeEnv, from_file: i32, sname: [u8]) -> i32 {
+    unsafe {
+        let lf = ty_logical_file(env, from_file)
+        var ph = false
+        let local = ty_lookup_in_file_struct(env, lf, sname, false, inout ph)
+        if local >= 0 { return env.structs[usize(local)].ty_id }
+        var i: usize = 0
+        while i < env.imports_len {
+            let e = env.imports[i]
+            if e.from_file == lf and (e.kind == 2 or (e.kind == 1 and bytes_eq(e.orig_name, sname))) {
+                let s = ty_lookup_in_file_struct(env, e.to_file, sname, false, inout ph)
+                if s >= 0 { return env.structs[usize(s)].ty_id }
+            }
+            i += 1
+        }
+        i = 0
+        while i < env.structs_len {
+            if bytes_eq(env.struct_raw_names.ptr[i], sname) {
+                return env.structs[i].ty_id
+            }
+            i += 1
+        }
+        return -1
+    }
+}
+
+fn ty_is_json_fn_visible(env: let TypeEnv, from_file: i32, fname: [u8]) -> bool {
+    unsafe {
+        let lf = ty_logical_file(env, from_file)
+        var ph = false
+        if ty_lookup_in_file_fn(env, lf, fname, false, inout ph) >= 0 { return true }
+        var i: usize = 0
+        while i < env.imports_len {
+            let e = env.imports[i]
+            if e.from_file == lf and (e.kind == 2 or (e.kind == 1 and bytes_eq(e.orig_name, fname))) {
+                if ty_lookup_in_file_fn(env, e.to_file, fname, true, inout ph) >= 0 { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+}
+
+fn ty_is_named_struct(env: let TypeEnv, tid: i32, sname: [u8]) -> bool {
+    unsafe {
+        if tid < 0 or usize(tid) >= env.types_len { return false }
+        let t = env.types[usize(tid)]
+        if t.kind != TY_STRUCT() { return false }
+        return bytes_eq(env.struct_raw_names.ptr[usize(t.elem_or_sym)], sname)
+    }
+}
+
+fn ty_unwrap_option_tid(env: let TypeEnv, tid: i32) -> i32 {
+    unsafe {
+        if tid < 0 or usize(tid) >= env.types_len { return -1 }
+        let t = env.types[usize(tid)]
+        if t.kind != TY_ENUM() { return -1 }
+        let sym = usize(t.elem_or_sym)
+        if not bytes_eq(env.enum_gen_base.ptr[sym], "Option") { return -1 }
+        if env.enum_gen_args_count.ptr[sym] != 1 { return -1 }
+        return env.gen_inst_args.ptr[usize(env.enum_gen_args_start.ptr[sym])]
+    }
+}
+
+fn ty_unwrap_vec_tid(env: let TypeEnv, tid: i32) -> i32 {
+    unsafe {
+        if tid < 0 or usize(tid) >= env.types_len { return -1 }
+        let t = env.types[usize(tid)]
+        if t.kind != TY_STRUCT() { return -1 }
+        let sym = usize(t.elem_or_sym)
+        if not bytes_eq(env.struct_gen_base.ptr[sym], "Vec") { return -1 }
+        if env.struct_gen_args_count.ptr[sym] != 1 { return -1 }
+        return env.gen_inst_args.ptr[usize(env.struct_gen_args_start.ptr[sym])]
+    }
+}
+
+fn ty_emit_json_type_src(env: let TypeEnv, tid: i32, out: inout ByteBuf) {
+    unsafe {
+        if tid < 0 or usize(tid) >= env.types_len { bytebuf_append(inout out, "i64"); return }
+        let opt_inner = ty_unwrap_option_tid(env, tid)
+        if opt_inner >= 0 {
+            bytebuf_append(inout out, "Option[")
+            ty_emit_json_type_src(env, opt_inner, inout out)
+            bytebuf_append(inout out, "]")
+            return
+        }
+        let vec_inner = ty_unwrap_vec_tid(env, tid)
+        if vec_inner >= 0 {
+            bytebuf_append(inout out, "Vec[")
+            ty_emit_json_type_src(env, vec_inner, inout out)
+            bytebuf_append(inout out, "]")
+            return
+        }
+        let t = env.types[usize(tid)]
+        if t.kind == TY_STRUCT() {
+            bytebuf_append(inout out, env.struct_raw_names.ptr[usize(t.elem_or_sym)])
+            return
+        }
+        if t.kind == TY_ENUM() {
+            bytebuf_append(inout out, env.enum_raw_names.ptr[usize(t.elem_or_sym)])
+            return
+        }
+        ty_append_type_name(env, tid, inout out)
+    }
+}
+
+fn ty_emit_json_ser_stmt(env: let TypeEnv, ftid: i32, expr: [u8], out_var: [u8], seq: inout i32, out: inout ByteBuf) {
+    unsafe {
+        let t = env.types[usize(ftid)]
+        if ftid == TID_BOOL() {
+            bytebuf_append(inout out, "        "); bytebuf_append(inout out, out_var); bytebuf_append(inout out, " = doc.add_bool("); bytebuf_append(inout out, expr); bytebuf_append(inout out, ")\n")
+            return
+        }
+        if t.kind == TY_INT() {
+            bytebuf_append(inout out, "        "); bytebuf_append(inout out, out_var); bytebuf_append(inout out, " = doc.add_i64(i64("); bytebuf_append(inout out, expr); bytebuf_append(inout out, "))\n")
+            return
+        }
+        if t.kind == TY_FLOAT() {
+            bytebuf_append(inout out, "        "); bytebuf_append(inout out, out_var); bytebuf_append(inout out, " = doc.add_f64(f64("); bytebuf_append(inout out, expr); bytebuf_append(inout out, "))\n")
+            return
+        }
+        if ty_is_named_struct(env, ftid, "String") {
+            bytebuf_append(inout out, "        "); bytebuf_append(inout out, out_var); bytebuf_append(inout out, " = doc.add_str("); bytebuf_append(inout out, expr); bytebuf_append(inout out, ".as_bytes())\n")
+            return
+        }
+        let opt_inner = ty_unwrap_option_tid(env, ftid)
+        if opt_inner >= 0 {
+            let sid = seq
+            seq += 1
+            var ovb = bytebuf_new(16)
+            bytebuf_append(inout ovb, "_jo_"); bytebuf_append_i64(inout ovb, i64(sid))
+            bytebuf_append(inout out, "        match "); bytebuf_append(inout out, expr); bytebuf_append(inout out, " {\n")
+            bytebuf_append(inout out, "            None => { "); bytebuf_append(inout out, out_var); bytebuf_append(inout out, " = doc.add_null() },\n")
+            bytebuf_append(inout out, "            Some("); bytebuf_append(inout out, bytebuf_slice(ovb)); bytebuf_append(inout out, ") => {\n")
+            ty_emit_json_ser_stmt(env, opt_inner, bytebuf_slice(ovb), out_var, inout seq, inout out)
+            bytebuf_append(inout out, "            },\n        }\n")
+            mem_free(ovb.ptr)
+            return
+        }
+        let vec_inner = ty_unwrap_vec_tid(env, ftid)
+        if vec_inner >= 0 {
+            let sid = seq
+            seq += 1
+            var arr_b = bytebuf_new(16); bytebuf_append(inout arr_b, "_ja_"); bytebuf_append_i64(inout arr_b, i64(sid))
+            var sl_b = bytebuf_new(16); bytebuf_append(inout sl_b, "_js_"); bytebuf_append_i64(inout sl_b, i64(sid))
+            var idx_b = bytebuf_new(16); bytebuf_append(inout idx_b, "_ji_"); bytebuf_append_i64(inout idx_b, i64(sid))
+            var el_b = bytebuf_new(16); bytebuf_append(inout el_b, "_jv_"); bytebuf_append_i64(inout el_b, i64(sid))
+            var elem_expr = bytebuf_new(32); bytebuf_append(inout elem_expr, bytebuf_slice(sl_b)); bytebuf_append(inout elem_expr, "["); bytebuf_append(inout elem_expr, bytebuf_slice(idx_b)); bytebuf_append(inout elem_expr, "]")
+            bytebuf_append(inout out, "        let "); bytebuf_append(inout out, bytebuf_slice(arr_b)); bytebuf_append(inout out, " = doc.add_array()\n")
+            bytebuf_append(inout out, "        let "); bytebuf_append(inout out, bytebuf_slice(sl_b)); bytebuf_append(inout out, " = "); bytebuf_append(inout out, expr); bytebuf_append(inout out, ".as_slice()\n")
+            bytebuf_append(inout out, "        var "); bytebuf_append(inout out, bytebuf_slice(idx_b)); bytebuf_append(inout out, ": usize = 0\n")
+            bytebuf_append(inout out, "        while "); bytebuf_append(inout out, bytebuf_slice(idx_b)); bytebuf_append(inout out, " < "); bytebuf_append(inout out, bytebuf_slice(sl_b)); bytebuf_append(inout out, ".len {\n")
+            bytebuf_append(inout out, "            var "); bytebuf_append(inout out, bytebuf_slice(el_b)); bytebuf_append(inout out, ": i32 = 0\n")
+            ty_emit_json_ser_stmt(env, vec_inner, bytebuf_slice(elem_expr), bytebuf_slice(el_b), inout seq, inout out)
+            bytebuf_append(inout out, "            doc.array_push("); bytebuf_append(inout out, bytebuf_slice(arr_b)); bytebuf_append(inout out, ", "); bytebuf_append(inout out, bytebuf_slice(el_b)); bytebuf_append(inout out, ")\n")
+            bytebuf_append(inout out, "            "); bytebuf_append(inout out, bytebuf_slice(idx_b)); bytebuf_append(inout out, " += 1\n")
+            bytebuf_append(inout out, "        }\n")
+            bytebuf_append(inout out, "        "); bytebuf_append(inout out, out_var); bytebuf_append(inout out, " = "); bytebuf_append(inout out, bytebuf_slice(arr_b)); bytebuf_append(inout out, "\n")
+            mem_free(arr_b.ptr); mem_free(sl_b.ptr); mem_free(idx_b.ptr); mem_free(el_b.ptr); mem_free(elem_expr.ptr)
+            return
+        }
+        // Nested @derive(Json) struct
+        bytebuf_append(inout out, "        "); bytebuf_append(inout out, out_var); bytebuf_append(inout out, " = "); bytebuf_append(inout out, expr); bytebuf_append(inout out, ".to_json_node(inout doc)\n")
+    }
+}
+
+fn ty_emit_json_de_decl(env: let TypeEnv, ftid: i32, id_expr: [u8], target_var: [u8], seq: inout i32, out: inout ByteBuf) {
+    unsafe {
+        let t = env.types[usize(ftid)]
+        let sid = seq
+        seq += 1
+        var tmp_b = bytebuf_new(16); bytebuf_append(inout tmp_b, "_jn_"); bytebuf_append_i64(inout tmp_b, i64(sid))
+        let tmp_s = bytebuf_slice(tmp_b)
+        if ftid == TID_BOOL() {
+            bytebuf_append(inout out, "        var "); bytebuf_append(inout out, target_var); bytebuf_append(inout out, ": bool = false\n")
+            bytebuf_append(inout out, "        match doc.as_bool("); bytebuf_append(inout out, id_expr); bytebuf_append(inout out, ") {\n")
+            bytebuf_append(inout out, "            Some("); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, ") => { "); bytebuf_append(inout out, target_var); bytebuf_append(inout out, " = "); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, " },\n")
+            bytebuf_append(inout out, "            None => { return Err(JsonError { msg: \"expected bool\", offset: 0, line: 0, col: 0 }) },\n        }\n")
+            mem_free(tmp_b.ptr)
+            return
+        }
+        if t.kind == TY_INT() {
+            var tb = bytebuf_new(16); ty_append_type_name(env, ftid, inout tb); let ts = bytebuf_slice(tb)
+            bytebuf_append(inout out, "        var "); bytebuf_append(inout out, target_var); bytebuf_append(inout out, ": "); bytebuf_append(inout out, ts); bytebuf_append(inout out, " = 0\n")
+            bytebuf_append(inout out, "        match doc.as_i64("); bytebuf_append(inout out, id_expr); bytebuf_append(inout out, ") {\n")
+            bytebuf_append(inout out, "            Some("); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, ") => {\n")
+            if t.signed_or_mut == 0 {
+                bytebuf_append(inout out, "                if "); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, " < 0 { return Err(JsonError { msg: \"integer out of range\", offset: 0, line: 0, col: 0 }) }\n")
+                if t.size == 1 {
+                    bytebuf_append(inout out, "                if "); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, " > 255 { return Err(JsonError { msg: \"integer out of range\", offset: 0, line: 0, col: 0 }) }\n")
+                } else if t.size == 2 {
+                    bytebuf_append(inout out, "                if "); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, " > 65535 { return Err(JsonError { msg: \"integer out of range\", offset: 0, line: 0, col: 0 }) }\n")
+                } else if t.size == 4 {
+                    bytebuf_append(inout out, "                if "); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, " > 4294967295 { return Err(JsonError { msg: \"integer out of range\", offset: 0, line: 0, col: 0 }) }\n")
+                }
+            } else {
+                if t.size == 1 {
+                    bytebuf_append(inout out, "                if "); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, " < -128 or "); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, " > 127 { return Err(JsonError { msg: \"integer out of range\", offset: 0, line: 0, col: 0 }) }\n")
+                } else if t.size == 2 {
+                    bytebuf_append(inout out, "                if "); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, " < -32768 or "); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, " > 32767 { return Err(JsonError { msg: \"integer out of range\", offset: 0, line: 0, col: 0 }) }\n")
+                } else if t.size == 4 {
+                    bytebuf_append(inout out, "                if "); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, " < -2147483648 or "); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, " > 2147483647 { return Err(JsonError { msg: \"integer out of range\", offset: 0, line: 0, col: 0 }) }\n")
+                }
+            }
+            bytebuf_append(inout out, "                "); bytebuf_append(inout out, target_var); bytebuf_append(inout out, " = "); bytebuf_append(inout out, ts); bytebuf_append(inout out, "("); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, ")\n")
+            bytebuf_append(inout out, "            },\n            None => { return Err(JsonError { msg: \"expected integer\", offset: 0, line: 0, col: 0 }) },\n        }\n")
+            mem_free(tb.ptr); mem_free(tmp_b.ptr)
+            return
+        }
+        if t.kind == TY_FLOAT() {
+            var tb = bytebuf_new(16); ty_append_type_name(env, ftid, inout tb); let ts = bytebuf_slice(tb)
+            bytebuf_append(inout out, "        var "); bytebuf_append(inout out, target_var); bytebuf_append(inout out, ": "); bytebuf_append(inout out, ts); bytebuf_append(inout out, " = 0.0\n")
+            bytebuf_append(inout out, "        match doc.as_f64("); bytebuf_append(inout out, id_expr); bytebuf_append(inout out, ") {\n")
+            bytebuf_append(inout out, "            Some("); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, ") => { "); bytebuf_append(inout out, target_var); bytebuf_append(inout out, " = "); bytebuf_append(inout out, ts); bytebuf_append(inout out, "("); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, ") },\n")
+            bytebuf_append(inout out, "            None => { return Err(JsonError { msg: \"expected number\", offset: 0, line: 0, col: 0 }) },\n        }\n")
+            mem_free(tb.ptr); mem_free(tmp_b.ptr)
+            return
+        }
+        if ty_is_named_struct(env, ftid, "String") {
+            bytebuf_append(inout out, "        var "); bytebuf_append(inout out, target_var); bytebuf_append(inout out, " = String.new()\n")
+            bytebuf_append(inout out, "        match doc.as_str("); bytebuf_append(inout out, id_expr); bytebuf_append(inout out, ") {\n")
+            bytebuf_append(inout out, "            Some("); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, ") => { "); bytebuf_append(inout out, target_var); bytebuf_append(inout out, " = String.from_bytes("); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, ") },\n")
+            bytebuf_append(inout out, "            None => { return Err(JsonError { msg: \"expected string\", offset: 0, line: 0, col: 0 }) },\n        }\n")
+            mem_free(tmp_b.ptr)
+            return
+        }
+        let opt_inner = ty_unwrap_option_tid(env, ftid)
+        if opt_inner >= 0 {
+            var tb = bytebuf_new(32); ty_emit_json_type_src(env, ftid, inout tb)
+            var ivb = bytebuf_new(16); bytebuf_append(inout ivb, "_jov_"); bytebuf_append_i64(inout ivb, i64(sid))
+            bytebuf_append(inout out, "        var "); bytebuf_append(inout out, target_var); bytebuf_append(inout out, ": "); bytebuf_append(inout out, bytebuf_slice(tb)); bytebuf_append(inout out, " = None\n")
+            bytebuf_append(inout out, "        if "); bytebuf_append(inout out, id_expr); bytebuf_append(inout out, " >= 0 and doc.kind("); bytebuf_append(inout out, id_expr); bytebuf_append(inout out, ") != 0 {\n")
+            ty_emit_json_de_decl(env, opt_inner, id_expr, bytebuf_slice(ivb), inout seq, inout out)
+            bytebuf_append(inout out, "            "); bytebuf_append(inout out, target_var); bytebuf_append(inout out, " = Some("); bytebuf_append(inout out, bytebuf_slice(ivb)); bytebuf_append(inout out, ")\n")
+            bytebuf_append(inout out, "        }\n")
+            mem_free(tb.ptr); mem_free(ivb.ptr); mem_free(tmp_b.ptr)
+            return
+        }
+        let vec_inner = ty_unwrap_vec_tid(env, ftid)
+        if vec_inner >= 0 {
+            var itb = bytebuf_new(32); ty_emit_json_type_src(env, vec_inner, inout itb)
+            var len_b = bytebuf_new(16); bytebuf_append(inout len_b, "_jl_"); bytebuf_append_i64(inout len_b, i64(sid))
+            var idx_b = bytebuf_new(16); bytebuf_append(inout idx_b, "_ji_"); bytebuf_append_i64(inout idx_b, i64(sid))
+            var eid_b = bytebuf_new(16); bytebuf_append(inout eid_b, "_je_"); bytebuf_append_i64(inout eid_b, i64(sid))
+            var el_b = bytebuf_new(16); bytebuf_append(inout el_b, "_jel_"); bytebuf_append_i64(inout el_b, i64(sid))
+            bytebuf_append(inout out, "        if doc.kind("); bytebuf_append(inout out, id_expr); bytebuf_append(inout out, ") != 5 { return Err(JsonError { msg: \"expected JSON array\", offset: 0, line: 0, col: 0 }) }\n")
+            bytebuf_append(inout out, "        var "); bytebuf_append(inout out, target_var); bytebuf_append(inout out, " = Vec["); bytebuf_append(inout out, bytebuf_slice(itb)); bytebuf_append(inout out, "].new()\n")
+            bytebuf_append(inout out, "        let "); bytebuf_append(inout out, bytebuf_slice(len_b)); bytebuf_append(inout out, " = doc.array_len("); bytebuf_append(inout out, id_expr); bytebuf_append(inout out, ")\n")
+            bytebuf_append(inout out, "        var "); bytebuf_append(inout out, bytebuf_slice(idx_b)); bytebuf_append(inout out, ": usize = 0\n")
+            bytebuf_append(inout out, "        while "); bytebuf_append(inout out, bytebuf_slice(idx_b)); bytebuf_append(inout out, " < "); bytebuf_append(inout out, bytebuf_slice(len_b)); bytebuf_append(inout out, " {\n")
+            bytebuf_append(inout out, "            var "); bytebuf_append(inout out, bytebuf_slice(eid_b)); bytebuf_append(inout out, ": i32 = -1\n")
+            bytebuf_append(inout out, "            match doc.array_get("); bytebuf_append(inout out, id_expr); bytebuf_append(inout out, ", "); bytebuf_append(inout out, bytebuf_slice(idx_b)); bytebuf_append(inout out, ") {\n")
+            bytebuf_append(inout out, "                Some("); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, ") => { "); bytebuf_append(inout out, bytebuf_slice(eid_b)); bytebuf_append(inout out, " = "); bytebuf_append(inout out, tmp_s); bytebuf_append(inout out, " },\n")
+            bytebuf_append(inout out, "                None => { return Err(JsonError { msg: \"invalid array index\", offset: 0, line: 0, col: 0 }) },\n            }\n")
+            ty_emit_json_de_decl(env, vec_inner, bytebuf_slice(eid_b), bytebuf_slice(el_b), inout seq, inout out)
+            bytebuf_append(inout out, "            "); bytebuf_append(inout out, target_var); bytebuf_append(inout out, ".push(sink "); bytebuf_append(inout out, bytebuf_slice(el_b)); bytebuf_append(inout out, ")\n")
+            bytebuf_append(inout out, "            "); bytebuf_append(inout out, bytebuf_slice(idx_b)); bytebuf_append(inout out, " += 1\n")
+            bytebuf_append(inout out, "        }\n")
+            mem_free(itb.ptr); mem_free(len_b.ptr); mem_free(idx_b.ptr); mem_free(eid_b.ptr); mem_free(el_b.ptr); mem_free(tmp_b.ptr)
+            return
+        }
+        let sraw = env.struct_raw_names.ptr[usize(t.elem_or_sym)]
+        bytebuf_append(inout out, "        let "); bytebuf_append(inout out, target_var); bytebuf_append(inout out, " = "); bytebuf_append(inout out, sraw); bytebuf_append(inout out, ".from_json_node(doc, "); bytebuf_append(inout out, id_expr); bytebuf_append(inout out, ")?\n")
+        mem_free(tmp_b.ptr)
+    }
+}
+
+fn ty_check_json_field_supported(env: inout TypeEnv, ar: inout AstArena, ftid: i32, decl_id: i32, depth: i32, diag: inout DiagBuf) -> bool {
+    unsafe {
+        if depth > 16 { return false }
+        if ftid < 0 or usize(ftid) >= env.types_len { return false }
+        let t = env.types[usize(ftid)]
+        if ftid == TID_BOOL() or t.kind == TY_INT() or t.kind == TY_FLOAT() { return true }
+        if ty_is_named_struct(env, ftid, "String") { return true }
+        let opt_inner = ty_unwrap_option_tid(env, ftid)
+        if opt_inner >= 0 {
+            return ty_check_json_field_supported(inout env, inout ar, opt_inner, decl_id, depth + 1, inout diag)
+        }
+        let vec_inner = ty_unwrap_vec_tid(env, ftid)
+        if vec_inner >= 0 {
+            return ty_check_json_field_supported(inout env, inout ar, vec_inner, decl_id, depth + 1, inout diag)
+        }
+        if t.kind == TY_STRUCT() {
+            let fdid = env.structs[usize(t.elem_or_sym)].decl_id
+            if fdid > 0 and (ar.ptr[usize(fdid)].pad & 2048) != 0 {
+                return ty_ensure_derive_json(inout env, inout ar, ftid, fdid, depth + 1, inout diag)
+            }
+            if ty_find_method(env, ftid, "to_json_node") >= 0 and ty_find_method(env, ftid, "from_json_node") >= 0 {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+fn ty_ensure_derive_json(env: inout TypeEnv, ar: inout AstArena, target_tid: i32, decl_id: i32, depth: i32, diag: inout DiagBuf) -> bool {
+    unsafe {
+        if depth > 16 { return false }
+        if target_tid < 0 or usize(target_tid) >= env.types_len { return false }
+        let t = env.types[usize(target_tid)]
+        if t.kind != TY_STRUCT() {
+            let dn = ar.ptr[usize(decl_id)]
+            diag_error(inout diag, ast_file(ar, decl_id), dn.line, dn.col, "@derive(Json) is currently supported on structs only")
+            return false
+        }
+        if ty_find_method(env, target_tid, "to_json_node") >= 0 { return true }
+        let sym = usize(t.elem_or_sym)
+        let owner_fid = env.struct_file_ids.ptr[sym]
+        let raw_name = env.struct_raw_names.ptr[sym]
+        let jd_tid = ty_find_named_struct_tid(env, owner_fid, "JsonDoc")
+        let je_tid = ty_find_named_struct_tid(env, owner_fid, "JsonError")
+        if jd_tid < 0 or je_tid < 0 {
+            let dn = ar.ptr[usize(decl_id)]
+            diag_error(inout diag, ast_file(ar, decl_id), dn.line, dn.col, "@derive(Json) requires 'JsonDoc' and 'JsonError' (import std.json { * })")
+            return false
+        }
+        if not ty_is_json_fn_visible(env, owner_fid, "json_parse") or not ty_is_json_fn_visible(env, owner_fid, "json_stringify") {
+            let dn = ar.ptr[usize(decl_id)]
+            diag_error(inout diag, ast_file(ar, decl_id), dn.line, dn.col, "@derive(Json) requires 'json_parse' and 'json_stringify' in scope (import std.json { * })")
+            return false
+        }
+        let se = env.structs[sym]
+        var fi: i32 = 0
+        while fi < se.fields_count {
+            let fe = env.fields[usize(se.fields_start + fi)]
+            if not ty_check_json_field_supported(inout env, inout ar, fe.ty_id, decl_id, depth + 1, inout diag) {
+                let dn = ar.ptr[usize(decl_id)]
+                diag_error(inout diag, ast_file(ar, decl_id), dn.line, dn.col, "@derive(Json) unsupported field type")
+                return false
+            }
+            fi += 1
+        }
+        var seq: i32 = 0
+        var sb = bytebuf_new(512)
+        bytebuf_append(inout sb, "impl ")
+        bytebuf_append(inout sb, raw_name)
+        bytebuf_append(inout sb, " {\n")
+        // to_json_node
+        bytebuf_append(inout sb, "    pub fn to_json_node(self: let Self, doc: inout JsonDoc) -> i32 {\n        let _obj = doc.add_object()\n")
+        fi = 0
+        while fi < se.fields_count {
+            let fe = env.fields[usize(se.fields_start + fi)]
+            var vb = bytebuf_new(16); bytebuf_append(inout vb, "_jfv_"); bytebuf_append_i64(inout vb, i64(fi))
+            var eb = bytebuf_new(32); bytebuf_append(inout eb, "self."); bytebuf_append(inout eb, fe.name)
+            bytebuf_append(inout sb, "        var "); bytebuf_append(inout sb, bytebuf_slice(vb)); bytebuf_append(inout sb, ": i32 = 0\n")
+            ty_emit_json_ser_stmt(env, fe.ty_id, bytebuf_slice(eb), bytebuf_slice(vb), inout seq, inout sb)
+            bytebuf_append(inout sb, "        doc.object_set(_obj, \""); bytebuf_append(inout sb, fe.name); bytebuf_append(inout sb, "\", "); bytebuf_append(inout sb, bytebuf_slice(vb)); bytebuf_append(inout sb, ")\n")
+            mem_free(vb.ptr); mem_free(eb.ptr)
+            fi += 1
+        }
+        bytebuf_append(inout sb, "        return _obj\n    }\n")
+        // to_json
+        bytebuf_append(inout sb, "    pub fn to_json(self: let Self) -> String {\n        var _doc = JsonDoc.new()\n        let _root = self.to_json_node(inout _doc)\n        _doc.set_root(_root)\n        return json_stringify(_doc)\n    }\n")
+        // from_json_node
+        bytebuf_append(inout sb, "    pub fn from_json_node(doc: let JsonDoc, id: i32) -> Result[Self, JsonError] {\n")
+        bytebuf_append(inout sb, "        if doc.kind(id) != 6 { return Err(JsonError { msg: \"expected JSON object\", offset: 0, line: 0, col: 0 }) }\n")
+        fi = 0
+        while fi < se.fields_count {
+            let fe = env.fields[usize(se.fields_start + fi)]
+            var fid_b = bytebuf_new(16); bytebuf_append(inout fid_b, "_jid_"); bytebuf_append_i64(inout fid_b, i64(fi))
+            var val_b = bytebuf_new(16); bytebuf_append(inout val_b, "_jf_"); bytebuf_append_i64(inout val_b, i64(fi))
+            let opt_inner = ty_unwrap_option_tid(env, fe.ty_id)
+            bytebuf_append(inout sb, "        var "); bytebuf_append(inout sb, bytebuf_slice(fid_b)); bytebuf_append(inout sb, ": i32 = -1\n")
+            bytebuf_append(inout sb, "        match doc.object_get(id, \""); bytebuf_append(inout sb, fe.name); bytebuf_append(inout sb, "\") {\n")
+            bytebuf_append(inout sb, "            Some(_jk_"); bytebuf_append_i64(inout sb, i64(fi)); bytebuf_append(inout sb, ") => { "); bytebuf_append(inout sb, bytebuf_slice(fid_b)); bytebuf_append(inout sb, " = _jk_"); bytebuf_append_i64(inout sb, i64(fi)); bytebuf_append(inout sb, " },\n")
+            if opt_inner >= 0 {
+                bytebuf_append(inout sb, "            None => { "); bytebuf_append(inout sb, bytebuf_slice(fid_b)); bytebuf_append(inout sb, " = -1 },\n        }\n")
+            } else {
+                bytebuf_append(inout sb, "            None => { return Err(JsonError { msg: \"missing field '"); bytebuf_append(inout sb, fe.name); bytebuf_append(inout sb, "'\", offset: 0, line: 0, col: 0 }) },\n        }\n")
+            }
+            ty_emit_json_de_decl(env, fe.ty_id, bytebuf_slice(fid_b), bytebuf_slice(val_b), inout seq, inout sb)
+            mem_free(fid_b.ptr); mem_free(val_b.ptr)
+            fi += 1
+        }
+        bytebuf_append(inout sb, "        return Ok(Self { ")
+        fi = 0
+        while fi < se.fields_count {
+            let fe = env.fields[usize(se.fields_start + fi)]
+            if fi > 0 { bytebuf_append(inout sb, ", ") }
+            bytebuf_append(inout sb, fe.name); bytebuf_append(inout sb, ": _jf_"); bytebuf_append_i64(inout sb, i64(fi))
+            fi += 1
+        }
+        bytebuf_append(inout sb, " })\n    }\n")
+        // from_json
+        bytebuf_append(inout sb, "    pub fn from_json(src: [u8]) -> Result[Self, JsonError] {\n        let _doc = json_parse(src)?\n        let _r = _doc.root()\n        return Self.from_json_node(_doc, _r)\n    }\n}\n")
+
+        var sdecls = intpool_new(4)
+        let _sfid = ty_parse_synth_decls(inout env, inout ar, owner_fid, bytebuf_slice(sb), inout sdecls, inout diag)
+        mem_free(sb.ptr)
+        var ok = false
+        if sdecls.len > 0 {
+            let impl_did = sdecls.ptr[0]
+            let d = ar.ptr[usize(impl_did)]
+            let saved_cf = env.cur_file_id
+            env.cur_file_id = owner_fid
+            let saved_sn = env.subst_names.len
+            let saved_st = env.subst_tids.len
+            arglist_push(inout env.subst_names, "Self")
+            intpool_push(inout env.subst_tids, target_tid)
+            var mi: i32 = 0
+            while mi < d.b {
+                let mid = ar.extra.ptr[usize(d.a + mi)]
+                let mn = ar.ptr[usize(mid)]
+                let mname = ast_name(ar, mid)
+                var ptids = intpool_new(4)
+                var pi: i32 = 0
+                while pi < mn.b {
+                    let pid = ar.extra.ptr[usize(mn.a + pi)]
+                    let pn = ar.ptr[usize(pid)]
+                    intpool_push(inout ptids, ty_resolve_ref(inout env, inout ar, pn.b, inout diag))
+                    pi += 1
+                }
+                var has_self: i32 = 0
+                var self_mode: i32 = 0
+                if mn.b > 0 {
+                    let p0 = ar.extra.ptr[usize(mn.a)]
+                    if bytes_eq(ast_name(ar, p0), "self") {
+                        has_self = 1
+                        self_mode = ar.ptr[usize(p0)].a
+                    }
+                }
+                let pstart = i32(env.params_len)
+                pi = 0
+                while pi < mn.b {
+                    let pid = ar.extra.ptr[usize(mn.a + pi)]
+                    let pn = ar.ptr[usize(pid)]
+                    ty_add_param(inout env, ParamEntry { name: ast_name(ar, pid), mode: pn.a, ty_id: ptids.ptr[usize(pi)] })
+                    pi += 1
+                }
+                mem_free(ptids.ptr as *mut u8)
+                var ret_ty = TID_VOID()
+                if mn.c > 0 {
+                    ret_ty = ty_resolve_ref(inout env, inout ar, mn.c, inout diag)
+                }
+                var empty_targs = intpool_new(1)
+                var mb = ty_mangle_method_name(env, target_tid, mname, empty_targs)
+                mem_free(empty_targs.ptr as *mut u8)
+                let sfid = ast_intern_name_in_file(inout ar, ast_file(ar, mid), bytebuf_slice(mb))
+                mem_free(mb.ptr)
+                let interned_name = ar.sources.ptr[usize(sfid)].src
+                let new_fidx = ty_add_fn(inout env, FnEntry {
+                    name: interned_name, params_start: pstart, params_count: mn.b,
+                    ret_ty_id: ret_ty, is_extern: 0, decl_id: mid, pad: mn.pad & 252,
+                })
+                env.fn_self_tys.ptr[usize(new_fidx)] = target_tid
+                env.fn_raw_names.ptr[usize(new_fidx)] = mname
+                env.fn_file_ids.ptr[usize(new_fidx)] = owner_fid
+                env.fn_is_pub.ptr[usize(new_fidx)] = 1
+                let me_id = ty_add_method(inout env, MethodEntry {
+                    name: mname, target_ty_id: target_tid, fn_idx: new_fidx,
+                    has_self: has_self, self_mode: self_mode, decl_id: mid, pad: 0,
+                })
+                env.method_file_ids.ptr[usize(me_id)] = owner_fid
+                env.method_is_pub.ptr[usize(me_id)] = 1
+                mi += 1
+            }
+            env.subst_names.len = saved_sn
+            env.subst_tids.len = saved_st
+            env.cur_file_id = saved_cf
+            ok = true
+        }
+        mem_free(sdecls.ptr as *mut u8)
         return ok
     }
 }
@@ -6367,6 +6928,24 @@ pub fn typecheck_program(env: inout TypeEnv, ar: inout AstArena, decls: let IntP
             }
             dei += 1
         }
+        dsi = 0
+        while dsi < orig_structs {
+            let sdid = env.structs[dsi].decl_id
+            if sdid > 0 and (ar.ptr[usize(sdid)].pad & 2048) != 0 {
+                let stid = env.structs[dsi].ty_id
+                let _r = ty_ensure_derive_json(inout env, inout ar, stid, sdid, 0, inout diag)
+            }
+            dsi += 1
+        }
+        dei = 0
+        while dei < orig_enums {
+            let edid = env.enums[dei].decl_id
+            if edid > 0 and (ar.ptr[usize(edid)].pad & 2048) != 0 {
+                let etid = env.enums[dei].ty_id
+                let _r = ty_ensure_derive_json(inout env, inout ar, etid, edid, 0, inout diag)
+            }
+            dei += 1
+        }
 
         // Pass 4.15: verify required supertraits on every concrete trait impl
         var tii: usize = 0
@@ -6810,6 +7389,7 @@ fn ty_instantiate_gen_method(
         let saved_ret = env.cur_ret_ty
         let saved_loop = env.loop_depth
         let saved_unsafe = env.unsafe_depth
+        let saved_defer = env.defer_depth
         let saved_locals_bytes = saved_locals_len * 32
         var saved_locals_buf = 0 as *mut u8
         if saved_locals_bytes > 0 {
@@ -6824,6 +7404,7 @@ fn ty_instantiate_gen_method(
         env.cur_ret_ty = fe.ret_ty_id
         env.loop_depth = 0
         env.unsafe_depth = 0
+        env.defer_depth = 0
         pi = 0
         while pi < fe.params_count {
             let pe = env.params[usize(fe.params_start + pi)]
@@ -6844,6 +7425,7 @@ fn ty_instantiate_gen_method(
         env.cur_ret_ty = saved_ret
         env.loop_depth = saved_loop
         env.unsafe_depth = saved_unsafe
+        env.defer_depth = saved_defer
         env.subst_names.len = saved_sn
         env.subst_tids.len = saved_st
         env.cur_file_id = saved_cf_gm
@@ -6927,7 +7509,7 @@ fn node_calls_alloc(env: let TypeEnv, ar: let AstArena, nid: i32) -> bool {
         if n.kind == NK_ASSIGN() {
             return node_calls_alloc(env, ar, n.a) or node_calls_alloc(env, ar, n.c)
         }
-        if n.kind == NK_RETURN() or n.kind == NK_EXPR_STMT() or n.kind == NK_TRY() {
+        if n.kind == NK_RETURN() or n.kind == NK_EXPR_STMT() or n.kind == NK_TRY() or n.kind == NK_DEFER() {
             return node_calls_alloc(env, ar, n.a)
         }
         if n.kind == NK_WITH() {
@@ -7064,7 +7646,7 @@ fn check_pea_blocks_no_alloc(env: let TypeEnv, ar: let AstArena, nid: i32, diag:
             check_pea_blocks_no_alloc(env, ar, n.c, inout diag)
             return
         }
-        if n.kind == NK_RETURN() or n.kind == NK_EXPR_STMT() or n.kind == NK_TRY() or n.kind == NK_CAST() or n.kind == NK_FIELD_EXPR() or n.kind == NK_FSTRING() {
+        if n.kind == NK_RETURN() or n.kind == NK_EXPR_STMT() or n.kind == NK_TRY() or n.kind == NK_CAST() or n.kind == NK_FIELD_EXPR() or n.kind == NK_FSTRING() or n.kind == NK_DEFER() {
             check_pea_blocks_no_alloc(env, ar, n.a, inout diag)
             return
         }
@@ -7981,7 +8563,7 @@ fn ty_clos_walk(
             ty_clos_walk(env, inout ar, n.c, is_move, do_rewrite, inout bnames, inout bdepths, depth, inout cap_names, inout cap_tys, inout cap_muts, inout cap_outer)
             return
         }
-        if k == NK_RETURN() or k == NK_EXPR_STMT() or k == NK_TRY() or k == NK_CAST() or k == NK_FIELD_EXPR() or k == NK_FIELD_INIT() {
+        if k == NK_RETURN() or k == NK_EXPR_STMT() or k == NK_TRY() or k == NK_CAST() or k == NK_FIELD_EXPR() or k == NK_FIELD_INIT() or k == NK_DEFER() {
             ty_clos_walk(env, inout ar, n.a, is_move, do_rewrite, inout bnames, inout bdepths, depth, inout cap_names, inout cap_tys, inout cap_muts, inout cap_outer)
             return
         }
@@ -8092,7 +8674,7 @@ fn ty_clos_mutates_cap(ar: let AstArena, nid: i32) -> bool {
             return ty_clos_mutates_cap(ar, n.c)
         }
         if k == NK_VAR() { return ty_clos_mutates_cap(ar, n.c) }
-        if k == NK_RETURN() or k == NK_EXPR_STMT() or k == NK_TRY() or k == NK_CAST() or k == NK_FIELD_EXPR() or k == NK_FIELD_INIT() or k == NK_ARRAY_REPEAT() {
+        if k == NK_RETURN() or k == NK_EXPR_STMT() or k == NK_TRY() or k == NK_CAST() or k == NK_FIELD_EXPR() or k == NK_FIELD_INIT() or k == NK_ARRAY_REPEAT() or k == NK_DEFER() {
             return ty_clos_mutates_cap(ar, n.a)
         }
         if k == NK_BINARY() { return ty_clos_mutates_cap(ar, n.a) or ty_clos_mutates_cap(ar, n.c) }
@@ -8434,6 +9016,7 @@ fn ty_check_closure(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: 
         let saved_ret = env.cur_ret_ty
         let saved_loop = env.loop_depth
         let saved_unsafe = env.unsafe_depth
+        let saved_defer = env.defer_depth
         let saved_clos = env.cur_clos_id
         let saved_ueff = env.cur_fn_user_effs
         let saved_handled = env.handled_eff_mask
@@ -8448,6 +9031,7 @@ fn ty_check_closure(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: 
         env.cur_ret_ty = exp_ret
         env.loop_depth = 0
         env.unsafe_depth = 0
+        env.defer_depth = 0
         env.cur_clos_id = cid
         env.cur_fn_user_effs = 0
         env.handled_eff_mask = 0
@@ -8487,6 +9071,7 @@ fn ty_check_closure(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: 
         env.cur_ret_ty = saved_ret
         env.loop_depth = saved_loop
         env.unsafe_depth = saved_unsafe
+        env.defer_depth = saved_defer
         env.cur_clos_id = saved_clos
         env.cur_fn_user_effs = saved_ueff
         env.handled_eff_mask = saved_handled
@@ -9870,6 +10455,10 @@ fn check_stmt(env: inout TypeEnv, ar: inout AstArena, sid: i32, diag: inout Diag
             return
         }
         if s.kind == NK_RETURN() {
+            if env.defer_depth > 0 {
+                diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "'return' is not allowed inside 'defer'")
+                return
+            }
             if s.a > 0 {
                 let ret_ty = env.cur_ret_ty
                 let vt = check_expr(inout env, inout ar, s.a, ret_ty, inout diag)
@@ -10033,9 +10622,20 @@ fn check_stmt(env: inout TypeEnv, ar: inout AstArena, sid: i32, diag: inout Diag
             return
         }
         if s.kind == NK_BREAK() or s.kind == NK_CONTINUE() {
+            if env.defer_depth > 0 {
+                diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "'break'/'continue' is not allowed inside 'defer'")
+                return
+            }
             if env.loop_depth == 0 {
                 diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "break/continue outside loop")
             }
+            return
+        }
+        if s.kind == NK_DEFER() {
+            env.defer_depth += 1
+            check_stmt(inout env, inout ar, s.a, inout diag)
+            env.defer_depth -= 1
+            ar.ptr[usize(sid)].ty_id = TID_VOID()
             return
         }
         if s.kind == NK_EXPR_STMT() {
@@ -10459,6 +11059,9 @@ fn check_expr(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: i32, d
         } else if e.kind == NK_CALL() {
             res = check_call(inout env, inout ar, eid, expected, inout diag)
         } else if e.kind == NK_TRY() {
+            if env.defer_depth > 0 {
+                diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "'?' is not allowed inside 'defer'")
+            }
             let it = check_expr(inout env, inout ar, e.a, -1, inout diag)
             if it != TID_ERROR() {
                 if env.types[usize(it)].kind != TY_ENUM() {
@@ -10782,6 +11385,29 @@ fn check_expr(env: inout TypeEnv, ar: inout AstArena, eid: i32, expected: i32, d
         } else if e.kind == NK_TYPE_QUERY() {
             let qtid = ty_resolve_ref_for_size(inout env, inout ar, e.b, eid, inout diag)
             ar.ptr[usize(eid)].c = qtid
+            if e.a == 2 and qtid != TID_ERROR() and qtid >= 0 {
+                let qt = env.types[usize(qtid)]
+                if qt.kind != TY_STRUCT() {
+                    diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "@offset_of requires a struct type")
+                } else {
+                    let se = env.structs[usize(qt.elem_or_sym)]
+                    let fname = ast_name(ar, eid)
+                    var found = false
+                    var fi: i32 = 0
+                    while fi < se.fields_count {
+                        let fe = env.fields[usize(se.fields_start + fi)]
+                        if bytes_eq(fe.name, fname) {
+                            ar.ptr[usize(eid)].d = fe.offset
+                            found = true
+                            break
+                        }
+                        fi += 1
+                    }
+                    if not found {
+                        diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "unknown field in @offset_of")
+                    }
+                }
+            }
             res = TID_USIZE()
             if expected >= 0 and env.types[usize(expected)].kind == TY_INT() {
                 res = expected
@@ -11715,6 +12341,86 @@ fn check_call(env: inout TypeEnv, ar: inout AstArena, cid: i32, expected: i32, d
                 let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
                 let _at = check_expr(inout env, inout ar, a0, TID_U64(), inout diag)
                 return TID_U64()
+            }
+            if bytes_eq(name, "crc32c_u8") or bytes_eq(name, "crc32c_u32") or bytes_eq(name, "crc32c_u64") {
+                if c.c != 2 {
+                    diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "crc32c builtin expects 2 arguments")
+                    return TID_ERROR()
+                }
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+                let a1 = ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b
+                let _t0 = check_expr(inout env, inout ar, a0, TID_U32(), inout diag)
+                var rhs_ty = TID_U64()
+                if bytes_eq(name, "crc32c_u8") { rhs_ty = TID_U8() }
+                else if bytes_eq(name, "crc32c_u32") { rhs_ty = TID_U32() }
+                let _t1 = check_expr(inout env, inout ar, a1, rhs_ty, inout diag)
+                return TID_U32()
+            }
+            if bytes_eq(name, "bswap_u32") or bytes_eq(name, "bswap_u64") {
+                if c.c != 1 {
+                    diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "bswap builtin expects 1 argument")
+                    return TID_ERROR()
+                }
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+                var bty = TID_U64()
+                if bytes_eq(name, "bswap_u32") { bty = TID_U32() }
+                let _at = check_expr(inout env, inout ar, a0, bty, inout diag)
+                return bty
+            }
+            if bytes_eq(name, "prefetch_read") {
+                if c.c != 1 {
+                    diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "prefetch_read expects 1 argument")
+                    return TID_ERROR()
+                }
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+                let pt = check_expr(inout env, inout ar, a0, -1, inout diag)
+                unsafe {
+                    if pt != TID_ERROR() {
+                        if pt < 0 or usize(pt) >= env.types_len or env.types[usize(pt)].kind != TY_PTR() or env.types[usize(pt)].elem_or_sym != TID_U8() {
+                            diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "prefetch_read expects *u8 or *mut u8")
+                            return TID_ERROR()
+                        }
+                    }
+                }
+                return TID_VOID()
+            }
+            if bytes_eq(name, "simd_match_byte16") {
+                ty_require_unsafe(env, ar, cid, "simd_match_byte16 dereferences raw pointer and requires an 'unsafe' block", inout diag)
+                if c.c != 2 {
+                    diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "simd_match_byte16 expects 2 arguments")
+                    return TID_ERROR()
+                }
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+                let a1 = ar.ptr[usize(ar.extra.ptr[usize(c.b + 1)])].b
+                let pt = check_expr(inout env, inout ar, a0, -1, inout diag)
+                unsafe {
+                    if pt != TID_ERROR() {
+                        if pt < 0 or usize(pt) >= env.types_len or env.types[usize(pt)].kind != TY_PTR() or env.types[usize(pt)].elem_or_sym != TID_U8() {
+                            diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "simd_match_byte16 expects *u8 or *mut u8 as first argument")
+                            return TID_ERROR()
+                        }
+                    }
+                }
+                let _t1 = check_expr(inout env, inout ar, a1, TID_U8(), inout diag)
+                return TID_U32()
+            }
+            if bytes_eq(name, "simd_match_highbit16") {
+                ty_require_unsafe(env, ar, cid, "simd_match_highbit16 dereferences raw pointer and requires an 'unsafe' block", inout diag)
+                if c.c != 1 {
+                    diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "simd_match_highbit16 expects 1 argument")
+                    return TID_ERROR()
+                }
+                let a0 = ar.ptr[usize(ar.extra.ptr[usize(c.b)])].b
+                let pt = check_expr(inout env, inout ar, a0, -1, inout diag)
+                unsafe {
+                    if pt != TID_ERROR() {
+                        if pt < 0 or usize(pt) >= env.types_len or env.types[usize(pt)].kind != TY_PTR() or env.types[usize(pt)].elem_or_sym != TID_U8() {
+                            diag_error(inout diag, ast_file(ar, cid), c.line, c.col, "simd_match_highbit16 expects *u8 or *mut u8")
+                            return TID_ERROR()
+                        }
+                    }
+                }
+                return TID_U32()
             }
             if bytes_eq(name, "sqrt_f64") or bytes_eq(name, "sqrt_f32") {
                 if c.c != 1 {
@@ -13823,6 +14529,32 @@ fn vmc_compile_expr(c: inout VmCompiler, env: inout TypeEnv, ar: inout AstArena,
                 }
                 ar.ptr[usize(eid)].c = qtid
             }
+            if e.a == 2 {
+                let qt = env.types[usize(qtid)]
+                if qt.kind != TY_STRUCT() {
+                    c.err = 10
+                    return
+                }
+                let se = env.structs[usize(qt.elem_or_sym)]
+                let fname = ast_name(ar, eid)
+                var found = false
+                var fi: i32 = 0
+                while fi < se.fields_count {
+                    let fe = env.fields[usize(se.fields_start + fi)]
+                    if bytes_eq(fe.name, fname) {
+                        ar.ptr[usize(eid)].d = fe.offset
+                        found = true
+                        break
+                    }
+                    fi += 1
+                }
+                if not found {
+                    c.err = 10
+                    return
+                }
+                vm_emit(inout c.vm, VM_PUSH(), i64(ar.ptr[usize(eid)].d))
+                return
+            }
             vm_emit(inout c.vm, VM_PUSH(), i64(qtid))
             if e.a == 0 {
                 vm_emit(inout c.vm, VM_SIZE_OF(), 0)
@@ -14076,6 +14808,10 @@ fn vmc_compile_stmt(c: inout VmCompiler, env: inout TypeEnv, ar: inout AstArena,
             return
         }
         if s.kind == NK_RETURN() {
+            if env.defer_depth > 0 {
+                diag_error(inout diag, ast_file(ar, sid), s.line, s.col, "'return' is not allowed inside 'defer'")
+                return
+            }
             if s.a > 0 {
                 vmc_compile_expr(inout c, inout env, inout ar, s.a, inout diag)
             }
@@ -14173,7 +14909,9 @@ fn vm_fold_node(env: inout TypeEnv, ar: inout AstArena, nid: i32, diag: inout Di
         if n.kind == NK_TYPE_QUERY() {
             let tid = n.c
             var v: i64 = 0
-            if tid >= 0 and usize(tid) < env.types_len {
+            if n.a == 2 {
+                v = i64(n.d)
+            } else if tid >= 0 and usize(tid) < env.types_len {
                 if n.a == 0 {
                     v = i64(env.types[usize(tid)].size)
                 } else {
@@ -14246,7 +14984,7 @@ fn vm_fold_node(env: inout TypeEnv, ar: inout AstArena, nid: i32, diag: inout Di
             vm_fold_node(inout env, inout ar, n.c, inout diag)
             return
         }
-        if n.kind == NK_RETURN() or n.kind == NK_EXPR_STMT() or n.kind == NK_TRY() or n.kind == NK_CAST() or n.kind == NK_FIELD_EXPR() {
+        if n.kind == NK_RETURN() or n.kind == NK_EXPR_STMT() or n.kind == NK_TRY() or n.kind == NK_CAST() or n.kind == NK_FIELD_EXPR() or n.kind == NK_DEFER() {
             vm_fold_node(inout env, inout ar, n.a, inout diag)
             return
         }

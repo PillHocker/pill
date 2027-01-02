@@ -1,0 +1,210 @@
+// tools/bench_stage4_http/pill_service.pill — Stage 4 exit-gate HTTP/1.1 + JSON + Mutex[Map] + Logger service.
+// Strictly binds 127.0.0.1 only. Prints PORT=<port> to stdout on startup.
+
+import std.core.str { str_eq }
+import std.env { env_args }
+import std.http.http { * }
+import std.http.server { * }
+import std.io { println, eprintln }
+import std.json { * }
+import std.log { * }
+import std.map { * }
+import std.string { * }
+import std.sync.mutex { * }
+import std.vec { * }
+
+struct Store {
+    items: Map[String, i64],
+}
+
+fn parse_u64_simple(s: [u8], out: inout i64) -> bool {
+    if s.len == 0 { return false }
+    var v: i64 = 0
+    var i: usize = 0
+    while i < s.len {
+        let ch = s[i]
+        if ch < b'0' or ch > b'9' { return false }
+        v = v * 10 + i64(ch - b'0')
+        if v > 65535 { return false }
+        i += 1
+    }
+    out = v
+    return true
+}
+
+fn push_u16_dec(out: inout String, v: u16) {
+    if v == 0 {
+        out.push_byte(b'0')
+        return
+    }
+    var tmp: [u8; 8] = [0; 8]
+    var n: usize = 0
+    var x = u32(v)
+    while x > 0 {
+        tmp[n] = b'0' + u8(x % 10)
+        n += 1
+        x = x / 10
+    }
+    while n > 0 {
+        n -= 1
+        out.push_byte(tmp[n])
+    }
+}
+
+fn starts_with(s: [u8], pre: [u8]) -> bool {
+    if s.len < pre.len { return false }
+    var i: usize = 0
+    while i < pre.len {
+        if s[i] != pre[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn main() -> i32 {
+    var argv_owned = env_args()
+    var mode_s = String.from_bytes("eventloop")
+    var workers_i: i64 = 1
+    var port_i: i64 = 0
+    let argc = argv_owned.len()
+    var ai: usize = 1
+    while ai < argc {
+        let a = argv_owned.as_slice()[ai].as_bytes()
+        if starts_with(a, "--mode=") {
+            mode_s = String.from_bytes(a[7..a.len])
+        } else if starts_with(a, "--workers=") {
+            if not parse_u64_simple(a[10..a.len], inout workers_i) {
+                eprintln("invalid --workers")
+                return 2
+            }
+        } else if starts_with(a, "--port=") {
+            if not parse_u64_simple(a[7..a.len], inout port_i) {
+                eprintln("invalid --port")
+                return 2
+            }
+        } else {
+            eprintln("unknown flag")
+            return 2
+        }
+        ai += 1
+    }
+    let use_threads = str_eq(mode_s.as_bytes(), "threads")
+    if workers_i < 1 { workers_i = 1 }
+
+    let cfg = HttpServerConfig {
+        max_header_bytes: 16384,
+        max_body_bytes: 65536,
+        max_headers: 64,
+        read_timeout_ms: 5000,
+        write_timeout_ms: 5000,
+        keepalive_timeout_ms: 60000,
+        max_requests_per_conn: 1000000,
+        workers: usize(workers_i),
+    }
+
+    let store = RwLock[Store].new(Store { items: Map[String, i64].new() })
+
+    let srv = HttpServer.bind_loopback(u16(port_i), cfg)
+    if not srv.is_valid() {
+        eprintln("failed to bind 127.0.0.1")
+        return 1
+    }
+
+    var line = String.from_bytes("PORT=")
+    push_u16_dec(inout line, srv.port())
+    println(line.as_bytes())
+
+    let logger = Logger { min_level: LOG_INFO(), include_time: false }
+    var lkeys: [[u8]; 1] = ["mode"]
+    var lvals: [[u8]; 1] = [mode_s.as_bytes()]
+    logger.emit(LOG_INFO(), "starting", lkeys[0..1], lvals[0..1])
+
+    let handler = |req: let HttpRequestOwned| -> HttpResponseOwned {
+        let p = req.path.as_bytes()
+        let m = req.method.as_bytes()
+        if str_eq(m, "GET") and str_eq(p, "/health") {
+            return HttpResponseOwned.new(200, "OK", "application/json", "{\"status\":\"ok\"}")
+        }
+        if str_eq(m, "POST") and str_eq(p, "/kv") {
+            match json_parse(req.body.as_slice()) {
+                Ok(doc) => {
+                    let r = doc.root()
+                    var ok_kv = false
+                    var k_s = String.new()
+                    var v_i: i64 = 0
+                    match doc.object_get(r, "key") {
+                        Some(kid) => {
+                            match doc.as_str(kid) {
+                                Some(ks) => {
+                                    k_s = String.from_bytes(ks)
+                                    match doc.object_get(r, "val") {
+                                        Some(vid) => {
+                                            match doc.as_i64(vid) {
+                                                Some(vi) => { v_i = vi; ok_kv = true }
+                                                None => {}
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                    if ok_kv {
+                        store.with_write(|st: inout Store| {
+                            st.items.insert(String.from_bytes(k_s.as_bytes()), v_i)
+                        })
+                        return HttpResponseOwned.new(200, "OK", "application/json", "{\"saved\":true}")
+                    }
+                    return HttpResponseOwned.new(400, "Bad Request", "application/json", "{\"err\":\"invalid\"}")
+                }
+                Err(_) => {
+                    return HttpResponseOwned.new(400, "Bad Request", "application/json", "{\"err\":\"bad_json\"}")
+                }
+            }
+        }
+        if str_eq(m, "GET") and starts_with(p, "/kv/") {
+            let key_sl = p[4..p.len]
+            if key_sl.len == 0 {
+                return HttpResponseOwned.new(400, "Bad Request", "application/json", "{\"err\":\"empty_key\"}")
+            }
+            var found = false
+            var val: i64 = 0
+            store.with_read(|st: let Store| {
+                match st.items.get(String.from_bytes(key_sl)) {
+                    Some(x) => { found = true; val = x }
+                    None => {}
+                }
+            })
+            if not found {
+                return HttpResponseOwned.new(404, "Not Found", "application/json", "{\"err\":\"not_found\"}")
+            }
+            var out_doc = JsonDoc.new()
+            let obj = out_doc.add_object()
+            let kv = out_doc.add_i64(val)
+            out_doc.object_set(obj, "val", kv)
+            out_doc.set_root(obj)
+            let js = json_stringify(out_doc)
+            return HttpResponseOwned.new(200, "OK", "application/json", js.as_bytes())
+        }
+        if str_eq(m, "POST") and str_eq(p, "/echo") {
+            return HttpResponseOwned.new(200, "OK", "text/plain", req.body.as_slice())
+        }
+        if str_eq(m, "POST") and str_eq(p, "/__shutdown") {
+            srv.request_shutdown()
+            return HttpResponseOwned.new(200, "OK", "application/json", "{\"stopping\":true}")
+        }
+        return HttpResponseOwned.new(404, "Not Found", "application/json", "{\"err\":\"not_found\"}")
+    }
+
+    if use_threads {
+        srv.serve(handler)
+    } else {
+        srv.serve_event_loop(handler)
+    }
+
+    logger.emit(LOG_INFO(), "stopped", lkeys[0..1], lvals[0..1])
+    return 0
+}

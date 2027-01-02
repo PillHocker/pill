@@ -424,6 +424,51 @@ pub fn tcp_connect_ipv6_timeout(addr: [u8; 16], port: u16, timeout_ms: u64) -> i
     }
 }
 
+pub fn tcp_set_nodelay(fd: i64, on: bool) -> bool {
+    var val: i32 = 0
+    if on { val = 1 }
+    // IPPROTO_TCP = 6, TCP_NODELAY = 1
+    return unsafe { setsockopt(fd, 6, 1, (&val) as *u8, 4) } == 0
+}
+
+// Non-blocking accept: >= 0 client fd, -2 would-block, -1 error.
+pub fn tcp_try_accept(listen_fd: i64) -> i64 {
+    unsafe {
+        let cfd = accept(listen_fd, 0 as *mut u8, 0 as *mut i32)
+        if cfd < 0 {
+            if WSAGetLastError() == 10035 { return -2 }
+            return -1
+        }
+        return cfd
+    }
+}
+
+// Non-blocking read: > 0 bytes read, 0 EOF, -2 would-block, -1 error.
+pub fn tcp_try_read(fd: i64, buf: *mut u8, n: usize) -> i64 {
+    unsafe {
+        let r = recv(fd, buf, i32(n), 0)
+        if r < 0 {
+            if WSAGetLastError() == 10035 { return -2 }
+            return -1
+        }
+        return i64(r)
+    }
+}
+
+// Non-blocking write: > 0 bytes written, -2 would-block, -1 error.
+pub fn tcp_try_write(fd: i64, buf: *u8, n: usize) -> i64 {
+    unsafe {
+        var chunk = n
+        if chunk > 0x40000000 { chunk = 0x40000000 }
+        let w = send(fd, buf, i32(chunk), 0)
+        if w < 0 {
+            if WSAGetLastError() == 10035 { return -2 }
+            return -1
+        }
+        return i64(w)
+    }
+}
+
 pub fn tcp_read(fd: i64, buf: *mut u8, n: usize) -> i64 {
     let r = unsafe { recv(fd, buf, i32(n), 0) }
     if r < 0 { return -1 }

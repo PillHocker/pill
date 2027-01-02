@@ -2,7 +2,7 @@
 
 ## Executive Summary
 
-**No, Pill does not maintain an across-the-board runtime speed advantage over GCC C, Clang C, G++, Rust, or Go as input sizes scale from 1× to 32×.** Across the 8 parameterized workloads on Linux x86-64 (WSL2, AMD Ryzen 5 5500GT), Pill's steady-state kernel geometric mean speedup (`Competitor / Pill`, where `> 1.0×` means Pill is faster) is:
+**No, Pill does not maintain an across-the-board runtime speed advantage over GCC C, Clang C, G++, Rust, or Go as input sizes scale from 1× to 32×.** Across the 8 parameterized workloads on Linux x86-64 (WSL2), Pill's steady-state kernel geometric mean speedup (`Competitor / Pill`, where `> 1.0×` means Pill is faster) is:
 
 | Scale | vs GCC (C) | vs Clang (C) | vs G++ (C++) | vs Rust | vs Go |
 |---|---:|---:|---:|---:|---:|
@@ -40,7 +40,7 @@ Inspecting `benchmarks/linux/`, `benchmarks/probes/`, `benchmarks/results/linux.
 | Property | Value |
 |---|---|
 | OS / Kernel | Linux x86-64 (WSL2), kernel `6.18.33.2-microsoft-standard-WSL2` |
-| CPU | `AMD Ryzen 5 5500GT with Radeon Graphics` (3 cores / 6 threads) |
+| CPU | `x86-64` (3 cores / 6 threads) |
 | Cache hierarchy | L1d `96 KiB (3 instances)`, L1i `96 KiB (3 instances)`, L2 `1.5 MiB (3 instances)`, L3 `16 MiB (1 instance)` |
 | Memory | `4918.1 MiB` total (`2475.8 MiB` available at start), `2048.0 MiB` swap (`1087.5 MiB` free) |
 | Pill | `pillc 0.3.10` stage-3 ELF64 (`build --target linux`, sha256 `2e8223142a3e510a...`) |

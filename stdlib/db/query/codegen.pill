@@ -1,0 +1,534 @@
+// stdlib/db/query/codegen.pill — Native x86-64/AVX2 fused Scan+Filter+Agg query compiler
+// Supports BOTH clean tables (`all_live == true`, zero visibility overhead) and MVCC-versioned
+// tables (`all_live == false`, 4-wide AVX2 `create_ts <= read_ts < expire_ts` visibility check).
+
+import std.core.alloc { * }
+import std.core.os { os_monotonic_ns }
+import std.db.sql.ast { * }
+import std.db.sql.catalog { SqlTable, SQL_CHUNK_ROWS }
+import std.db.query.plan { QueryPlan, PLAN_SCALAR_AGG, PLAN_GROUP_AGG }
+import std.db.query.jit_mem { JitCodeBuf, jit_is_linux, jit_arch_is_x86_64, jit_buf_new, jit_buf_seal, jit_buf_invoke }
+import std.db.query.jit_x64 { * }
+
+pub struct JitQueryCtx {
+    pub col_chunk_ptrs: *mut *mut *mut i64, // offset 0
+    pub row_count: u64,                     // offset 8
+    pub agg_out: [i64; 8],                  // offset 16..79
+    pub gb_cap: u64,                        // offset 80
+    pub gb_mask: u64,                       // offset 88
+    pub gb_used: *mut u8,                   // offset 96
+    pub gb_keys: *mut i64,                  // offset 104
+    pub gb_vals: *mut i64,                  // offset 112
+    pub gb_count: u64,                      // offset 120
+    pub create_ts_chunks: *mut *mut u64,    // offset 128
+    pub expire_ts_chunks: *mut *mut u64,    // offset 136
+    pub read_ts: i64,                       // offset 144
+}
+
+const CTX_OFF_COLS: i32 = 0
+const CTX_OFF_ROWS: i32 = 8
+const CTX_OFF_AGG_OUT: i32 = 16
+const CTX_OFF_GB_CAP: i32 = 80
+const CTX_OFF_GB_MASK: i32 = 88
+const CTX_OFF_GB_USED: i32 = 96
+const CTX_OFF_GB_KEYS: i32 = 104
+const CTX_OFF_GB_VALS: i32 = 112
+const CTX_OFF_GB_COUNT: i32 = 120
+const CTX_OFF_CREATE_TS: i32 = 128
+const CTX_OFF_EXPIRE_TS: i32 = 136
+const CTX_OFF_READ_TS: i32 = 144
+
+const INT64_MIN_VAL: i64 = -9223372036854775807 - 1
+const INT64_MAX_VAL: i64 = 9223372036854775807
+
+fn emit_load_col_chunk_ptr(b: inout JitCodeBuf, dst: u8, col_idx: i32) {
+    jit_mov_load(inout b, dst, X64_R12, CTX_OFF_COLS)
+    jit_mov_load(inout b, dst, dst, col_idx * 8)
+    jit_mov_load_sib8(inout b, dst, dst, X64_R13, 0)
+}
+
+// Emits 4-wide AVX2 MVCC visibility mask into `ymm0`:
+//   (create_ts <= read_ts) AND (read_ts < expire_ts)
+fn emit_mvcc_vis_avx2(b: inout JitCodeBuf) {
+    jit_mov_load(inout b, X64_RCX, X64_R12, CTX_OFF_READ_TS)
+    jit_vmovq_xmm_r64(inout b, 5, X64_RCX)
+    jit_vpbroadcastq_ymm(inout b, 5, 5) // ymm5 = broadcast(read_ts)
+    jit_vpcmpeqq(inout b, 3, 3, 3)      // ymm3 = all ones
+
+    jit_mov_load(inout b, X64_RAX, X64_R12, CTX_OFF_CREATE_TS)
+    jit_mov_load_sib8(inout b, X64_RAX, X64_RAX, X64_R13, 0)
+    jit_vmovdqu_load(inout b, 4, X64_RAX, X64_R14) // ymm4 = create_ts[r14..r14+4]
+    jit_vpcmpgtq(inout b, 0, 4, 5)      // create_ts > read_ts
+    jit_vpxor(inout b, 0, 0, 3)         // !(create_ts > read_ts) == (create_ts <= read_ts)
+
+    jit_mov_load(inout b, X64_RAX, X64_R12, CTX_OFF_EXPIRE_TS)
+    jit_mov_load_sib8(inout b, X64_RAX, X64_RAX, X64_R13, 0)
+    jit_vmovdqu_load(inout b, 4, X64_RAX, X64_R14) // ymm4 = expire_ts[r14..r14+4]
+    jit_vpcmpgtq(inout b, 1, 4, 5)      // expire_ts > read_ts == (read_ts < expire_ts)
+    jit_vpand(inout b, 0, 0, 1)
+}
+
+fn emit_pred_avx2(b: inout JitCodeBuf, plan: let QueryPlan, node_idx: i32, depth: i32) {
+    let node = plan.preds[usize(node_idx)]
+    if node.kind == SQL_EXPR_CMP {
+        emit_load_col_chunk_ptr(inout b, X64_RAX, node.col_idx)
+        jit_vmovdqu_load(inout b, 4, X64_RAX, X64_R14)
+        jit_mov_ri64(inout b, X64_RCX, node.rhs_int)
+        jit_vmovq_xmm_r64(inout b, 5, X64_RCX)
+        jit_vpbroadcastq_ymm(inout b, 5, 5)
+        if node.op == SQL_CMP_GT {
+            jit_vpcmpgtq(inout b, 0, 4, 5)
+        } else if node.op == SQL_CMP_LT {
+            jit_vpcmpgtq(inout b, 0, 5, 4)
+        } else if node.op == SQL_CMP_EQ {
+            jit_vpcmpeqq(inout b, 0, 4, 5)
+        } else if node.op == SQL_CMP_NE {
+            jit_vpcmpeqq(inout b, 0, 4, 5)
+            jit_vpcmpeqq(inout b, 3, 3, 3)
+            jit_vpxor(inout b, 0, 0, 3)
+        } else if node.op == SQL_CMP_GE {
+            jit_vpcmpgtq(inout b, 0, 5, 4)
+            jit_vpcmpeqq(inout b, 3, 3, 3)
+            jit_vpxor(inout b, 0, 0, 3)
+        } else {
+            jit_vpcmpgtq(inout b, 0, 4, 5)
+            jit_vpcmpeqq(inout b, 3, 3, 3)
+            jit_vpxor(inout b, 0, 0, 3)
+        }
+        return
+    }
+    if node.kind == SQL_EXPR_NOT {
+        emit_pred_avx2(inout b, plan, node.left, depth)
+        jit_vpcmpeqq(inout b, 3, 3, 3)
+        jit_vpxor(inout b, 0, 0, 3)
+        return
+    }
+    let sdisp = depth * 32
+    emit_pred_avx2(inout b, plan, node.left, depth)
+    jit_vmovdqu_store_rsp(inout b, sdisp, 0)
+    emit_pred_avx2(inout b, plan, node.right, depth + 1)
+    jit_vmovdqu_load_rsp(inout b, 1, sdisp)
+    if node.kind == SQL_EXPR_AND {
+        jit_vpand(inout b, 0, 1, 0)
+    } else {
+        jit_vpor(inout b, 0, 1, 0)
+    }
+}
+
+fn emit_pred_scalar(b: inout JitCodeBuf, plan: let QueryPlan, node_idx: i32, row_reg: u8, depth: i32) {
+    let node = plan.preds[usize(node_idx)]
+    if node.kind == SQL_EXPR_CMP {
+        emit_load_col_chunk_ptr(inout b, X64_RAX, node.col_idx)
+        jit_mov_load_sib8(inout b, X64_RAX, X64_RAX, row_reg, 0)
+        jit_mov_ri64(inout b, X64_RCX, node.rhs_int)
+        jit_cmp_rr(inout b, X64_RAX, X64_RCX)
+        var cc = CC_E
+        if node.op == SQL_CMP_NE { cc = CC_NE }
+        else if node.op == SQL_CMP_LT { cc = CC_L }
+        else if node.op == SQL_CMP_LE { cc = CC_LE }
+        else if node.op == SQL_CMP_GT { cc = CC_G }
+        else if node.op == SQL_CMP_GE { cc = CC_GE }
+        jit_setcc_zext(inout b, cc, X64_RAX)
+        return
+    }
+    if node.kind == SQL_EXPR_NOT {
+        emit_pred_scalar(inout b, plan, node.left, row_reg, depth)
+        jit_xor_ri8(inout b, X64_RAX, 1)
+        return
+    }
+    let sdisp = depth * 8
+    emit_pred_scalar(inout b, plan, node.left, row_reg, depth)
+    jit_mov_store(inout b, X64_RSP, sdisp, X64_RAX)
+    emit_pred_scalar(inout b, plan, node.right, row_reg, depth + 1)
+    jit_mov_load(inout b, X64_RCX, X64_RSP, sdisp)
+    if node.kind == SQL_EXPR_AND {
+        jit_and_rr(inout b, X64_RAX, X64_RCX)
+    } else {
+        jit_or_rr(inout b, X64_RAX, X64_RCX)
+    }
+}
+
+fn emit_update_aggs(b: inout JitCodeBuf, plan: let QueryPlan, out_ptr_reg: u8, row_reg: u8) {
+    var ai: usize = 0
+    while ai < plan.agg_count {
+        let ak = plan.agg_kinds[ai]
+        let aoff = i32(ai * 8)
+        if ak == SQL_AGG_COUNT {
+            jit_mov_load(inout b, X64_RCX, out_ptr_reg, aoff)
+            jit_add_ri32(inout b, X64_RCX, 1)
+            jit_mov_store(inout b, out_ptr_reg, aoff, X64_RCX)
+        } else {
+            let cidx = plan.agg_col_idxs[ai]
+            emit_load_col_chunk_ptr(inout b, X64_RAX, cidx)
+            jit_mov_load_sib8(inout b, X64_RAX, X64_RAX, row_reg, 0)
+            jit_mov_load(inout b, X64_RCX, out_ptr_reg, aoff)
+            if ak == SQL_AGG_SUM {
+                jit_add_rr(inout b, X64_RCX, X64_RAX)
+                jit_mov_store(inout b, out_ptr_reg, aoff, X64_RCX)
+            } else if ak == SQL_AGG_MIN {
+                jit_cmp_rr(inout b, X64_RAX, X64_RCX)
+                jit_cmovcc(inout b, CC_L, X64_RCX, X64_RAX)
+                jit_mov_store(inout b, out_ptr_reg, aoff, X64_RCX)
+            } else if ak == SQL_AGG_MAX {
+                jit_cmp_rr(inout b, X64_RAX, X64_RCX)
+                jit_cmovcc(inout b, CC_G, X64_RCX, X64_RAX)
+                jit_mov_store(inout b, out_ptr_reg, aoff, X64_RCX)
+            }
+        }
+        ai += 1
+    }
+}
+
+fn emit_process_row(b: inout JitCodeBuf, plan: let QueryPlan, row_reg: u8, overflow_patch_out: inout i64) {
+    if plan.kind == PLAN_SCALAR_AGG {
+        jit_mov_rr(inout b, X64_RDI, X64_R12)
+        jit_add_ri32(inout b, X64_RDI, CTX_OFF_AGG_OUT)
+        emit_update_aggs(inout b, plan, X64_RDI, row_reg)
+        return
+    }
+    emit_load_col_chunk_ptr(inout b, X64_RAX, plan.group_col_idx)
+    jit_mov_load_sib8(inout b, X64_RSI, X64_RAX, row_reg, 0)
+    jit_mov_rr(inout b, X64_RDX, X64_RSI)
+    jit_mov_ri64(inout b, X64_RCX, -7046029254386353131)
+    jit_imul_rr(inout b, X64_RDX, X64_RCX)
+    jit_shr_ri8(inout b, X64_RDX, 32)
+    jit_mov_load(inout b, X64_RCX, X64_R12, CTX_OFF_GB_MASK)
+    jit_and_rr(inout b, X64_RDX, X64_RCX)
+    jit_mov_load(inout b, X64_R8, X64_R12, CTX_OFF_GB_USED)
+    jit_mov_load(inout b, X64_R9, X64_R12, CTX_OFF_GB_KEYS)
+
+    let probe_loop = b.len
+    jit_mov_load_u8(inout b, X64_RAX, X64_R8, X64_RDX)
+    jit_test_r32(inout b, X64_RAX, X64_RAX)
+    let j_empty = jit_jcc_rel32(inout b, CC_E)
+    jit_mov_load_sib8(inout b, X64_RAX, X64_R9, X64_RDX, 0)
+    jit_cmp_rr(inout b, X64_RAX, X64_RSI)
+    let j_found = jit_jcc_rel32(inout b, CC_E)
+    jit_add_ri32(inout b, X64_RDX, 1)
+    jit_and_rr(inout b, X64_RDX, X64_RCX)
+    let j_probe = jit_jmp_rel32(inout b)
+    jit_patch_rel32(inout b, j_probe, probe_loop)
+
+    let empty_lbl = b.len
+    jit_patch_rel32(inout b, j_empty, empty_lbl)
+    jit_mov_load(inout b, X64_RAX, X64_R12, CTX_OFF_GB_COUNT)
+    jit_add_ri32(inout b, X64_RAX, 1)
+    jit_mov_rr(inout b, X64_RDI, X64_RAX)
+    jit_shl_ri8(inout b, X64_RDI, 1)
+    jit_mov_load(inout b, X64_RCX, X64_R12, CTX_OFF_GB_CAP)
+    jit_cmp_rr(inout b, X64_RDI, X64_RCX)
+    let j_ov = jit_jcc_rel32(inout b, CC_A)
+    overflow_patch_out = i64(j_ov)
+
+    jit_mov_store(inout b, X64_R12, CTX_OFF_GB_COUNT, X64_RAX)
+    jit_mov_store_u8(inout b, X64_R8, X64_RDX, 1)
+    jit_mov_store_sib8(inout b, X64_R9, X64_RDX, 0, X64_RSI)
+    jit_mov_load(inout b, X64_RDI, X64_R12, CTX_OFF_GB_VALS)
+    jit_shl_ri8(inout b, X64_RDX, 6)
+    jit_add_rr(inout b, X64_RDI, X64_RDX)
+    var ai: usize = 0
+    while ai < plan.agg_count {
+        let ak = plan.agg_kinds[ai]
+        if ak == SQL_AGG_MIN {
+            jit_mov_ri64(inout b, X64_RAX, INT64_MAX_VAL)
+        } else if ak == SQL_AGG_MAX {
+            jit_mov_ri64(inout b, X64_RAX, INT64_MIN_VAL)
+        } else {
+            jit_xor_r32(inout b, X64_RAX, X64_RAX)
+        }
+        jit_mov_store(inout b, X64_RDI, i32(ai * 8), X64_RAX)
+        ai += 1
+    }
+    let j_to_upd = jit_jmp_rel32(inout b)
+
+    let found_lbl = b.len
+    jit_patch_rel32(inout b, j_found, found_lbl)
+    jit_mov_load(inout b, X64_RDI, X64_R12, CTX_OFF_GB_VALS)
+    jit_shl_ri8(inout b, X64_RDX, 6)
+    jit_add_rr(inout b, X64_RDI, X64_RDX)
+
+    let upd_lbl = b.len
+    jit_patch_rel32(inout b, j_to_upd, upd_lbl)
+    emit_update_aggs(inout b, plan, X64_RDI, row_reg)
+}
+
+pub fn jit_compile_query(plan: let QueryPlan, use_avx2: bool, out_buf: inout JitCodeBuf) -> bool {
+    if not jit_arch_is_x86_64() { return false }
+    out_buf = jit_buf_new(16384)
+    if (out_buf.ptr as usize) == 0 { return false }
+
+    jit_push(inout out_buf, X64_RBP)
+    jit_mov_rr(inout out_buf, X64_RBP, X64_RSP)
+    jit_push(inout out_buf, X64_RBX)
+    jit_push(inout out_buf, X64_RDI)
+    jit_push(inout out_buf, X64_RSI)
+    jit_push(inout out_buf, X64_R12)
+    jit_push(inout out_buf, X64_R13)
+    jit_push(inout out_buf, X64_R14)
+    jit_push(inout out_buf, X64_R15)
+    jit_and_rsp_imm8(inout out_buf, 0xE0)
+    jit_sub_ri32(inout out_buf, X64_RSP, 640) // [0..511] expr spills, [544..575] MVCC mask, [512..519] r10 save
+
+    if jit_is_linux() {
+        jit_mov_rr(inout out_buf, X64_R12, X64_RDI)
+    } else {
+        jit_mov_rr(inout out_buf, X64_R12, X64_RCX)
+    }
+
+    var ov_patch_vec: i64 = -1
+    var ov_patch_sc: i64 = -1
+
+    jit_xor_r32(inout out_buf, X64_R13, X64_R13)
+    let chunk_loop_top = out_buf.len
+    jit_mov_rr(inout out_buf, X64_RAX, X64_R13)
+    jit_shl_ri8(inout out_buf, X64_RAX, 11)
+    jit_mov_load(inout out_buf, X64_RCX, X64_R12, CTX_OFF_ROWS)
+    jit_sub_rr(inout out_buf, X64_RCX, X64_RAX)
+    jit_test_rr(inout out_buf, X64_RCX, X64_RCX)
+    let j_chunks_done = jit_jcc_rel32(inout out_buf, CC_LE)
+    jit_mov_ri64(inout out_buf, X64_R15, i64(SQL_CHUNK_ROWS))
+    jit_cmp_rr(inout out_buf, X64_RCX, X64_R15)
+    jit_cmovcc(inout out_buf, CC_L, X64_R15, X64_RCX)
+
+    jit_xor_r32(inout out_buf, X64_R14, X64_R14)
+
+    // AVX2 4-wide fast loop when WHERE exists OR table has MVCC versioned rows
+    let need_vec = use_avx2 and (plan.pred_root >= 0 or not plan.all_live)
+    if need_vec {
+        let vec_top = out_buf.len
+        jit_mov_rr(inout out_buf, X64_RAX, X64_R14)
+        jit_add_ri32(inout out_buf, X64_RAX, 4)
+        jit_cmp_rr(inout out_buf, X64_RAX, X64_R15)
+        let j_vec_done = jit_jcc_rel32(inout out_buf, CC_G)
+
+        if not plan.all_live {
+            emit_mvcc_vis_avx2(inout out_buf)
+            if plan.pred_root >= 0 {
+                jit_vmovdqu_store_rsp(inout out_buf, 544, 0)
+                emit_pred_avx2(inout out_buf, plan, plan.pred_root, 0)
+                jit_vmovdqu_load_rsp(inout out_buf, 1, 544)
+                jit_vpand(inout out_buf, 0, 1, 0)
+            }
+        } else {
+            emit_pred_avx2(inout out_buf, plan, plan.pred_root, 0)
+        }
+        jit_vmovmskpd(inout out_buf, X64_R10, 0)
+        jit_test_r32(inout out_buf, X64_R10, X64_R10)
+        let j_vec_skip = jit_jcc_rel32(inout out_buf, CC_E)
+
+        let bit_loop = out_buf.len
+        jit_tzcnt_r32(inout out_buf, X64_R11, X64_R10)
+        jit_mov_rr(inout out_buf, X64_RBX, X64_R14)
+        jit_add_rr(inout out_buf, X64_RBX, X64_R11)
+        jit_mov_store(inout out_buf, X64_RSP, 512, X64_R10)
+        emit_process_row(inout out_buf, plan, X64_RBX, inout ov_patch_vec)
+        jit_mov_load(inout out_buf, X64_R10, X64_RSP, 512)
+        jit_mov_rr(inout out_buf, X64_R11, X64_R10)
+        jit_sub_ri32(inout out_buf, X64_R11, 1)
+        jit_and_r32(inout out_buf, X64_R10, X64_R11)
+        jit_test_r32(inout out_buf, X64_R10, X64_R10)
+        let j_bit_next = jit_jcc_rel32(inout out_buf, CC_NE)
+        jit_patch_rel32(inout out_buf, j_bit_next, bit_loop)
+
+        let vec_skip_lbl = out_buf.len
+        jit_patch_rel32(inout out_buf, j_vec_skip, vec_skip_lbl)
+        jit_add_ri32(inout out_buf, X64_R14, 4)
+        let j_vec_back = jit_jmp_rel32(inout out_buf)
+        jit_patch_rel32(inout out_buf, j_vec_back, vec_top)
+
+        let vec_done_lbl = out_buf.len
+        jit_patch_rel32(inout out_buf, j_vec_done, vec_done_lbl)
+    }
+
+    // Scalar loop
+    let sc_top = out_buf.len
+    jit_cmp_rr(inout out_buf, X64_R14, X64_R15)
+    let j_sc_done = jit_jcc_rel32(inout out_buf, CC_GE)
+    var j_vis_skip1: i64 = -1
+    var j_vis_skip2: i64 = -1
+    if not plan.all_live {
+        jit_mov_load(inout out_buf, X64_RCX, X64_R12, CTX_OFF_READ_TS)
+        jit_mov_load(inout out_buf, X64_RAX, X64_R12, CTX_OFF_CREATE_TS)
+        jit_mov_load_sib8(inout out_buf, X64_RAX, X64_RAX, X64_R13, 0)
+        jit_mov_load_sib8(inout out_buf, X64_RAX, X64_RAX, X64_R14, 0)
+        jit_cmp_rr(inout out_buf, X64_RAX, X64_RCX)
+        j_vis_skip1 = i64(jit_jcc_rel32(inout out_buf, CC_G))
+        jit_mov_load(inout out_buf, X64_RAX, X64_R12, CTX_OFF_EXPIRE_TS)
+        jit_mov_load_sib8(inout out_buf, X64_RAX, X64_RAX, X64_R13, 0)
+        jit_mov_load_sib8(inout out_buf, X64_RAX, X64_RAX, X64_R14, 0)
+        jit_cmp_rr(inout out_buf, X64_RAX, X64_RCX)
+        j_vis_skip2 = i64(jit_jcc_rel32(inout out_buf, CC_LE))
+    }
+    var j_sc_skip: i64 = -1
+    if plan.pred_root >= 0 {
+        emit_pred_scalar(inout out_buf, plan, plan.pred_root, X64_R14, 0)
+        jit_test_r32(inout out_buf, X64_RAX, X64_RAX)
+        j_sc_skip = i64(jit_jcc_rel32(inout out_buf, CC_E))
+    }
+    emit_process_row(inout out_buf, plan, X64_R14, inout ov_patch_sc)
+    let sc_skip_lbl = out_buf.len
+    if j_vis_skip1 >= 0 { jit_patch_rel32(inout out_buf, usize(j_vis_skip1), sc_skip_lbl) }
+    if j_vis_skip2 >= 0 { jit_patch_rel32(inout out_buf, usize(j_vis_skip2), sc_skip_lbl) }
+    if j_sc_skip >= 0 { jit_patch_rel32(inout out_buf, usize(j_sc_skip), sc_skip_lbl) }
+    jit_add_ri32(inout out_buf, X64_R14, 1)
+    let j_sc_back = jit_jmp_rel32(inout out_buf)
+    jit_patch_rel32(inout out_buf, j_sc_back, sc_top)
+
+    let sc_done_lbl = out_buf.len
+    jit_patch_rel32(inout out_buf, j_sc_done, sc_done_lbl)
+    jit_add_ri32(inout out_buf, X64_R13, 1)
+    let j_chunk_back = jit_jmp_rel32(inout out_buf)
+    jit_patch_rel32(inout out_buf, j_chunk_back, chunk_loop_top)
+
+    let ok_lbl = out_buf.len
+    jit_patch_rel32(inout out_buf, j_chunks_done, ok_lbl)
+    jit_xor_r32(inout out_buf, X64_RAX, X64_RAX)
+    let j_epilogue = jit_jmp_rel32(inout out_buf)
+
+    let ov_lbl = out_buf.len
+    if ov_patch_vec >= 0 { jit_patch_rel32(inout out_buf, usize(ov_patch_vec), ov_lbl) }
+    if ov_patch_sc >= 0 { jit_patch_rel32(inout out_buf, usize(ov_patch_sc), ov_lbl) }
+    jit_mov_ri64(inout out_buf, X64_RAX, -2)
+
+    let epi_lbl = out_buf.len
+    jit_patch_rel32(inout out_buf, j_epilogue, epi_lbl)
+    if use_avx2 { jit_vzeroupper(inout out_buf) }
+    jit_lea_rbp_disp(inout out_buf, X64_RSP, -56)
+    jit_pop(inout out_buf, X64_R15)
+    jit_pop(inout out_buf, X64_R14)
+    jit_pop(inout out_buf, X64_R13)
+    jit_pop(inout out_buf, X64_R12)
+    jit_pop(inout out_buf, X64_RSI)
+    jit_pop(inout out_buf, X64_RDI)
+    jit_pop(inout out_buf, X64_RBX)
+    jit_pop(inout out_buf, X64_RBP)
+    jit_ret(inout out_buf)
+
+    return jit_buf_seal(inout out_buf)
+}
+
+pub struct JitExecResult {
+    pub ok: bool,
+    pub compile_ns: u64,
+    pub exec_ns: u64,
+    pub agg_out: [i64; 8],
+    pub gb_keys: *mut i64,
+    pub gb_vals: *mut i64,
+    pub gb_used: *mut u8,
+    pub gb_cap: usize,
+    pub gb_count: usize,
+}
+
+pub fn jit_exec_result_free(r: inout JitExecResult) {
+    unsafe {
+        if (r.gb_used as usize) != 0 and r.gb_cap > 0 {
+            pill_alloc_free(r.gb_used, r.gb_cap, 1)
+            pill_alloc_free(r.gb_keys as *mut u8, r.gb_cap * 8, 8)
+            pill_alloc_free(r.gb_vals as *mut u8, r.gb_cap * 64, 8)
+        }
+        r.gb_used = 0 as *mut u8
+        r.gb_keys = 0 as *mut i64
+        r.gb_vals = 0 as *mut i64
+        r.gb_cap = 0
+        r.gb_count = 0
+    }
+}
+
+pub fn jit_compile_and_exec(t: *SqlTable, plan: let QueryPlan, read_ts: u64, use_avx2: bool, out_res: inout JitExecResult) -> bool {
+    var code = JitCodeBuf { ptr: unsafe { 0 as *mut u8 }, len: 0, cap: 0, sealed: false }
+    let t0 = os_monotonic_ns()
+    if not jit_compile_query(plan, use_avx2, inout code) {
+        return false
+    }
+    let t1 = os_monotonic_ns()
+    let ok = jit_exec_compiled(t, plan, read_ts, code, out_res)
+    out_res.compile_ns = t1 - t0
+    return ok
+}
+
+pub fn jit_exec_compiled(t: *SqlTable, plan: let QueryPlan, read_ts: u64, code: let JitCodeBuf, out_res: inout JitExecResult) -> bool {
+    if not code.sealed { return false }
+    unsafe {
+        let nc = t[0].col_count
+        let col_ptrs = pill_alloc_zeroed(nc * 8, 8) as *mut *mut *mut i64
+        if (col_ptrs as usize) == 0 { return false }
+        var c: usize = 0
+        while c < nc {
+            col_ptrs[c] = t[0].cols[c].int_chunks
+            c += 1
+        }
+        var ctx = JitQueryCtx {
+            col_chunk_ptrs: col_ptrs,
+            row_count: u64(t[0].row_count),
+            agg_out: [0; 8],
+            gb_cap: 0,
+            gb_mask: 0,
+            gb_used: 0 as *mut u8,
+            gb_keys: 0 as *mut i64,
+            gb_vals: 0 as *mut i64,
+            gb_count: 0,
+            create_ts_chunks: t[0].create_ts_chunks,
+            expire_ts_chunks: t[0].expire_ts_chunks,
+            read_ts: i64(read_ts),
+        }
+        var ai: usize = 0
+        while ai < plan.agg_count {
+            if plan.agg_kinds[ai] == SQL_AGG_MIN { ctx.agg_out[ai] = INT64_MAX_VAL }
+            else if plan.agg_kinds[ai] == SQL_AGG_MAX { ctx.agg_out[ai] = INT64_MIN_VAL }
+            else { ctx.agg_out[ai] = 0 }
+            ai += 1
+        }
+        var gb_cap: usize = 0
+        var rc: i64 = -2
+        let exec_t0 = os_monotonic_ns()
+        if plan.kind == PLAN_GROUP_AGG {
+            gb_cap = 256
+            while rc == -2 and gb_cap <= 16777216 {
+                let gbu = pill_alloc_zeroed(gb_cap, 1)
+                let gbk = pill_alloc_zeroed(gb_cap * 8, 8) as *mut i64
+                let gbv = pill_alloc_zeroed(gb_cap * 64, 8) as *mut i64
+                if (gbu as usize) == 0 or (gbk as usize) == 0 or (gbv as usize) == 0 {
+                    if (gbu as usize) != 0 { pill_alloc_free(gbu, gb_cap, 1) }
+                    if (gbk as usize) != 0 { pill_alloc_free(gbk as *mut u8, gb_cap * 8, 8) }
+                    if (gbv as usize) != 0 { pill_alloc_free(gbv as *mut u8, gb_cap * 64, 8) }
+                    pill_alloc_free(col_ptrs as *mut u8, nc * 8, 8)
+                    return false
+                }
+                ctx.gb_cap = u64(gb_cap)
+                ctx.gb_mask = u64(gb_cap - 1)
+                ctx.gb_used = gbu
+                ctx.gb_keys = gbk
+                ctx.gb_vals = gbv
+                ctx.gb_count = 0
+                rc = jit_buf_invoke(code, (&ctx) as *mut u8)
+                if rc == -2 {
+                    pill_alloc_free(gbu, gb_cap, 1)
+                    pill_alloc_free(gbk as *mut u8, gb_cap * 8, 8)
+                    pill_alloc_free(gbv as *mut u8, gb_cap * 64, 8)
+                    gb_cap = gb_cap * 2
+                }
+            }
+        } else {
+            rc = jit_buf_invoke(code, (&ctx) as *mut u8)
+        }
+        let exec_t1 = os_monotonic_ns()
+        pill_alloc_free(col_ptrs as *mut u8, nc * 8, 8)
+        if rc != 0 {
+            if plan.kind == PLAN_GROUP_AGG and (ctx.gb_used as usize) != 0 {
+                pill_alloc_free(ctx.gb_used, gb_cap, 1)
+                pill_alloc_free(ctx.gb_keys as *mut u8, gb_cap * 8, 8)
+                pill_alloc_free(ctx.gb_vals as *mut u8, gb_cap * 64, 8)
+            }
+            return false
+        }
+        out_res.ok = true
+        out_res.exec_ns = exec_t1 - exec_t0
+        out_res.agg_out = ctx.agg_out
+        out_res.gb_used = ctx.gb_used
+        out_res.gb_keys = ctx.gb_keys
+        out_res.gb_vals = ctx.gb_vals
+        out_res.gb_cap = gb_cap
+        out_res.gb_count = usize(ctx.gb_count)
+        return true
+    }
+}

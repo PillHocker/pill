@@ -1,0 +1,827 @@
+// stdlib/compress.pill — RFC 1951 DEFLATE and RFC 1952 gzip compression & decompression
+// Pure Pill, zero external dependencies. Decompressor supports all 3 RFC 1951 block types
+// (stored, fixed Huffman, dynamic Huffman) with overflow-safe `max_out` zip-bomb protection.
+
+import std.hash { crc32 }
+import std.vec { Vec }
+
+pub struct CompressError {
+    pub msg: [u8],
+}
+
+fn cerr(msg: [u8]) -> CompressError {
+    return CompressError { msg: msg }
+}
+
+// LSB-first bit reader over a byte slice.
+struct BitReader {
+    src: [u8],
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+fn br_new(src: [u8], start_pos: usize) -> BitReader {
+    return BitReader { src: src, pos: start_pos, buf: 0, bits: 0 }
+}
+
+fn br_fill(br: inout BitReader, n: u32) -> bool {
+    while br.bits < n {
+        if br.pos >= br.src.len {
+            return false
+        }
+        br.buf = br.buf | (u64(br.src[br.pos]) << u64(br.bits))
+        br.pos += 1
+        br.bits += 8
+    }
+    return true
+}
+
+fn br_read_bits(br: inout BitReader, n: u32, out_val: inout u32) -> bool {
+    if n == 0 {
+        out_val = 0
+        return true
+    }
+    if not br_fill(inout br, n) {
+        return false
+    }
+    let mask = (u64(1) << u64(n)) - 1
+    out_val = u32(br.buf & mask)
+    br.buf = br.buf >> u64(n)
+    br.bits -= n
+    return true
+}
+
+fn br_align_byte(br: inout BitReader) {
+    let drop_b = br.bits & 7
+    if drop_b > 0 {
+        br.buf = br.buf >> u64(drop_b)
+        br.bits -= drop_b
+    }
+}
+
+fn br_read_u8(br: inout BitReader, out_b: inout u8) -> bool {
+    br_align_byte(inout br)
+    if br.bits >= 8 {
+        out_b = u8(br.buf & 0xFF)
+        br.buf = br.buf >> 8
+        br.bits -= 8
+        return true
+    }
+    if br.pos >= br.src.len {
+        return false
+    }
+    out_b = br.src[br.pos]
+    br.pos += 1
+    return true
+}
+
+fn br_read_u16_le(br: inout BitReader, out_v: inout u32) -> bool {
+    var b0: u8 = 0
+    var b1: u8 = 0
+    if not br_read_u8(inout br, inout b0) { return false }
+    if not br_read_u8(inout br, inout b1) { return false }
+    out_v = u32(b0) | (u32(b1) << 8)
+    return true
+}
+
+fn br_byte_pos(br: let BitReader) -> usize {
+    return br.pos - usize(br.bits / 8)
+}
+
+// LSB-first bit writer state (output Vec[u8] kept standalone to avoid partial struct-field moves).
+struct BitWriter {
+    buf: u64,
+    bits: u32,
+}
+
+fn bw_new() -> BitWriter {
+    return BitWriter { buf: 0, bits: 0 }
+}
+
+fn bw_write_bits(bw: inout BitWriter, out: inout Vec[u8], val: u32, n: u32) {
+    bw.buf = bw.buf | (u64(val) << u64(bw.bits))
+    bw.bits += n
+    while bw.bits >= 8 {
+        out.push(u8(bw.buf & 0xFF))
+        bw.buf = bw.buf >> 8
+        bw.bits -= 8
+    }
+}
+
+fn bw_align_byte(bw: inout BitWriter, out: inout Vec[u8]) {
+    if bw.bits > 0 {
+        out.push(u8(bw.buf & 0xFF))
+        bw.buf = 0
+        bw.bits = 0
+    }
+}
+
+pea fn bit_reverse(code: u32, nbits: u32) -> u32 {
+    var x = code
+    var r: u32 = 0
+    var i: u32 = 0
+    while i < nbits {
+        r = (r << 1) | (x & 1)
+        x = x >> 1
+        i += 1
+    }
+    return r
+}
+
+// Canonical Huffman table (RFC 1951 max code length = 15 bits).
+struct HuffTable {
+    counts: [i32; 16],
+    symbols: [i32; 288],
+    is_empty: bool,
+}
+
+fn huff_build(lens: [i32], nsym: usize, allow_incomplete: bool, out_h: inout HuffTable) -> Result[i32, CompressError] {
+    var counts: [i32; 16] = [0; 16]
+    var symbols: [i32; 288] = [0; 288]
+    var i: usize = 0
+    while i < nsym {
+        let l = lens[i]
+        if l < 0 or l > 15 {
+            return Err(cerr("invalid Huffman code length"))
+        }
+        counts[usize(l)] += 1
+        i += 1
+    }
+    if counts[0] == i32(nsym) {
+        out_h = HuffTable { counts: counts, symbols: symbols, is_empty: true }
+        return Ok(0)
+    }
+    var left: i32 = 1
+    var len: usize = 1
+    while len <= 15 {
+        left = left << 1
+        left -= counts[len]
+        if left < 0 {
+            return Err(cerr("oversubscribed Huffman tree"))
+        }
+        len += 1
+    }
+    if not allow_incomplete and left > 0 {
+        return Err(cerr("incomplete Huffman tree"))
+    }
+    var offs: [i32; 16] = [0; 16]
+    len = 1
+    while len < 15 {
+        offs[len + 1] = offs[len] + counts[len]
+        len += 1
+    }
+    i = 0
+    while i < nsym {
+        let l = lens[i]
+        if l != 0 {
+            let ul = usize(l)
+            let dst = usize(offs[ul])
+            symbols[dst] = i32(i)
+            offs[ul] += 1
+        }
+        i += 1
+    }
+    out_h = HuffTable { counts: counts, symbols: symbols, is_empty: false }
+    return Ok(left)
+}
+
+fn huff_decode(br: inout BitReader, h: let HuffTable, out_sym: inout i32) -> bool {
+    if h.is_empty { return false }
+    var code: i32 = 0
+    var first: i32 = 0
+    var index: i32 = 0
+    var len: usize = 1
+    while len <= 15 {
+        var bit: u32 = 0
+        if not br_read_bits(inout br, 1, inout bit) {
+            return false
+        }
+        code = code | i32(bit)
+        let cnt = h.counts[len]
+        if code - cnt < first {
+            out_sym = h.symbols[usize(index + (code - first))]
+            return true
+        }
+        index += cnt
+        first = (first + cnt) << 1
+        code = code << 1
+        len += 1
+    }
+    return false
+}
+
+fn len_base(idx: usize) -> u32 {
+    if idx == 0 { return 3 }
+    if idx == 1 { return 4 }
+    if idx == 2 { return 5 }
+    if idx == 3 { return 6 }
+    if idx == 4 { return 7 }
+    if idx == 5 { return 8 }
+    if idx == 6 { return 9 }
+    if idx == 7 { return 10 }
+    if idx == 8 { return 11 }
+    if idx == 9 { return 13 }
+    if idx == 10 { return 15 }
+    if idx == 11 { return 17 }
+    if idx == 12 { return 19 }
+    if idx == 13 { return 23 }
+    if idx == 14 { return 27 }
+    if idx == 15 { return 31 }
+    if idx == 16 { return 35 }
+    if idx == 17 { return 43 }
+    if idx == 18 { return 51 }
+    if idx == 19 { return 59 }
+    if idx == 20 { return 67 }
+    if idx == 21 { return 83 }
+    if idx == 22 { return 99 }
+    if idx == 23 { return 115 }
+    if idx == 24 { return 131 }
+    if idx == 25 { return 163 }
+    if idx == 26 { return 195 }
+    if idx == 27 { return 227 }
+    return 258
+}
+
+fn len_extra(idx: usize) -> u32 {
+    if idx < 8 or idx == 28 { return 0 }
+    if idx < 12 { return 1 }
+    if idx < 16 { return 2 }
+    if idx < 20 { return 3 }
+    if idx < 24 { return 4 }
+    return 5
+}
+
+fn dist_base(idx: usize) -> u32 {
+    if idx == 0 { return 1 }
+    if idx == 1 { return 2 }
+    if idx == 2 { return 3 }
+    if idx == 3 { return 4 }
+    if idx == 4 { return 5 }
+    if idx == 5 { return 7 }
+    if idx == 6 { return 9 }
+    if idx == 7 { return 13 }
+    if idx == 8 { return 17 }
+    if idx == 9 { return 25 }
+    if idx == 10 { return 33 }
+    if idx == 11 { return 49 }
+    if idx == 12 { return 65 }
+    if idx == 13 { return 97 }
+    if idx == 14 { return 129 }
+    if idx == 15 { return 193 }
+    if idx == 16 { return 257 }
+    if idx == 17 { return 385 }
+    if idx == 18 { return 513 }
+    if idx == 19 { return 769 }
+    if idx == 20 { return 1025 }
+    if idx == 21 { return 1537 }
+    if idx == 22 { return 2049 }
+    if idx == 23 { return 3073 }
+    if idx == 24 { return 4097 }
+    if idx == 25 { return 6145 }
+    if idx == 26 { return 8193 }
+    if idx == 27 { return 12289 }
+    if idx == 28 { return 16385 }
+    return 24577
+}
+
+fn dist_extra(idx: usize) -> u32 {
+    if idx < 4 { return 0 }
+    return u32((idx - 2) / 2)
+}
+
+fn cl_order(idx: usize) -> usize {
+    if idx == 0 { return 16 }
+    if idx == 1 { return 17 }
+    if idx == 2 { return 18 }
+    if idx == 3 { return 0 }
+    if idx == 4 { return 8 }
+    if idx == 5 { return 7 }
+    if idx == 6 { return 9 }
+    if idx == 7 { return 6 }
+    if idx == 8 { return 10 }
+    if idx == 9 { return 5 }
+    if idx == 10 { return 11 }
+    if idx == 11 { return 4 }
+    if idx == 12 { return 12 }
+    if idx == 13 { return 3 }
+    if idx == 14 { return 13 }
+    if idx == 15 { return 2 }
+    if idx == 16 { return 14 }
+    if idx == 17 { return 1 }
+    return 15
+}
+
+fn build_fixed_tables(lit_h: inout HuffTable, dist_h: inout HuffTable) {
+    var ll: [i32; 288] = [0; 288]
+    var i: usize = 0
+    while i <= 143 { ll[i] = 8; i += 1 }
+    while i <= 255 { ll[i] = 9; i += 1 }
+    while i <= 279 { ll[i] = 7; i += 1 }
+    while i <= 287 { ll[i] = 8; i += 1 }
+    let _r1 = huff_build(ll[0..288], 288, false, inout lit_h)
+    var dl: [i32; 32] = [5; 32]
+    let _r2 = huff_build(dl[0..32], 32, false, inout dist_h)
+}
+
+fn inflate_codes(
+    br: inout BitReader,
+    lit_h: let HuffTable,
+    dist_h: let HuffTable,
+    out: inout Vec[u8],
+    max_out: usize,
+) -> Result[i32, CompressError] {
+    while true {
+        var sym: i32 = 0
+        if not huff_decode(inout br, lit_h, inout sym) {
+            return Err(cerr("truncated or invalid literal/length Huffman code"))
+        }
+        if sym < 0 {
+            return Err(cerr("invalid Huffman symbol"))
+        }
+        if sym < 256 {
+            if out.len() >= max_out {
+                return Err(cerr("decompressed output exceeds max_out limit"))
+            }
+            out.push(u8(sym))
+        } else if sym == 256 {
+            return Ok(0)
+        } else {
+            if sym > 285 {
+                return Err(cerr("reserved length symbol > 285"))
+            }
+            let lidx = usize(sym - 257)
+            var lex: u32 = 0
+            let le_bits = len_extra(lidx)
+            if not br_read_bits(inout br, le_bits, inout lex) {
+                return Err(cerr("truncated length extra bits"))
+            }
+            let mlen = usize(len_base(lidx) + lex)
+            var dsym: i32 = 0
+            if not huff_decode(inout br, dist_h, inout dsym) {
+                return Err(cerr("truncated or invalid distance Huffman code"))
+            }
+            if dsym < 0 or dsym > 29 {
+                return Err(cerr("invalid distance symbol"))
+            }
+            let didx = usize(dsym)
+            var dex: u32 = 0
+            let de_bits = dist_extra(didx)
+            if not br_read_bits(inout br, de_bits, inout dex) {
+                return Err(cerr("truncated distance extra bits"))
+            }
+            let mdist = usize(dist_base(didx) + dex)
+            let cur_len = out.len()
+            if mdist == 0 or mdist > cur_len {
+                return Err(cerr("back-reference distance exceeds output buffer"))
+            }
+            if mlen > max_out - cur_len {
+                return Err(cerr("decompressed output exceeds max_out limit"))
+            }
+            var k: usize = 0
+            while k < mlen {
+                let src_idx = cur_len + k - mdist
+                let b = out.as_slice()[src_idx]
+                out.push(b)
+                k += 1
+            }
+        }
+    }
+    return Ok(0)
+}
+
+fn inflate_stream(src: [u8], start_pos: usize, max_out: usize, out_consumed: inout usize) -> Result[Vec[u8], CompressError] {
+    var br = br_new(src, start_pos)
+    var out = Vec[u8].new()
+    var fixed_ready = false
+    var empty_c: [i32; 16] = [0; 16]
+    var empty_s: [i32; 288] = [0; 288]
+    var fixed_lit = HuffTable { counts: empty_c, symbols: empty_s, is_empty: true }
+    var fixed_dist = HuffTable { counts: empty_c, symbols: empty_s, is_empty: true }
+
+    while true {
+        var bfinal: u32 = 0
+        var btype: u32 = 0
+        if not br_read_bits(inout br, 1, inout bfinal) {
+            return Err(cerr("truncated DEFLATE block header"))
+        }
+        if not br_read_bits(inout br, 2, inout btype) {
+            return Err(cerr("truncated DEFLATE block type"))
+        }
+        if btype == 0 {
+            var slen: u32 = 0
+            var nlen: u32 = 0
+            if not br_read_u16_le(inout br, inout slen) or not br_read_u16_le(inout br, inout nlen) {
+                return Err(cerr("truncated stored block header"))
+            }
+            if ((slen ^ nlen) & 0xFFFF) != 0xFFFF {
+                return Err(cerr("stored block length complement mismatch"))
+            }
+            let n = usize(slen)
+            if n > max_out - out.len() {
+                return Err(cerr("decompressed output exceeds max_out limit"))
+            }
+            let bp = br_byte_pos(br)
+            if bp + n > src.len {
+                return Err(cerr("truncated stored block payload"))
+            }
+            var i: usize = 0
+            while i < n {
+                out.push(src[bp + i])
+                i += 1
+            }
+            br.pos = bp + n
+            br.buf = 0
+            br.bits = 0
+        } else if btype == 1 {
+            if not fixed_ready {
+                build_fixed_tables(inout fixed_lit, inout fixed_dist)
+                fixed_ready = true
+            }
+            let _rc = inflate_codes(inout br, fixed_lit, fixed_dist, inout out, max_out)?
+        } else if btype == 2 {
+            var hlit_r: u32 = 0
+            var hdist_r: u32 = 0
+            var hclen_r: u32 = 0
+            if not br_read_bits(inout br, 5, inout hlit_r)
+                or not br_read_bits(inout br, 5, inout hdist_r)
+                or not br_read_bits(inout br, 4, inout hclen_r) {
+                return Err(cerr("truncated dynamic Huffman header"))
+            }
+            let nlit = usize(hlit_r + 257)
+            let ndist = usize(hdist_r + 1)
+            let ncode = usize(hclen_r + 4)
+            if nlit > 286 or ndist > 30 {
+                return Err(cerr("dynamic Huffman table counts exceed RFC 1951 bounds"))
+            }
+            var cl_lens: [i32; 19] = [0; 19]
+            var ci: usize = 0
+            while ci < ncode {
+                var v: u32 = 0
+                if not br_read_bits(inout br, 3, inout v) {
+                    return Err(cerr("truncated code-length alphabet"))
+                }
+                cl_lens[cl_order(ci)] = i32(v)
+                ci += 1
+            }
+            var cl_h = HuffTable { counts: empty_c, symbols: empty_s, is_empty: true }
+            let _cl_left = huff_build(cl_lens[0..19], 19, true, inout cl_h)?
+
+            var lens: [i32; 320] = [0; 320]
+            let total = nlit + ndist
+            var idx: usize = 0
+            while idx < total {
+                var csym: i32 = 0
+                if not huff_decode(inout br, cl_h, inout csym) {
+                    return Err(cerr("invalid dynamic code-length symbol"))
+                }
+                if csym < 16 {
+                    lens[idx] = csym
+                    idx += 1
+                } else {
+                    var rep: usize = 0
+                    var fill_v: i32 = 0
+                    if csym == 16 {
+                        if idx == 0 {
+                            return Err(cerr("repeat code 16 with no previous length"))
+                        }
+                        var ex: u32 = 0
+                        if not br_read_bits(inout br, 2, inout ex) {
+                            return Err(cerr("truncated repeat code 16"))
+                        }
+                        fill_v = lens[idx - 1]
+                        rep = usize(3 + ex)
+                    } else if csym == 17 {
+                        var ex: u32 = 0
+                        if not br_read_bits(inout br, 3, inout ex) {
+                            return Err(cerr("truncated repeat code 17"))
+                        }
+                        fill_v = 0
+                        rep = usize(3 + ex)
+                    } else if csym == 18 {
+                        var ex: u32 = 0
+                        if not br_read_bits(inout br, 7, inout ex) {
+                            return Err(cerr("truncated repeat code 18"))
+                        }
+                        fill_v = 0
+                        rep = usize(11 + ex)
+                    } else {
+                        return Err(cerr("invalid code-length symbol > 18"))
+                    }
+                    if idx + rep > total {
+                        return Err(cerr("dynamic Huffman code lengths overflow table"))
+                    }
+                    var r: usize = 0
+                    while r < rep {
+                        lens[idx + r] = fill_v
+                        r += 1
+                    }
+                    idx += rep
+                }
+            }
+            if lens[256] == 0 {
+                return Err(cerr("dynamic Huffman block missing end-of-block symbol"))
+            }
+            var lit_h = HuffTable { counts: empty_c, symbols: empty_s, is_empty: true }
+            var dist_h = HuffTable { counts: empty_c, symbols: empty_s, is_empty: true }
+            let _rl = huff_build(lens[0..nlit], nlit, true, inout lit_h)?
+            let _rd = huff_build(lens[nlit..total], ndist, true, inout dist_h)?
+            let _rc = inflate_codes(inout br, lit_h, dist_h, inout out, max_out)?
+        } else {
+            return Err(cerr("invalid DEFLATE block type 3"))
+        }
+        if bfinal != 0 {
+            break
+        }
+    }
+    br_align_byte(inout br)
+    out_consumed = br_byte_pos(br)
+    return Ok(out)
+}
+
+pub fn deflate_decompress(src: [u8], max_out: usize) -> Result[Vec[u8], CompressError] {
+    var consumed: usize = 0
+    return inflate_stream(src, 0, max_out, inout consumed)
+}
+
+fn read_u16_slice(s: [u8], off: usize) -> u32 {
+    return u32(s[off]) | (u32(s[off + 1]) << 8)
+}
+
+fn read_u32_slice(s: [u8], off: usize) -> u32 {
+    return u32(s[off]) | (u32(s[off + 1]) << 8) | (u32(s[off + 2]) << 16) | (u32(s[off + 3]) << 24)
+}
+
+pub fn gzip_decompress(src: [u8], max_out: usize) -> Result[Vec[u8], CompressError] {
+    if src.len < 18 {
+        return Err(cerr("gzip input too short"))
+    }
+    var pos: usize = 0
+    var full = Vec[u8].new()
+    while pos < src.len {
+        if pos + 10 > src.len {
+            return Err(cerr("truncated gzip header"))
+        }
+        let member_start = pos
+        if src[pos] != 0x1F or src[pos + 1] != 0x8B {
+            return Err(cerr("invalid gzip magic bytes"))
+        }
+        if src[pos + 2] != 8 {
+            return Err(cerr("unsupported gzip compression method"))
+        }
+        let flg = src[pos + 3]
+        if (flg & 0xE0) != 0 {
+            return Err(cerr("reserved gzip header flags set"))
+        }
+        pos += 10
+        if (flg & 0x04) != 0 {
+            if pos + 2 > src.len { return Err(cerr("truncated gzip FEXTRA length")) }
+            let xlen = usize(read_u16_slice(src, pos))
+            pos += 2
+            if pos + xlen > src.len { return Err(cerr("truncated gzip FEXTRA payload")) }
+            pos += xlen
+        }
+        if (flg & 0x08) != 0 {
+            while pos < src.len and src[pos] != 0 { pos += 1 }
+            if pos >= src.len { return Err(cerr("unterminated gzip FNAME")) }
+            pos += 1
+        }
+        if (flg & 0x10) != 0 {
+            while pos < src.len and src[pos] != 0 { pos += 1 }
+            if pos >= src.len { return Err(cerr("unterminated gzip FCOMMENT")) }
+            pos += 1
+        }
+        if (flg & 0x02) != 0 {
+            if pos + 2 > src.len { return Err(cerr("truncated gzip FHCRC")) }
+            let want_hcrc = read_u16_slice(src, pos)
+            let got_hcrc = crc32(src[member_start..pos]) & 0xFFFF
+            if want_hcrc != got_hcrc {
+                return Err(cerr("gzip header CRC16 mismatch"))
+            }
+            pos += 2
+        }
+        let rem_max = max_out - full.len()
+        var end_pos: usize = 0
+        let part = inflate_stream(src, pos, rem_max, inout end_pos)?
+        if end_pos + 8 > src.len {
+            return Err(cerr("truncated gzip trailer"))
+        }
+        let psl = part.as_slice()
+        let want_crc = read_u32_slice(src, end_pos)
+        let want_isize = read_u32_slice(src, end_pos + 4)
+        let got_crc = crc32(psl)
+        if want_crc != got_crc {
+            return Err(cerr("gzip CRC32 mismatch"))
+        }
+        if want_isize != u32(psl.len & 0xFFFFFFFF) {
+            return Err(cerr("gzip ISIZE mismatch"))
+        }
+        var pi: usize = 0
+        while pi < psl.len {
+            full.push(psl[pi])
+            pi += 1
+        }
+        pos = end_pos + 8
+    }
+    return Ok(full)
+}
+
+fn bw_write_fixed_lit(bw: inout BitWriter, out: inout Vec[u8], sym: u32) {
+    if sym <= 143 {
+        bw_write_bits(inout bw, inout out, bit_reverse(48 + sym, 8), 8)
+    } else if sym <= 255 {
+        bw_write_bits(inout bw, inout out, bit_reverse(400 + (sym - 144), 9), 9)
+    } else if sym <= 279 {
+        bw_write_bits(inout bw, inout out, bit_reverse(sym - 256, 7), 7)
+    } else {
+        bw_write_bits(inout bw, inout out, bit_reverse(192 + (sym - 280), 8), 8)
+    }
+}
+
+fn bw_write_len_dist(bw: inout BitWriter, out: inout Vec[u8], mlen: usize, mdist: usize) {
+    let lm = u32(mlen)
+    var lidx: usize = 28
+    var i: usize = 0
+    while i < 28 {
+        let base = len_base(i)
+        let next_b = len_base(i + 1)
+        if lm >= base and lm < next_b {
+            lidx = i
+            break
+        }
+        i += 1
+    }
+    bw_write_fixed_lit(inout bw, inout out, u32(257 + lidx))
+    let le = len_extra(lidx)
+    if le > 0 {
+        bw_write_bits(inout bw, inout out, lm - len_base(lidx), le)
+    }
+    let dm = u32(mdist)
+    var didx: usize = 29
+    i = 0
+    while i < 29 {
+        let base = dist_base(i)
+        let next_b = dist_base(i + 1)
+        if dm >= base and dm < next_b {
+            didx = i
+            break
+        }
+        i += 1
+    }
+    bw_write_bits(inout bw, inout out, bit_reverse(u32(didx), 5), 5)
+    let de = dist_extra(didx)
+    if de > 0 {
+        bw_write_bits(inout bw, inout out, dm - dist_base(didx), de)
+    }
+}
+
+pea fn lz_hash3(src: [u8], pos: usize) -> usize {
+    let v = u32(src[pos]) | (u32(src[pos + 1]) << 8) | (u32(src[pos + 2]) << 16)
+    return usize((v * 2654435761) >> 17) & 32767
+}
+
+fn deflate_stored(src: [u8]) -> Vec[u8] {
+    var out = Vec[u8].with_cap(src.len + (src.len / 65535 + 1) * 5)
+    var pos: usize = 0
+    if src.len == 0 {
+        out.push(1) // BFINAL=1, BTYPE=00
+        out.push(0); out.push(0)
+        out.push(0xFF); out.push(0xFF)
+    } else {
+        while pos < src.len {
+            var chunk = src.len - pos
+            if chunk > 65535 { chunk = 65535 }
+            let is_final = (pos + chunk) >= src.len
+            if is_final { out.push(1) } else { out.push(0) }
+            let cl = u32(chunk)
+            let nl = cl ^ 0xFFFF
+            out.push(u8(cl & 0xFF))
+            out.push(u8((cl >> 8) & 0xFF))
+            out.push(u8(nl & 0xFF))
+            out.push(u8((nl >> 8) & 0xFF))
+            var i: usize = 0
+            while i < chunk {
+                out.push(src[pos + i])
+                i += 1
+            }
+            pos += chunk
+        }
+    }
+    return out
+}
+
+pub fn deflate_compress(src: [u8]) -> Vec[u8] {
+    let n = src.len
+    if n < 16 {
+        return deflate_stored(src)
+    }
+    var bw = bw_new()
+    var out = Vec[u8].with_cap(n / 2 + 16)
+    // BFINAL=1, BTYPE=01 (fixed Huffman)
+    bw_write_bits(inout bw, inout out, 1, 1)
+    bw_write_bits(inout bw, inout out, 1, 2)
+
+    var head = Vec[i32].with_cap(32768)
+    var hi: usize = 0
+    while hi < 32768 {
+        head.push(-1)
+        hi += 1
+    }
+    var prev = Vec[i32].with_cap(32768)
+    hi = 0
+    while hi < 32768 {
+        prev.push(-1)
+        hi += 1
+    }
+
+    var pos: usize = 0
+    while pos < n {
+        var best_len: usize = 0
+        var best_dist: usize = 0
+        if pos + 3 <= n {
+            let h = lz_hash3(src, pos)
+            var cand = head.as_slice()[h]
+            prev.set(pos & 32767, cand)
+            head.set(h, i32(pos))
+            var steps: i32 = 0
+            var max_len = n - pos
+            if max_len > 258 { max_len = 258 }
+            while cand >= 0 and steps < 32 {
+                let cpos = usize(cand)
+                let dist = pos - cpos
+                if dist == 0 or dist > 32768 { break }
+                if src[cpos] == src[pos] and src[cpos + 1] == src[pos + 1] and src[cpos + 2] == src[pos + 2] {
+                    var ml: usize = 3
+                    while ml < max_len and src[cpos + ml] == src[pos + ml] {
+                        ml += 1
+                    }
+                    if ml > best_len {
+                        best_len = ml
+                        best_dist = dist
+                        if ml == max_len { break }
+                    }
+                }
+                let nx = prev.as_slice()[cpos & 32767]
+                if nx >= cand { break }
+                cand = nx
+                steps += 1
+            }
+        }
+        if best_len >= 3 {
+            bw_write_len_dist(inout bw, inout out, best_len, best_dist)
+            var k: usize = 1
+            while k < best_len {
+                let p = pos + k
+                if p + 3 <= n {
+                    let h = lz_hash3(src, p)
+                    let old_h = head.as_slice()[h]
+                    prev.set(p & 32767, old_h)
+                    head.set(h, i32(p))
+                }
+                k += 1
+            }
+            pos += best_len
+        } else {
+            bw_write_fixed_lit(inout bw, inout out, u32(src[pos]))
+            pos += 1
+        }
+    }
+    bw_write_fixed_lit(inout bw, inout out, 256)
+    bw_align_byte(inout bw, inout out)
+
+    let stored_len = n + (n / 65535 + 1) * 5
+    if out.len() >= stored_len {
+        out = deflate_stored(src)
+    }
+    return out
+}
+
+pub fn gzip_compress(src: [u8]) -> Vec[u8] {
+    let body = deflate_compress(src)
+    let bsl = body.as_slice()
+    var out = Vec[u8].with_cap(bsl.len + 18)
+    // RFC 1952 10-byte header: ID1, ID2, CM=8, FLG=0, MTIME=0, XFL=0, OS=255 (unknown)
+    out.push(0x1F)
+    out.push(0x8B)
+    out.push(8)
+    out.push(0)
+    out.push(0); out.push(0); out.push(0); out.push(0)
+    out.push(0)
+    out.push(0xFF)
+    var i: usize = 0
+    while i < bsl.len {
+        out.push(bsl[i])
+        i += 1
+    }
+    let crc = crc32(src)
+    let isize = u32(src.len & 0xFFFFFFFF)
+    out.push(u8(crc & 0xFF))
+    out.push(u8((crc >> 8) & 0xFF))
+    out.push(u8((crc >> 16) & 0xFF))
+    out.push(u8((crc >> 24) & 0xFF))
+    out.push(u8(isize & 0xFF))
+    out.push(u8((isize >> 8) & 0xFF))
+    out.push(u8((isize >> 16) & 0xFF))
+    out.push(u8((isize >> 24) & 0xFF))
+    return out
+}

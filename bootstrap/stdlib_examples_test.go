@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,15 +20,25 @@ func TestStdlibModulesAndExamples(t *testing.T) {
 		return cmd.CombinedOutput()
 	}
 
-	for _, pattern := range []string{"../stdlib/*/*.pill", "../examples/*.pill"} {
-		files, err := filepath.Glob(pattern)
-		if err != nil || len(files) == 0 {
-			t.Fatalf("no files match %s (err=%v)", pattern, err)
+	var stdlibFiles []string
+	if err := filepath.WalkDir("../stdlib", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
-		for _, f := range files {
-			if out, err := runPillc("check", strings.TrimPrefix(filepath.ToSlash(f), "../")); err != nil {
-				t.Errorf("check %s failed: %v\n%s", f, err, out)
-			}
+		if !d.IsDir() && strings.HasSuffix(path, ".pill") {
+			stdlibFiles = append(stdlibFiles, path)
+		}
+		return nil
+	}); err != nil || len(stdlibFiles) == 0 {
+		t.Fatalf("failed walking ../stdlib (count=%d, err=%v)", len(stdlibFiles), err)
+	}
+	examples, err := filepath.Glob("../examples/*.pill")
+	if err != nil || len(examples) == 0 {
+		t.Fatalf("no files match ../examples/*.pill (err=%v)", err)
+	}
+	for _, f := range append(stdlibFiles, examples...) {
+		if out, err := runPillc("check", strings.TrimPrefix(filepath.ToSlash(f), "../")); err != nil {
+			t.Errorf("check %s failed: %v\n%s", f, err, out)
 		}
 	}
 

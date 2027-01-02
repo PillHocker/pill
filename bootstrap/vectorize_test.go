@@ -493,3 +493,365 @@ fn main() -> i32 {
 		t.Fatalf("guard-page test failed: %v\n%s", err, string(out))
 	}
 }
+
+// TestVectorReduceNarrowIntWinLinuxAndArm64 guards the MOP_VREDUCE fix for narrow integer
+// vectors (TID_V32I8, TID_V16I16, and signed/unsigned TID_V8I32) across Windows MIR, --ast,
+// Linux x86-64 ELF64, and arm64-linux under qemu-aarch64.
+func TestVectorReduceNarrowIntWinLinuxAndArm64(t *testing.T) {
+	src := `@noinline
+fn bytes_eq_ct(a: *u8, b: *u8, n: usize) -> bool {
+    unsafe {
+        var diff: u8 = 0
+        var i: usize = 0
+        while i < n {
+            diff = diff | (a[i] ^ b[i])
+            i += 1
+        }
+        return diff == 0
+    }
+}
+
+@noinline
+fn sum_u8(a: *u8, n: usize) -> u8 {
+    unsafe {
+        var s: u8 = 0
+        var i: usize = 0
+        while i < n { s = s + a[i]; i += 1 }
+        return s
+    }
+}
+
+@noinline
+fn and_u8(a: *u8, n: usize) -> u8 {
+    unsafe {
+        var s: u8 = 0xFF
+        var i: usize = 0
+        while i < n { s = s & a[i]; i += 1 }
+        return s
+    }
+}
+
+@noinline
+fn xor_u8(a: *u8, n: usize) -> u8 {
+    unsafe {
+        var s: u8 = 0
+        var i: usize = 0
+        while i < n { s = s ^ a[i]; i += 1 }
+        return s
+    }
+}
+
+@noinline
+fn sum_u16(a: *u16, n: usize) -> u16 {
+    unsafe {
+        var s: u16 = 0
+        var i: usize = 0
+        while i < n { s = s + a[i]; i += 1 }
+        return s
+    }
+}
+
+@noinline
+fn xor_u16(a: *u16, n: usize) -> u16 {
+    unsafe {
+        var s: u16 = 0
+        var i: usize = 0
+        while i < n { s = s ^ a[i]; i += 1 }
+        return s
+    }
+}
+
+@noinline
+fn or_u16(a: *u16, n: usize) -> u16 {
+    unsafe {
+        var s: u16 = 0
+        var i: usize = 0
+        while i < n { s = s | a[i]; i += 1 }
+        return s
+    }
+}
+
+@noinline
+fn and_u16(a: *u16, n: usize) -> u16 {
+    unsafe {
+        var s: u16 = 0xFFFF
+        var i: usize = 0
+        while i < n { s = s & a[i]; i += 1 }
+        return s
+    }
+}
+
+@noinline
+fn sum_i32(a: *i32, n: usize) -> i64 {
+    unsafe {
+        var s: i32 = 0
+        var i: usize = 0
+        while i < n { s = s + a[i]; i += 1 }
+        return i64(s)
+    }
+}
+
+@noinline
+fn sum_u32(a: *u32, n: usize) -> u64 {
+    unsafe {
+        var s: u32 = 0
+        var i: usize = 0
+        while i < n { s = s + a[i]; i += 1 }
+        return u64(s)
+    }
+}
+
+fn main() -> i32 {
+    var b1: [u8; 64] = [0; 64]
+    var b2: [u8; 64] = [0; 64]
+    var i: usize = 0
+    while i < 64 {
+        b1[i] = u8(i + 1)
+        b2[i] = u8(i + 1)
+        i += 1
+    }
+    if not bytes_eq_ct((&b1[0]) as *u8, (&b2[0]) as *u8, 32) { return 1 }
+    if not bytes_eq_ct((&b1[0]) as *u8, (&b2[0]) as *u8, 64) { return 2 }
+    b2[31] = b2[31] ^ 0x80
+    if bytes_eq_ct((&b1[0]) as *u8, (&b2[0]) as *u8, 32) { return 3 }
+    b2[31] = b1[31]
+    b2[63] = b2[63] ^ 1
+    if bytes_eq_ct((&b1[0]) as *u8, (&b2[0]) as *u8, 64) { return 4 }
+
+    // sum(1..64) = 2080 mod 256 = 32
+    if sum_u8((&b1[0]) as *u8, 64) != 32 { return 5 }
+    if xor_u8((&b1[0]) as *u8, 64) != 64 { return 6 }
+    if and_u8((&b1[0]) as *u8, 64) != 0 { return 7 }
+    var ones: [u8; 64] = [0xAA; 64]
+    if and_u8((&ones[0]) as *u8, 64) != 0xAA { return 8 }
+
+    var w: [u16; 40] = [0; 40]
+    i = 0
+    while i < 40 { w[i] = u16((i + 1) * 3); i += 1 }
+    // sum(3*(1..40)) = 3*820 = 2460
+    if sum_u16((&w[0]) as *u16, 40) != 2460 { return 9 }
+    var want_x: u16 = 0
+    var want_o: u16 = 0
+    var want_a: u16 = 0xFFFF
+    i = 0
+    while i < 40 {
+        want_x = want_x ^ w[i]
+        want_o = want_o | w[i]
+        want_a = want_a & w[i]
+        i += 1
+    }
+    if xor_u16((&w[0]) as *u16, 40) != want_x { return 10 }
+    if or_u16((&w[0]) as *u16, 40) != want_o { return 11 }
+    if and_u16((&w[0]) as *u16, 40) != want_a { return 12 }
+
+    var si: [i32; 24] = [0; 24]
+    var ui: [u32; 24] = [0; 24]
+    i = 0
+    while i < 24 {
+        si[i] = -10
+        ui[i] = 0x10000000
+        i += 1
+    }
+    if sum_i32((&si[0]) as *i32, 24) != -240 { return 13 }
+    if sum_u32((&ui[0]) as *u32, 24) != 0x80000000 { return 14 }
+    return 0
+}
+`
+	pillc := filepath.Join(os.TempDir(), "pillc_m5c.exe")
+	if _, err := os.Stat(pillc); err != nil {
+		pillc = buildCompilerBinary(t)
+	}
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "vreduce_narrow.pill")
+	if err := os.WriteFile(srcPath, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	winExe := filepath.Join(dir, "vreduce_narrow.exe")
+	if out, err := exec.Command(pillc, "build", srcPath, "-o", winExe).CombinedOutput(); err != nil {
+		t.Fatalf("win build failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(winExe).CombinedOutput(); err != nil {
+		t.Fatalf("win run failed: %v\n%s", err, out)
+	}
+	chkExe := filepath.Join(dir, "vreduce_narrow_chk.exe")
+	if out, err := exec.Command(pillc, "build", "--check-memory", srcPath, "-o", chkExe).CombinedOutput(); err != nil {
+		t.Fatalf("check-memory build failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(chkExe).CombinedOutput(); err != nil {
+		t.Fatalf("check-memory run failed: %v\n%s", err, out)
+	}
+	astExe := filepath.Join(dir, "vreduce_narrow_ast.exe")
+	if out, err := exec.Command(pillc, "build", "--ast", srcPath, "-o", astExe).CombinedOutput(); err != nil {
+		t.Fatalf("ast build failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(astExe).CombinedOutput(); err != nil {
+		t.Fatalf("ast run failed: %v\n%s", err, out)
+	}
+	if wslAvailable() {
+		linBin := filepath.Join(dir, "vreduce_narrow_lin")
+		if out, err := exec.Command(pillc, "build", "--target", "linux", srcPath, "-o", linBin).CombinedOutput(); err != nil {
+			t.Fatalf("linux build failed: %v\n%s", err, out)
+		}
+		if rc, out := runLinuxElfResolved(t, linBin); rc != 0 {
+			t.Fatalf("linux run failed rc=%d:\n%s", rc, out)
+		}
+	}
+	if wslAvailable() && exec.Command("wsl", "which", "qemu-aarch64").Run() == nil {
+		armBin := filepath.Join(dir, "vreduce_narrow_arm64")
+		if out, err := exec.Command(pillc, "build", "--target=arm64-linux", srcPath, "-o", armBin).CombinedOutput(); err != nil {
+			t.Fatalf("arm64 build failed: %v\n%s", err, out)
+		}
+		wslPathBytes, err := exec.Command("wsl", "wslpath", "-a", strings.ReplaceAll(armBin, "\\", "/")).Output()
+		if err != nil {
+			t.Fatalf("wslpath failed: %v", err)
+		}
+		wslBin := strings.TrimSpace(string(wslPathBytes))
+		script := `f=$(mktemp)
+cp '` + wslBin + `' "$f"
+chmod +x "$f"
+set +e
+qemu-aarch64 "$f"
+rc=$?
+rm -f "$f"
+echo "RC=$rc"
+`
+		rcmd := exec.Command("wsl", "bash", "-s")
+		rcmd.Stdin = strings.NewReader(script)
+		out, err := rcmd.CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != "RC=0" {
+			t.Fatalf("arm64 qemu run failed: err=%v out=%q", err, string(out))
+		}
+	}
+}
+
+// TestAstBackendNarrowIntWrapAround verifies exact MIR == --ast parity across narrow signed
+// and unsigned integer types (i8/u8/i16/u16/i32/u32), covering register-allocated params,
+// locals, plain/compound assignments, unary negation, shifts, division, and nested binaries.
+func TestAstBackendNarrowIntWrapAround(t *testing.T) {
+	src := `@noinline
+fn add_u8_param(a: u8, b: u8) -> u8 {
+    return a + b
+}
+
+@noinline
+fn sub_i8_param(a: i8, b: i8) -> i8 {
+    return a - b
+}
+
+@noinline
+fn compound_u8() -> u8 {
+    var s: u8 = 200
+    s += 100
+    if s != 44 { return 1 }
+    s -= 60
+    if s != 240 { return 2 }
+    s *= 3
+    if s != 208 { return 3 }
+    s *= 2
+    if s != 160 { return 4 }
+    var x: u8 = 12
+    s += x
+    if s != 172 { return 5 }
+    s -= 200
+    if s != 228 { return 6 }
+    s &= 0x0F
+    if s != 4 { return 7 }
+    s |= 0xF0
+    if s != 244 { return 8 }
+    s ^= 0xFF
+    if s != 11 { return 9 }
+    return 0
+}
+
+@noinline
+fn neg_and_nested() -> i32 {
+    var a: u8 = 0
+    var b: u8 = 1
+    var c: u8 = 255
+    if (a - b) != 255 { return 10 }
+    if (-b) != 255 { return 11 }
+    if (c + 1) != 0 { return 12 }
+    if (c * 3) != 253 { return 13 }
+    if (c * 5) != 251 { return 14 }
+    if (c * 9) != 247 { return 15 }
+    if (b << 8) != 0 { return 16 }
+    if ((a + b) + (b + c)) != 1 { return 17 }
+
+    var sa: i8 = 127
+    var sb: i8 = 1
+    if (sa + sb) != -128 { return 18 }
+    var sm: i8 = -128
+    if (-sm) != -128 { return 19 }
+    if (sm - 1) != 127 { return 20 }
+
+    var u16v: u16 = 65500
+    u16v += 100
+    if u16v != 64 { return 21 }
+    var s16v: i16 = 32760
+    s16v += 16
+    if s16v != -32760 { return 22 }
+
+    var u32v: u32 = 0xFFFFFFF0
+    u32v += 32
+    if u32v != 16 { return 23 }
+    var s32v: i32 = 0x7FFFFFF8
+    s32v += 16
+    if s32v != -2147483640 { return 24 }
+
+    // Force stack-spilled narrow local via address-of
+    var sp: u8 = 250
+    let p = &sp
+    sp = sp + 10
+    if unsafe { p[0] } != 4 { return 25 }
+    sp += 255
+    if unsafe { p[0] } != 3 { return 26 }
+
+    if add_u8_param(250, 20) != 14 { return 27 }
+    if sub_i8_param(-120, 20) != 116 { return 28 }
+
+    var sh: u8 = 0x80
+    sh = (sh << 1) >> 1
+    if sh != 0 { return 29 }
+    var dv: i8 = -100
+    dv /= 3
+    if dv != -33 { return 30 }
+    var rm: u8 = 255
+    rm %= 16
+    if rm != 15 { return 31 }
+    var neg_i8: i8 = -1
+    if (neg_i8 >> 1) != -1 { return 32 }
+    var hi_u8: u8 = 0xF0
+    if (hi_u8 >> 4) != 0x0F { return 33 }
+    return 0
+}
+
+fn main() -> i32 {
+    let r1 = compound_u8()
+    if r1 != 0 { return i32(r1) }
+    return neg_and_nested()
+}
+`
+	pillc := filepath.Join(os.TempDir(), "pillc_m5c.exe")
+	if _, err := os.Stat(pillc); err != nil {
+		pillc = buildCompilerBinary(t)
+	}
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "ast_narrow_int.pill")
+	if err := os.WriteFile(srcPath, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mirExe := filepath.Join(dir, "ast_narrow_mir.exe")
+	astExe := filepath.Join(dir, "ast_narrow_ast.exe")
+	if out, err := exec.Command(pillc, "build", srcPath, "-o", mirExe).CombinedOutput(); err != nil {
+		t.Fatalf("mir build failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(mirExe).CombinedOutput(); err != nil {
+		t.Fatalf("mir run failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(pillc, "build", "--ast", srcPath, "-o", astExe).CombinedOutput(); err != nil {
+		t.Fatalf("ast build failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(astExe).CombinedOutput(); err != nil {
+		t.Fatalf("ast run failed: %v\n%s", err, out)
+	}
+}

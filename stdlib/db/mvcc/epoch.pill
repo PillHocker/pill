@@ -1,0 +1,226 @@
+// stdlib/db/mvcc/epoch.pill — Cache-line-isolated (@align(64)) MVCC epoch slot table
+// Fast path handles up to 64 concurrent active transactions lock-free; overflow path handles >64 safely.
+
+import std.core.alloc { * }
+import std.core.os { os_panic }
+import std.sync.atomic { * }
+import std.sync.os_sync { os_mutex_new, os_mutex_lock, os_mutex_unlock, os_mutex_free }
+
+pub const MAX_EPOCH_SLOTS: usize = 64
+pub const EPOCH_INACTIVE: u64 = 0xFFFFFFFFFFFFFFFF
+
+@align(64)
+@unsafe_send
+@unsafe_sync
+pub struct EpochSlot {
+    priv active_ts: i64,
+    priv in_use: i64,
+    priv _pad: [u8; 48],
+}
+
+pub const EPOCH_SLOT_SIZE_CHECK: usize = @size_of(EpochSlot)
+pub const EPOCH_SLOT_ALIGN_CHECK: usize = @align_of(EpochSlot)
+const ASSERT_EPOCH_SZ: [u8; EPOCH_SLOT_SIZE_CHECK - 64] = [0; 0]
+const ASSERT_EPOCH_SZ2: [u8; 64 - EPOCH_SLOT_SIZE_CHECK] = [0; 0]
+const ASSERT_EPOCH_AL: [u8; EPOCH_SLOT_ALIGN_CHECK - 64] = [0; 0]
+const ASSERT_EPOCH_AL2: [u8; 64 - EPOCH_SLOT_ALIGN_CHECK] = [0; 0]
+
+@unsafe_send
+@unsafe_sync
+pub struct EpochTable {
+    priv slots: *mut EpochSlot,
+    priv ov_mtx: *mut u8,
+    priv ov_ts: *mut u64,
+    priv ov_used: *mut u8,
+    priv ov_cap: usize,
+    priv ov_min: i64,
+}
+
+pub fn epoch_table_new() -> EpochTable {
+    unsafe {
+        let slots = pill_alloc_zeroed(MAX_EPOCH_SLOTS * 64, 64) as *mut EpochSlot
+        if (slots as usize) == 0 {
+            os_panic("panic: EpochTable OOM\n")
+        }
+        var i: usize = 0
+        while i < MAX_EPOCH_SLOTS {
+            slots[i].active_ts = i64(EPOCH_INACTIVE)
+            slots[i].in_use = 0
+            i += 1
+        }
+        let mtx = os_mutex_new()
+        if (mtx as usize) == 0 {
+            pill_alloc_free(slots as *mut u8, MAX_EPOCH_SLOTS * 64, 64)
+            os_panic("panic: EpochTable mutex OOM\n")
+        }
+        return EpochTable {
+            slots: slots,
+            ov_mtx: mtx,
+            ov_ts: 0 as *mut u64,
+            ov_used: 0 as *mut u8,
+            ov_cap: 0,
+            ov_min: i64(EPOCH_INACTIVE),
+        }
+    }
+}
+
+pub fn epoch_table_destroy(t: inout EpochTable) {
+    unsafe {
+        if (t.slots as usize) != 0 {
+            pill_alloc_free(t.slots as *mut u8, MAX_EPOCH_SLOTS * 64, 64)
+            t.slots = 0 as *mut EpochSlot
+        }
+        if (t.ov_ts as usize) != 0 and t.ov_cap > 0 {
+            pill_alloc_free(t.ov_ts as *mut u8, t.ov_cap * 8, 8)
+            t.ov_ts = 0 as *mut u64
+        }
+        if (t.ov_used as usize) != 0 and t.ov_cap > 0 {
+            pill_alloc_free(t.ov_used, t.ov_cap, 1)
+            t.ov_used = 0 as *mut u8
+        }
+        t.ov_cap = 0
+        if (t.ov_mtx as usize) != 0 {
+            os_mutex_free(t.ov_mtx)
+            t.ov_mtx = 0 as *mut u8
+        }
+    }
+}
+
+fn epoch_ov_recompute_min(t: *mut EpochTable) {
+    unsafe {
+        var m: u64 = EPOCH_INACTIVE
+        var i: usize = 0
+        while i < t[0].ov_cap {
+            if t[0].ov_used[i] != 0 and t[0].ov_ts[i] < m {
+                m = t[0].ov_ts[i]
+            }
+            i += 1
+        }
+        atomic_i64_ptr_store(&t[0].ov_min, i64(m), ORDER_SEQ_CST())
+    }
+}
+
+// Registers a transaction's read_ts with SEQ_CST visibility.
+// Probes starting from a zero-syscall hash of the calling thread's stack region
+// to avoid slot-0 cache-line bouncing and per-transaction gettid syscall overhead.
+// Returns 0..63 for fast lock-free slot, or >= 64 for overflow slot.
+pub fn epoch_register(t: *mut EpochTable, read_ts: u64) -> i32 {
+    unsafe {
+        let sp = t[0].slots
+        var sp_probe: u8 = 0
+        let sp_bucket = u64(((&sp_probe) as usize) >> 16)
+        let start = usize(((sp_bucket * 0x9E3779B97F4A7C15) >> 58) & 63)
+        var i: usize = 0
+        while i < MAX_EPOCH_SLOTS {
+            let idx = (start + i) & 63
+            if atomic_i64_ptr_load(&sp[idx].in_use, ORDER_RELAXED()) == 0 {
+                let prev = atomic_i64_ptr_cas(&sp[idx].in_use, 0, 1, ORDER_SEQ_CST())
+                if prev == 0 {
+                    atomic_i64_ptr_store(&sp[idx].active_ts, i64(read_ts), ORDER_SEQ_CST())
+                    return i32(idx)
+                }
+            }
+            i += 1
+        }
+        // Overflow fallback (>64 concurrent transactions)
+        os_mutex_lock(t[0].ov_mtx)
+        var oi: usize = 0
+        while oi < t[0].ov_cap {
+            if t[0].ov_used[oi] == 0 {
+                t[0].ov_used[oi] = 1
+                t[0].ov_ts[oi] = read_ts
+                epoch_ov_recompute_min(t)
+                os_mutex_unlock(t[0].ov_mtx)
+                return i32(MAX_EPOCH_SLOTS + oi)
+            }
+            oi += 1
+        }
+        let old_cap = t[0].ov_cap
+        var ncap = old_cap * 2
+        if ncap < 64 { ncap = 64 }
+        let nts = pill_alloc_zeroed(ncap * 8, 8) as *mut u64
+        let nused = pill_alloc_zeroed(ncap, 1)
+        if (nts as usize) == 0 or (nused as usize) == 0 {
+            os_mutex_unlock(t[0].ov_mtx)
+            os_panic("panic: EpochTable overflow OOM\n")
+        }
+        var j: usize = 0
+        while j < old_cap {
+            nts[j] = t[0].ov_ts[j]
+            nused[j] = t[0].ov_used[j]
+            j += 1
+        }
+        if (t[0].ov_ts as usize) != 0 and old_cap > 0 {
+            pill_alloc_free(t[0].ov_ts as *mut u8, old_cap * 8, 8)
+            pill_alloc_free(t[0].ov_used, old_cap, 1)
+        }
+        t[0].ov_ts = nts
+        t[0].ov_used = nused
+        t[0].ov_cap = ncap
+        t[0].ov_used[old_cap] = 1
+        t[0].ov_ts[old_cap] = read_ts
+        epoch_ov_recompute_min(t)
+        os_mutex_unlock(t[0].ov_mtx)
+        return i32(MAX_EPOCH_SLOTS + old_cap)
+    }
+}
+
+pub fn epoch_update_ts(t: *mut EpochTable, slot: i32, read_ts: u64) {
+    if slot < 0 { return }
+    unsafe {
+        if usize(slot) < MAX_EPOCH_SLOTS {
+            let sp = t[0].slots
+            atomic_i64_ptr_store(&sp[usize(slot)].active_ts, i64(read_ts), ORDER_SEQ_CST())
+            return
+        }
+        let oi = usize(slot) - MAX_EPOCH_SLOTS
+        os_mutex_lock(t[0].ov_mtx)
+        if oi < t[0].ov_cap {
+            t[0].ov_ts[oi] = read_ts
+            epoch_ov_recompute_min(t)
+        }
+        os_mutex_unlock(t[0].ov_mtx)
+    }
+}
+
+pub fn epoch_unregister(t: *mut EpochTable, slot: i32) {
+    if slot < 0 { return }
+    unsafe {
+        if usize(slot) < MAX_EPOCH_SLOTS {
+            let sp = t[0].slots
+            atomic_i64_ptr_store(&sp[usize(slot)].active_ts, i64(EPOCH_INACTIVE), ORDER_SEQ_CST())
+            atomic_i64_ptr_store(&sp[usize(slot)].in_use, 0, ORDER_RELEASE())
+            return
+        }
+        let oi = usize(slot) - MAX_EPOCH_SLOTS
+        os_mutex_lock(t[0].ov_mtx)
+        if oi < t[0].ov_cap {
+            t[0].ov_used[oi] = 0
+            t[0].ov_ts[oi] = EPOCH_INACTIVE
+            epoch_ov_recompute_min(t)
+        }
+        os_mutex_unlock(t[0].ov_mtx)
+    }
+}
+
+// Returns the minimum active read_ts across all registered slots (or `fallback_ts` if smaller / none active).
+pub pea fn epoch_min_active_ts(t: *mut EpochTable, fallback_ts: u64) -> u64 {
+    fence(ORDER_SEQ_CST())
+    var min_ts = fallback_ts
+    unsafe {
+        let sp = t[0].slots
+        var i: usize = 0
+        while i < MAX_EPOCH_SLOTS {
+            let ts = u64(atomic_i64_ptr_load(&sp[i].active_ts, ORDER_SEQ_CST()))
+            if ts < min_ts {
+                min_ts = ts
+            }
+            i += 1
+        }
+        let ovm = u64(atomic_i64_ptr_load(&t[0].ov_min, ORDER_SEQ_CST()))
+        if ovm < min_ts {
+            min_ts = ovm
+        }
+    }
+    return min_ts
+}

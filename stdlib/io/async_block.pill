@@ -1,0 +1,21 @@
+// stdlib/io/async_block.pill — AsyncBlockDevice algebraic effect & completion record contract
+// Implementations live in stdlib/async/io/block_device{,_linux}.pill and stdlib/sim/async_disk.pill.
+
+import std.io.block { PageBuf, IoError }
+
+pub struct IoCompletion {
+    pub req_id: u64,
+    pub bytes: u32,
+    pub err: IoError,
+}
+
+pub pea fn io_completion_zero() -> IoCompletion {
+    return IoCompletion { req_id: 0, bytes: 0, err: IoError.Ok }
+}
+
+pub effect AsyncBlockDevice {
+    fn submit_read(dev: u64, req_id: u64, page_id: u64, dst: *mut PageBuf) -> IoError
+    fn submit_write(dev: u64, req_id: u64, page_id: u64, src: *PageBuf) -> IoError
+    fn submit_sync(dev: u64, req_id: u64) -> IoError
+    fn flush_and_poll(dev: u64, completions: inout [IoCompletion; 64], min_complete: u64) -> u64
+}

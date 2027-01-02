@@ -1,0 +1,744 @@
+// compiler/mir/vec_filter.pill — Selection-vector filter loop vectorizer (AVX2 bitmask + tzcnt)
+// Recognizes `for/while i in 0..limit { if col[i] <cmp> thresh { out[cnt] = cast(i); cnt += 1 } }`
+// and lowers to vpcmpgtq/vpcmpgtd/vpcmpeq* + vmovmskpd/vmovmskps + tzcnt extraction with
+// hoisted bounds checks, runtime non-overlap alias guard, and scalar tail epilogue.
+
+import mir.ir { * }
+import mir.loops { * }
+import sema.types { * }
+import support.core { * }
+
+fn vf_elem_size(tid: i32) -> i32 {
+    if tid == TID_I8() or tid == TID_U8() or tid == TID_BOOL() { return 1 }
+    if tid == TID_I16() or tid == TID_U16() { return 2 }
+    if tid == TID_I32() or tid == TID_U32() or tid == TID_F32() { return 4 }
+    if tid == TID_I64() or tid == TID_U64() or tid == TID_USIZE() or tid == TID_ISIZE() or tid == TID_F64() { return 8 }
+    return 0
+}
+
+fn vf_is_unsigned_tid(tid: i32) -> bool {
+    return tid == TID_U8() or tid == TID_U16() or tid == TID_U32() or tid == TID_U64() or tid == TID_USIZE() or tid == TID_BOOL()
+}
+
+fn vf_is_float_tid(tid: i32) -> bool {
+    return tid == TID_F32() or tid == TID_F64()
+}
+
+fn vf_is_int_tid(tid: i32) -> bool {
+    return tid >= TID_I8() and tid <= TID_ISIZE()
+}
+
+fn vf_vtid_name(vtid: i32) -> [u8] {
+    if vtid == TID_V4I64() { return "4xi64" }
+    if vtid == TID_V8I32() { return "8xi32" }
+    return "unknown"
+}
+
+fn vf_explain_ok(fn_name: [u8], hdr_id: i32, vf: i32, uf: i32, vtid: i32, n_alias: i32) {
+    out_str("vec @")
+    out_str(fn_name)
+    out_str(" bb")
+    out_i64(i64(hdr_id))
+    out_str(": vectorized (VF=")
+    out_i64(i64(vf))
+    out_str(", UF=")
+    out_i64(i64(uf))
+    out_str(", type=")
+    out_str(vf_vtid_name(vtid))
+    if n_alias > 0 {
+        out_str(", runtime_alias_checks=")
+        out_i64(i64(n_alias))
+    }
+    out_str(")
+")
+}
+
+fn vf_follow_br(m: let MirModule, fe: let MirFunc, rel_in: i32) -> i32 {
+    unsafe {
+        var rel = rel_in
+        var steps: i32 = 0
+        while steps < 4 and rel >= 0 and rel < fe.blocks_count {
+            var cur = m.blocks[usize(fe.blocks_start + rel)].insts_start
+            var live_cnt: i32 = 0
+            var only_br: i32 = -1
+            while cur >= 0 {
+                let ins = m.insts[usize(cur)]
+                cur = ins.pad
+                if ins.dead == 0 {
+                    live_cnt += 1
+                    if ins.op == MOP_BR() { only_br = ins.a - fe.blocks_start }
+                }
+            }
+            if live_cnt == 1 and only_br >= 0 {
+                rel = only_br
+                steps += 1
+            } else {
+                break
+            }
+        }
+        return rel
+    }
+}
+
+fn vf_redirect_term(m: inout MirModule, blk_abs: usize, old_abs: i32, new_abs: i32) {
+    unsafe {
+        var cur = m.blocks[blk_abs].insts_start
+        while cur >= 0 {
+            let idx = usize(cur)
+            let ins = m.insts[idx]
+            cur = ins.pad
+            if ins.dead == 0 {
+                if ins.op == MOP_BR() and ins.a == old_abs {
+                    m.insts[idx].a = new_abs
+                } else if ins.op == MOP_BR_COND() {
+                    if ins.b == old_abs { m.insts[idx].b = new_abs }
+                    if ins.c == old_abs { m.insts[idx].c = new_abs }
+                }
+            }
+        }
+    }
+}
+
+fn vf_emit_cast(m: inout MirModule, fn_i: i32, blk: i32, v: i32, src_ty: i32, dst_ty: i32) -> i32 {
+    if src_ty == dst_ty { return v }
+    let dst = mir_fresh_val(inout m, fn_i)
+    let _i = mir_emit(inout m, blk, MirInst {
+        op: MOP_CAST(), dst: dst, ty_id: dst_ty, a: v, b: 0, c: src_ty, dead: 0, pad: -1, sym: "", int_val: 0,
+    })
+    return dst
+}
+
+// Match selection-vector filter loops:
+//   for/while i in 0..limit {
+//       if col[i] <cmp> thresh {
+//           out[cnt] = cast(i)
+//           cnt += 1
+//       }
+//   }
+// Lowers to AVX2 vpcmpgtq/vpcmpgtd/vpcmpeq* + vmovmskpd/vmovmskps + tzcnt extraction loop
+// with hoisted bounds checks, non-overlap alias guard, and exact scalar tail fallback.
+pub fn mir_try_vectorize_filter_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, lidx: i32, explain: bool, done_hdrs: inout IntPool) -> bool {
+    unsafe {
+        let fe = m.funcs[fi]
+        let lp = li.loops[usize(lidx)]
+        let hdr_id = m.blocks[usize(fe.blocks_start + lp.header)].id
+        let nv = fe.next_val
+        if lp.body_count < 3 or lp.body_count > 6 or nv <= 0 or nv > 4096 { return false }
+
+        let iv_a = lp.iv_alloca
+        let latch_rel = lp.latch
+        if latch_rel == lp.header { return false }
+
+        var entry_rel: i32 = -1
+        if li.succ_a[usize(lp.header)] != lp.exit_blk { entry_rel = li.succ_a[usize(lp.header)] }
+        else { entry_rel = li.succ_b[usize(lp.header)] }
+        entry_rel = vf_follow_br(m, fe, entry_rel)
+        if entry_rel < 0 or entry_rel == latch_rel { return false }
+
+        let unv = usize(nv)
+        let def_i = mem_alloc(unv * 4) as *mut i32
+        let def_blk = mem_alloc(unv * 4) as *mut i32
+        let is_alloca = mem_alloc(unv)
+        let in_loop = mem_alloc(usize(fe.blocks_count))
+        var z: usize = 0
+        while z < unv { def_i[z] = -1; def_blk[z] = -1; is_alloca[z] = 0; z += 1 }
+        z = 0
+        while z < usize(fe.blocks_count) { in_loop[z] = 0; z += 1 }
+        var bi: i32 = 0
+        while bi < fe.blocks_count {
+            var cur = m.blocks[usize(fe.blocks_start + bi)].insts_start
+            while cur >= 0 {
+                let ins = m.insts[usize(cur)]
+                if ins.dead == 0 and ins.dst >= 0 and ins.dst < nv {
+                    def_i[usize(ins.dst)] = cur
+                    def_blk[usize(ins.dst)] = bi
+                    if ins.op == MOP_ALLOCA() { is_alloca[usize(ins.dst)] = 1 }
+                }
+                cur = ins.pad
+            }
+            bi += 1
+        }
+        var mi: i32 = 0
+        while mi < lp.body_count {
+            let mb = li.loop_blocks.ptr[usize(lp.body_start + mi)]
+            in_loop[usize(mb)] = 1
+            mi += 1
+        }
+        if iv_a < 0 or iv_a >= nv or def_i[usize(iv_a)] < 0 or m.insts[usize(def_i[usize(iv_a)])].a != 8 {
+            mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8); mem_free(is_alloca); mem_free(in_loop)
+            return false
+        }
+        let iv_ty = m.insts[usize(def_i[usize(iv_a)])].ty_id
+
+        // Verify latch only increments iv_a by +1 and branches back to header.
+        var latch_ok = true
+        var latch_iv_st = false
+        var cur = m.blocks[usize(fe.blocks_start + latch_rel)].insts_start
+        while cur >= 0 and latch_ok {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead != 0 { continue }
+            let op = ins.op
+            if op == MOP_CONST() or op == MOP_ADD() or op == MOP_BR() or op == MOP_COPY() {
+                // ok
+            } else if op == MOP_LOAD() and ins.a == iv_a {
+                // ok
+            } else if op == MOP_STORE() and ins.a == iv_a {
+                latch_iv_st = true
+            } else {
+                latch_ok = false
+            }
+        }
+        if not latch_ok or not latch_iv_st {
+            mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8); mem_free(is_alloca); mem_free(in_loop)
+            return false
+        }
+
+        // Identify single cond block (entry_rel) and single then block.
+        var cond_rel: i32 = -1
+        var then_rel: i32 = -1
+        var ok = true
+        mi = 0
+        while mi < lp.body_count and ok {
+            let mb = li.loop_blocks.ptr[usize(lp.body_start + mi)]
+            mi += 1
+            if mb == lp.header or mb == latch_rel { continue }
+            var has_store = false
+            var has_br_cond = false
+            var has_br = false
+            var live_c: i32 = 0
+            cur = m.blocks[usize(fe.blocks_start + mb)].insts_start
+            while cur >= 0 {
+                let ins = m.insts[usize(cur)]
+                cur = ins.pad
+                if ins.dead != 0 { continue }
+                live_c += 1
+                if ins.op == MOP_STORE() { has_store = true }
+                if ins.op == MOP_BR_COND() { has_br_cond = true }
+                if ins.op == MOP_BR() { has_br = true }
+            }
+            if live_c == 0 or (live_c == 1 and has_br) { continue }
+            if has_br_cond and not has_store {
+                if cond_rel >= 0 { ok = false } else { cond_rel = mb }
+            } else if has_store and not has_br_cond {
+                if then_rel >= 0 { ok = false } else { then_rel = mb }
+            } else {
+                ok = false
+            }
+        }
+        if not ok or cond_rel < 0 or then_rel < 0 or cond_rel != entry_rel {
+            mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8); mem_free(is_alloca); mem_free(in_loop)
+            return false
+        }
+
+        // Inspect cond_rel: col[iv] <cmp> thresh, br_cond -> (then_rel, latch_rel) or reversed.
+        var col_ptr_v: i32 = -1
+        var col_ptr_alloca: i32 = -1
+        var col_ty: i32 = -1
+        var col_esz: i32 = 0
+        var col_bc_len: i32 = -1
+        var col_bc_len_alloca: i32 = -1
+        var col_load_dst: i32 = -1
+        var cmp_op: i32 = -1
+        var cmp_ty: i32 = -1
+        var cmp_dst: i32 = -1
+        var thresh_v: i32 = -1
+        var thresh_alloca: i32 = -1
+        var thresh_is_const = false
+        var thresh_const_val: u64 = 0
+        var br_cond_v: i32 = -1
+        var br_t: i32 = -1
+        var br_f: i32 = -1
+
+        cur = m.blocks[usize(fe.blocks_start + cond_rel)].insts_start
+        while cur >= 0 and ok {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead != 0 { continue }
+            let op = ins.op
+            if op == MOP_CONST() or op == MOP_COPY() or op == MOP_MUL() or op == MOP_GEP() {
+                // validated at load / cmp
+            } else if op == MOP_BOUNDS_CHECK() {
+                if ins.c != 0 or col_bc_len >= 0 { ok = false; break }
+                // Must check iv < col_len
+                if ins.a >= 0 and def_i[usize(ins.a)] >= 0 and m.insts[usize(def_i[usize(ins.a)])].op == MOP_LOAD() and m.insts[usize(def_i[usize(ins.a)])].a == iv_a {
+                    col_bc_len = ins.b
+                    if ins.b >= 0 and def_i[usize(ins.b)] >= 0 and m.insts[usize(def_i[usize(ins.b)])].op == MOP_LOAD() and is_alloca[usize(m.insts[usize(def_i[usize(ins.b)])].a)] != 0 {
+                        col_bc_len_alloca = m.insts[usize(def_i[usize(ins.b)])].a
+                    }
+                } else { ok = false }
+            } else if op == MOP_LOAD() and ins.a >= 0 and ins.a < nv {
+                if ins.a == iv_a or is_alloca[usize(ins.a)] != 0 {
+                    // ok (iv, base ptr, len, or threshold alloca load)
+                } else if def_i[usize(ins.a)] >= 0 and m.insts[usize(def_i[usize(ins.a)])].op == MOP_GEP() {
+                    if col_load_dst >= 0 { ok = false; break }
+                    let g = m.insts[usize(def_i[usize(ins.a)])]
+                    let esz = vf_elem_size(ins.ty_id)
+                    if (esz != 4 and esz != 8) or not vf_is_int_tid(ins.ty_id) { ok = false; break }
+                    var idx_ok = false
+                    if g.b >= 0 and def_i[usize(g.b)] >= 0 {
+                        let gi = m.insts[usize(def_i[usize(g.b)])]
+                        if esz == 1 and gi.op == MOP_LOAD() and gi.a == iv_a { idx_ok = true }
+                        if gi.op == MOP_MUL() and gi.a >= 0 and gi.b >= 0 and def_i[usize(gi.a)] >= 0 and def_i[usize(gi.b)] >= 0 {
+                            let ga = m.insts[usize(def_i[usize(gi.a)])]
+                            let gb = m.insts[usize(def_i[usize(gi.b)])]
+                            if ga.op == MOP_LOAD() and ga.a == iv_a and gb.op == MOP_CONST() and i32(gb.int_val) == esz { idx_ok = true }
+                            if gb.op == MOP_LOAD() and gb.a == iv_a and ga.op == MOP_CONST() and i32(ga.int_val) == esz { idx_ok = true }
+                        }
+                    }
+                    if not idx_ok { ok = false; break }
+                    col_ty = ins.ty_id
+                    col_esz = esz
+                    col_load_dst = ins.dst
+                    col_ptr_v = g.a
+                    if g.a >= 0 and def_i[usize(g.a)] >= 0 and m.insts[usize(def_i[usize(g.a)])].op == MOP_LOAD() and is_alloca[usize(m.insts[usize(def_i[usize(g.a)])].a)] != 0 {
+                        col_ptr_alloca = m.insts[usize(def_i[usize(g.a)])].a
+                    }
+                } else { ok = false }
+            } else if op >= MOP_EQ() and op <= MOP_GE() and cmp_op < 0 {
+                var rhs: i32 = -1
+                if ins.a == col_load_dst {
+                    cmp_op = op
+                    rhs = ins.b
+                } else if ins.b == col_load_dst {
+                    cmp_op = mir_flip_cmp_op(op)
+                    rhs = ins.a
+                } else { ok = false; break }
+                cmp_ty = ins.c
+                if cmp_ty <= 0 { cmp_ty = col_ty }
+                if cmp_ty != col_ty and vf_elem_size(cmp_ty) != col_esz { ok = false; break }
+                if vf_is_float_tid(cmp_ty) { ok = false; break }
+                cmp_dst = ins.dst
+                thresh_v = rhs
+                if rhs >= 0 and def_i[usize(rhs)] >= 0 {
+                    let rins = m.insts[usize(def_i[usize(rhs)])]
+                    if rins.op == MOP_CONST() {
+                        thresh_is_const = true
+                        thresh_const_val = rins.int_val
+                    } else if rins.op == MOP_LOAD() and is_alloca[usize(rins.a)] != 0 and rins.a != iv_a {
+                        thresh_alloca = rins.a
+                    }
+                }
+            } else if op == MOP_CAST() and col_load_dst >= 0 and ins.a == col_load_dst and vf_elem_size(ins.ty_id) == col_esz {
+                col_load_dst = ins.dst
+            } else if op == MOP_BR_COND() {
+                br_cond_v = ins.a
+                br_t = vf_follow_br(m, fe, ins.b - fe.blocks_start)
+                br_f = vf_follow_br(m, fe, ins.c - fe.blocks_start)
+            } else {
+                ok = false
+            }
+        }
+        if ok and cmp_op >= 0 and br_cond_v == cmp_dst and col_load_dst >= 0 and col_ptr_v >= 0 {
+            if br_t == latch_rel and br_f == then_rel {
+                // Invert comparison so true always enters then_rel
+                if cmp_op == MOP_EQ() { cmp_op = MOP_NE() }
+                else if cmp_op == MOP_NE() { cmp_op = MOP_EQ() }
+                else if cmp_op == MOP_LT() { cmp_op = MOP_GE() }
+                else if cmp_op == MOP_LE() { cmp_op = MOP_GT() }
+                else if cmp_op == MOP_GT() { cmp_op = MOP_LE() }
+                else if cmp_op == MOP_GE() { cmp_op = MOP_LT() }
+            } else if not (br_t == then_rel and br_f == latch_rel) {
+                ok = false
+            }
+        } else {
+            ok = false
+        }
+
+        // Inspect then_rel: out[cnt] = cast(iv); cnt = cnt + 1; br latch_rel
+        var cnt_a: i32 = -1
+        var cnt_ty: i32 = -1
+        var out_ptr_v: i32 = -1
+        var out_ptr_alloca: i32 = -1
+        var out_ty: i32 = -1
+        var out_esz: i32 = 0
+        var out_bc_len: i32 = -1
+        var out_bc_len_alloca: i32 = -1
+        var saw_out_store = false
+        var saw_cnt_store = false
+        var then_br_t: i32 = -1
+
+        cur = m.blocks[usize(fe.blocks_start + then_rel)].insts_start
+        while cur >= 0 and ok {
+            let ins = m.insts[usize(cur)]
+            cur = ins.pad
+            if ins.dead != 0 { continue }
+            let op = ins.op
+            if op == MOP_CONST() or op == MOP_COPY() or op == MOP_MUL() or op == MOP_GEP() or op == MOP_ADD() or op == MOP_CAST() {
+                // validated at stores
+            } else if op == MOP_LOAD() and ins.a >= 0 and ins.a < nv and is_alloca[usize(ins.a)] != 0 {
+                // ok (iv, cnt, out_ptr, out_len)
+            } else if op == MOP_BOUNDS_CHECK() {
+                if ins.c != 0 or out_bc_len >= 0 { ok = false; break }
+                if ins.a >= 0 and def_i[usize(ins.a)] >= 0 and m.insts[usize(def_i[usize(ins.a)])].op == MOP_LOAD() and m.insts[usize(def_i[usize(ins.a)])].a != iv_a {
+                    let ca = m.insts[usize(def_i[usize(ins.a)])].a
+                    if cnt_a >= 0 and cnt_a != ca { ok = false; break }
+                    cnt_a = ca
+                    out_bc_len = ins.b
+                    if ins.b >= 0 and def_i[usize(ins.b)] >= 0 and m.insts[usize(def_i[usize(ins.b)])].op == MOP_LOAD() and is_alloca[usize(m.insts[usize(def_i[usize(ins.b)])].a)] != 0 {
+                        out_bc_len_alloca = m.insts[usize(def_i[usize(ins.b)])].a
+                    }
+                } else { ok = false }
+            } else if op == MOP_STORE() and ins.a >= 0 and ins.a < nv {
+                if is_alloca[usize(ins.a)] != 0 and ins.a != iv_a {
+                    if saw_cnt_store { ok = false; break }
+                    if cnt_a >= 0 and cnt_a != ins.a { ok = false; break }
+                    cnt_a = ins.a
+                    cnt_ty = ins.ty_id
+                    if ins.b >= 0 and def_i[usize(ins.b)] >= 0 {
+                        let ai = m.insts[usize(def_i[usize(ins.b)])]
+                        if ai.op == MOP_ADD() and ai.a >= 0 and ai.b >= 0 and def_i[usize(ai.a)] >= 0 and def_i[usize(ai.b)] >= 0 {
+                            let da = m.insts[usize(def_i[usize(ai.a)])]
+                            let db = m.insts[usize(def_i[usize(ai.b)])]
+                            let f1 = da.op == MOP_LOAD() and da.a == cnt_a and db.op == MOP_CONST() and db.int_val == 1
+                            let f2 = db.op == MOP_LOAD() and db.a == cnt_a and da.op == MOP_CONST() and da.int_val == 1
+                            if f1 or f2 { saw_cnt_store = true } else { ok = false }
+                        } else { ok = false }
+                    } else { ok = false }
+                } else if def_i[usize(ins.a)] >= 0 and m.insts[usize(def_i[usize(ins.a)])].op == MOP_GEP() {
+                    if saw_out_store { ok = false; break }
+                    let g = m.insts[usize(def_i[usize(ins.a)])]
+                    let esz = vf_elem_size(ins.ty_id)
+                    if (esz != 2 and esz != 4 and esz != 8) or not vf_is_int_tid(ins.ty_id) { ok = false; break }
+                    // Value stored must be iv (or cast of iv).
+                    var sv = ins.b
+                    var steps: i32 = 0
+                    while steps < 4 and sv >= 0 and def_i[usize(sv)] >= 0 and (m.insts[usize(def_i[usize(sv)])].op == MOP_CAST() or m.insts[usize(def_i[usize(sv)])].op == MOP_COPY()) {
+                        sv = m.insts[usize(def_i[usize(sv)])].a
+                        steps += 1
+                    }
+                    if sv < 0 or def_i[usize(sv)] < 0 or m.insts[usize(def_i[usize(sv)])].op != MOP_LOAD() or m.insts[usize(def_i[usize(sv)])].a != iv_a {
+                        ok = false; break
+                    }
+                    // Address must be out_ptr + cnt * out_esz.
+                    var c_ok = false
+                    var g_cnt_a: i32 = -1
+                    if g.b >= 0 and def_i[usize(g.b)] >= 0 {
+                        let gi = m.insts[usize(def_i[usize(g.b)])]
+                        if gi.op == MOP_MUL() and gi.a >= 0 and gi.b >= 0 and def_i[usize(gi.a)] >= 0 and def_i[usize(gi.b)] >= 0 {
+                            let ga = m.insts[usize(def_i[usize(gi.a)])]
+                            let gb = m.insts[usize(def_i[usize(gi.b)])]
+                            if ga.op == MOP_LOAD() and is_alloca[usize(ga.a)] != 0 and gb.op == MOP_CONST() and i32(gb.int_val) == esz {
+                                c_ok = true; g_cnt_a = ga.a
+                            } else if gb.op == MOP_LOAD() and is_alloca[usize(gb.a)] != 0 and ga.op == MOP_CONST() and i32(ga.int_val) == esz {
+                                c_ok = true; g_cnt_a = gb.a
+                            }
+                        }
+                    }
+                    if not c_ok or g_cnt_a == iv_a { ok = false; break }
+                    if cnt_a >= 0 and cnt_a != g_cnt_a { ok = false; break }
+                    cnt_a = g_cnt_a
+                    out_ty = ins.ty_id
+                    out_esz = esz
+                    out_ptr_v = g.a
+                    if g.a >= 0 and def_i[usize(g.a)] >= 0 and m.insts[usize(def_i[usize(g.a)])].op == MOP_LOAD() and is_alloca[usize(m.insts[usize(def_i[usize(g.a)])].a)] != 0 {
+                        out_ptr_alloca = m.insts[usize(def_i[usize(g.a)])].a
+                    }
+                    saw_out_store = true
+                } else {
+                    ok = false
+                }
+            } else if op == MOP_BR() {
+                then_br_t = vf_follow_br(m, fe, ins.a - fe.blocks_start)
+            } else {
+                ok = false
+            }
+        }
+        if not ok or not saw_out_store or not saw_cnt_store or then_br_t != latch_rel or cnt_a < 0 or out_ptr_v < 0 {
+            mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8); mem_free(is_alloca); mem_free(in_loop)
+            return false
+        }
+        if cnt_a == col_ptr_alloca or cnt_a == out_ptr_alloca or cnt_a == thresh_alloca or cnt_a == col_bc_len_alloca or cnt_a == out_bc_len_alloca {
+            mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8); mem_free(is_alloca); mem_free(in_loop)
+            return false
+        }
+
+        // Resolve limit value
+        var limit_alloca: i32 = -1
+        var limit_is_const = false
+        var limit_const_val: u64 = 0
+        let lim_v = lp.iv_limit_val
+        if lim_v >= 0 and lim_v < nv and def_i[usize(lim_v)] >= 0 {
+            let lins = m.insts[usize(def_i[usize(lim_v)])]
+            if lins.op == MOP_CONST() {
+                limit_is_const = true
+                limit_const_val = lins.int_val
+            } else if lins.op == MOP_LOAD() and lins.a >= 0 and lins.a < nv and is_alloca[usize(lins.a)] != 0 {
+                limit_alloca = lins.a
+            }
+        }
+
+        // Ensure non-alloca base/thresh/len values are defined strictly outside the loop.
+        if col_ptr_alloca < 0 and (col_ptr_v >= nv or (def_blk[usize(col_ptr_v)] >= 0 and in_loop[usize(def_blk[usize(col_ptr_v)])] != 0)) {
+            mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8); mem_free(is_alloca); mem_free(in_loop)
+            return false
+        }
+        if out_ptr_alloca < 0 and (out_ptr_v >= nv or (def_blk[usize(out_ptr_v)] >= 0 and in_loop[usize(def_blk[usize(out_ptr_v)])] != 0)) {
+            mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8); mem_free(is_alloca); mem_free(in_loop)
+            return false
+        }
+        if not thresh_is_const and thresh_alloca < 0 and (thresh_v < 0 or thresh_v >= nv or (def_blk[usize(thresh_v)] >= 0 and in_loop[usize(def_blk[usize(thresh_v)])] != 0)) {
+            mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8); mem_free(is_alloca); mem_free(in_loop)
+            return false
+        }
+        if col_bc_len >= 0 and col_bc_len_alloca < 0 and (col_bc_len >= nv or (def_blk[usize(col_bc_len)] >= 0 and in_loop[usize(def_blk[usize(col_bc_len)])] != 0)) {
+            mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8); mem_free(is_alloca); mem_free(in_loop)
+            return false
+        }
+        if out_bc_len >= 0 and out_bc_len_alloca < 0 and (out_bc_len >= nv or (def_blk[usize(out_bc_len)] >= 0 and in_loop[usize(def_blk[usize(out_bc_len)])] != 0)) {
+            mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8); mem_free(is_alloca); mem_free(in_loop)
+            return false
+        }
+        mem_free(def_i as *mut u8); mem_free(def_blk as *mut u8); mem_free(is_alloca); mem_free(in_loop)
+
+        var vtid = TID_V4I64()
+        var vf: i32 = 4
+        if col_esz == 4 {
+            vtid = TID_V8I32()
+            vf = 8
+        }
+        if explain {
+            vf_explain_ok(fe.name, hdr_id, vf, 1, vtid, 1)
+        }
+
+        // Determine AVX2 comparison sequence.
+        let is_u_ord = vf_is_unsigned_tid(cmp_ty) and cmp_op != MOP_EQ() and cmp_op != MOP_NE()
+        var base_cmp = cmp_op
+        var invert_mask = false
+        if cmp_op == MOP_NE() { base_cmp = MOP_EQ(); invert_mask = true }
+        else if cmp_op == MOP_LE() { base_cmp = MOP_GT(); invert_mask = true }
+        else if cmp_op == MOP_GE() { base_cmp = MOP_LT(); invert_mask = true }
+
+        // ---------- Emit AVX2 Bitmask Selection-Vector Loop ----------
+        mir_ensure_fn_at_tail(inout m, fi)
+        let fn_i = i32(fi)
+        let bs = m.funcs[fi].blocks_start
+        let entry_abs = usize(bs)
+        let pre_abs = usize(bs + lp.preheader)
+        let hdr_abs = bs + lp.header
+
+        let vec_guard = mir_add_block(inout m, fn_i)
+        let vec_guard2 = mir_add_block(inout m, fn_i)
+        let vec_guard_bc = mir_add_block(inout m, fn_i)
+        let vec_guard_bc2 = mir_add_block(inout m, fn_i)
+        let vec_guard_alias = mir_add_block(inout m, fn_i)
+        let vec_pre = mir_add_block(inout m, fn_i)
+        let vec_hdr = mir_add_block(inout m, fn_i)
+        let vec_body = mir_add_block(inout m, fn_i)
+        let ext_hdr = mir_add_block(inout m, fn_i)
+        let ext_body = mir_add_block(inout m, fn_i)
+        let ext_done = mir_add_block(inout m, fn_i)
+        let vec_exit = mir_add_block(inout m, fn_i)
+
+        intpool_push(inout done_hdrs, m.blocks[usize(vec_hdr)].id)
+        intpool_push(inout done_hdrs, m.blocks[usize(ext_hdr)].id)
+        vf_redirect_term(inout m, pre_abs, hdr_abs, vec_guard)
+
+        // Guard 1: iv < limit
+        let g_iv = mir_emit_load(inout m, fn_i, vec_guard, iv_a, iv_ty)
+        var g_lim = lim_v
+        if limit_is_const { g_lim = mir_emit_const(inout m, fn_i, vec_guard, iv_ty, limit_const_val) }
+        else if limit_alloca >= 0 { g_lim = mir_emit_load(inout m, fn_i, vec_guard, limit_alloca, iv_ty) }
+        let g_lt = mir_emit_bin(inout m, fn_i, vec_guard, MOP_LT(), TID_BOOL(), g_iv, g_lim)
+        m.insts[usize(m.blocks[usize(vec_guard)].preds_start)].c = iv_ty
+        mir_emit_br_cond(inout m, vec_guard, g_lt, vec_guard2, hdr_abs)
+
+        // Guard 2: (limit - iv) >= VF
+        let g_rem = mir_emit_bin(inout m, fn_i, vec_guard2, MOP_SUB(), iv_ty, g_lim, g_iv)
+        let g_min = mir_emit_const(inout m, fn_i, vec_guard2, iv_ty, u64(vf))
+        let g_enough = mir_emit_bin(inout m, fn_i, vec_guard2, MOP_GE(), TID_BOOL(), g_rem, g_min)
+        m.insts[usize(m.blocks[usize(vec_guard2)].preds_start)].c = iv_ty
+        mir_emit_br_cond(inout m, vec_guard2, g_enough, vec_guard_bc, hdr_abs)
+
+        // Guard 3: hoisted col bounds check (limit <= col_len)
+        if col_bc_len >= 0 {
+            var c_len = col_bc_len
+            if col_bc_len_alloca >= 0 { c_len = mir_emit_load(inout m, fn_i, vec_guard_bc, col_bc_len_alloca, TID_USIZE()) }
+            let g_lim_u = vf_emit_cast(inout m, fn_i, vec_guard_bc, g_lim, iv_ty, TID_USIZE())
+            let g_cok = mir_emit_bin(inout m, fn_i, vec_guard_bc, MOP_LE(), TID_BOOL(), g_lim_u, c_len)
+            m.insts[usize(m.blocks[usize(vec_guard_bc)].preds_start)].c = TID_USIZE()
+            mir_emit_br_cond(inout m, vec_guard_bc, g_cok, vec_guard_bc2, hdr_abs)
+        } else {
+            mir_emit_br(inout m, vec_guard_bc, vec_guard_bc2)
+        }
+
+        // Guard 4: hoisted out bounds check (cnt <= out_len && rem <= out_len - cnt)
+        let g_cnt = mir_emit_load(inout m, fn_i, vec_guard_bc2, cnt_a, cnt_ty)
+        if out_bc_len >= 0 {
+            var o_len = out_bc_len
+            if out_bc_len_alloca >= 0 { o_len = mir_emit_load(inout m, fn_i, vec_guard_bc2, out_bc_len_alloca, TID_USIZE()) }
+            let g_cnt_u = vf_emit_cast(inout m, fn_i, vec_guard_bc2, g_cnt, cnt_ty, TID_USIZE())
+            let g_rem_u = vf_emit_cast(inout m, fn_i, vec_guard_bc2, g_rem, iv_ty, TID_USIZE())
+            let g_b1 = mir_emit_bin(inout m, fn_i, vec_guard_bc2, MOP_LE(), TID_BOOL(), g_cnt_u, o_len)
+            m.insts[usize(m.blocks[usize(vec_guard_bc2)].preds_start)].c = TID_USIZE()
+            let g_bc2_mid = mir_add_block(inout m, fn_i)
+            mir_emit_br_cond(inout m, vec_guard_bc2, g_b1, g_bc2_mid, hdr_abs)
+            let g_o_rem = mir_emit_bin(inout m, fn_i, g_bc2_mid, MOP_SUB(), TID_USIZE(), o_len, g_cnt_u)
+            let g_b2 = mir_emit_bin(inout m, fn_i, g_bc2_mid, MOP_LE(), TID_BOOL(), g_rem_u, g_o_rem)
+            m.insts[usize(m.blocks[usize(g_bc2_mid)].preds_start)].c = TID_USIZE()
+            mir_emit_br_cond(inout m, g_bc2_mid, g_b2, vec_guard_alias, hdr_abs)
+        } else {
+            mir_emit_br(inout m, vec_guard_bc2, vec_guard_alias)
+        }
+
+        // Guard 5: runtime non-overlap check between col[iv..lim] and out[cnt..cnt+rem]
+        var col_base = col_ptr_v
+        if col_ptr_alloca >= 0 { col_base = mir_emit_load(inout m, fn_i, vec_guard_alias, col_ptr_alloca, TID_USIZE()) }
+        var out_base = out_ptr_v
+        if out_ptr_alloca >= 0 { out_base = mir_emit_load(inout m, fn_i, vec_guard_alias, out_ptr_alloca, TID_USIZE()) }
+        let g_col_esz = mir_emit_const(inout m, fn_i, vec_guard_alias, TID_USIZE(), u64(col_esz))
+        let g_out_esz = mir_emit_const(inout m, fn_i, vec_guard_alias, TID_USIZE(), u64(out_esz))
+        let g_iv_u = vf_emit_cast(inout m, fn_i, vec_guard_alias, g_iv, iv_ty, TID_USIZE())
+        let g_lim_ua = vf_emit_cast(inout m, fn_i, vec_guard_alias, g_lim, iv_ty, TID_USIZE())
+        let g_cnt_ua = vf_emit_cast(inout m, fn_i, vec_guard_alias, g_cnt, cnt_ty, TID_USIZE())
+        let g_rem_ua = vf_emit_cast(inout m, fn_i, vec_guard_alias, g_rem, iv_ty, TID_USIZE())
+        let c_s_off = mir_emit_bin(inout m, fn_i, vec_guard_alias, MOP_MUL(), TID_USIZE(), g_iv_u, g_col_esz)
+        let c_e_off = mir_emit_bin(inout m, fn_i, vec_guard_alias, MOP_MUL(), TID_USIZE(), g_lim_ua, g_col_esz)
+        let c_start = mir_emit_bin(inout m, fn_i, vec_guard_alias, MOP_ADD(), TID_USIZE(), col_base, c_s_off)
+        let c_end = mir_emit_bin(inout m, fn_i, vec_guard_alias, MOP_ADD(), TID_USIZE(), col_base, c_e_off)
+        let o_s_off = mir_emit_bin(inout m, fn_i, vec_guard_alias, MOP_MUL(), TID_USIZE(), g_cnt_ua, g_out_esz)
+        let o_cnt_end = mir_emit_bin(inout m, fn_i, vec_guard_alias, MOP_ADD(), TID_USIZE(), g_cnt_ua, g_rem_ua)
+        let o_e_off = mir_emit_bin(inout m, fn_i, vec_guard_alias, MOP_MUL(), TID_USIZE(), o_cnt_end, g_out_esz)
+        let o_start = mir_emit_bin(inout m, fn_i, vec_guard_alias, MOP_ADD(), TID_USIZE(), out_base, o_s_off)
+        let o_end = mir_emit_bin(inout m, fn_i, vec_guard_alias, MOP_ADD(), TID_USIZE(), out_base, o_e_off)
+        let no_ov1 = mir_emit_bin(inout m, fn_i, vec_guard_alias, MOP_LE(), TID_BOOL(), o_end, c_start)
+        m.insts[usize(m.blocks[usize(vec_guard_alias)].preds_start)].c = TID_USIZE()
+        let vec_guard_alias2 = mir_add_block(inout m, fn_i)
+        mir_emit_br_cond(inout m, vec_guard_alias, no_ov1, vec_pre, vec_guard_alias2)
+        let no_ov2 = mir_emit_bin(inout m, fn_i, vec_guard_alias2, MOP_LE(), TID_BOOL(), c_end, o_start)
+        m.insts[usize(m.blocks[usize(vec_guard_alias2)].preds_start)].c = TID_USIZE()
+        mir_emit_br_cond(inout m, vec_guard_alias2, no_ov2, vec_pre, hdr_abs)
+
+        // vec_pre: compute vec_lim, splat threshold (and sign/ones masks)
+        let c_mask_lim = mir_emit_const(inout m, fn_i, vec_pre, iv_ty, u64(-vf))
+        let v_cnt = mir_emit_bin(inout m, fn_i, vec_pre, MOP_AND(), iv_ty, g_rem, c_mask_lim)
+        let v_lim = mir_emit_bin(inout m, fn_i, vec_pre, MOP_ADD(), iv_ty, g_iv, v_cnt)
+
+        var sign_bits: u64 = 0x8000000000000000
+        if col_esz == 4 { sign_bits = 0x80000000 }
+        var v_sign: i32 = -1
+        if is_u_ord {
+            v_sign = mir_fresh_val(inout m, fn_i)
+            let _vs = mir_emit(inout m, vec_pre, MirInst {
+                op: MOP_VSPLAT(), dst: v_sign, ty_id: vtid, a: -1, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: sign_bits,
+            })
+        }
+        var v_thresh: i32 = -1
+        if thresh_is_const {
+            var tv = thresh_const_val
+            if is_u_ord { tv = tv ^ sign_bits }
+            v_thresh = mir_fresh_val(inout m, fn_i)
+            let _vt = mir_emit(inout m, vec_pre, MirInst {
+                op: MOP_VSPLAT(), dst: v_thresh, ty_id: vtid, a: -1, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: tv,
+            })
+        } else {
+            var tv_s = thresh_v
+            if thresh_alloca >= 0 { tv_s = mir_emit_load(inout m, fn_i, vec_pre, thresh_alloca, cmp_ty) }
+            if is_u_ord {
+                let s_const = mir_emit_const(inout m, fn_i, vec_pre, cmp_ty, sign_bits)
+                tv_s = mir_emit_bin(inout m, fn_i, vec_pre, MOP_XOR(), cmp_ty, tv_s, s_const)
+            }
+            v_thresh = mir_fresh_val(inout m, fn_i)
+            let _vt = mir_emit(inout m, vec_pre, MirInst {
+                op: MOP_VSPLAT(), dst: v_thresh, ty_id: vtid, a: tv_s, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+            })
+        }
+        var v_ones: i32 = -1
+        if invert_mask {
+            v_ones = mir_fresh_val(inout m, fn_i)
+            let _vo = mir_emit(inout m, vec_pre, MirInst {
+                op: MOP_VSPLAT(), dst: v_ones, ty_id: vtid, a: -1, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: u64(-1),
+            })
+        }
+        let m_slot = mir_emit_alloca(inout m, fn_i, i32(entry_abs), TID_U64(), 8, 8)
+        mir_emit_br(inout m, vec_pre, vec_hdr)
+
+        // vec_hdr: iv < v_lim ? vec_body : vec_exit
+        let vh_iv = mir_emit_load(inout m, fn_i, vec_hdr, iv_a, iv_ty)
+        let vh_lt = mir_emit_bin(inout m, fn_i, vec_hdr, MOP_LT(), TID_BOOL(), vh_iv, v_lim)
+        m.insts[usize(m.blocks[usize(vec_hdr)].preds_start)].c = iv_ty
+        mir_emit_br_cond(inout m, vec_hdr, vh_lt, vec_body, vec_exit)
+
+        // vec_body: load 256-bit vector, compare, vmovmskpd/vmovmskps
+        let vb_iv_u = vf_emit_cast(inout m, fn_i, vec_body, vh_iv, iv_ty, TID_USIZE())
+        let vb_col_esz = mir_emit_const(inout m, fn_i, vec_body, TID_USIZE(), u64(col_esz))
+        let vb_off = mir_emit_bin(inout m, fn_i, vec_body, MOP_MUL(), TID_USIZE(), vb_iv_u, vb_col_esz)
+        let vb_ptr = mir_emit_bin(inout m, fn_i, vec_body, MOP_GEP(), TID_USIZE(), col_base, vb_off)
+        var v_ld = mir_fresh_val(inout m, fn_i)
+        let _vl = mir_emit(inout m, vec_body, MirInst {
+            op: MOP_VLOAD(), dst: v_ld, ty_id: vtid, a: vb_ptr, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+        })
+        if is_u_ord {
+            let v_x = mir_fresh_val(inout m, fn_i)
+            let _vx = mir_emit(inout m, vec_body, MirInst {
+                op: MOP_VBIN(), dst: v_x, ty_id: vtid, a: v_ld, b: v_sign, c: MOP_XOR(), dead: 0, pad: -1, sym: "", int_val: 0,
+            })
+            v_ld = v_x
+        }
+        var v_cmp = mir_fresh_val(inout m, fn_i)
+        let _vc = mir_emit(inout m, vec_body, MirInst {
+            op: MOP_VBIN(), dst: v_cmp, ty_id: vtid, a: v_ld, b: v_thresh, c: base_cmp, dead: 0, pad: -1, sym: "", int_val: 0,
+        })
+        if invert_mask {
+            let v_inv = mir_fresh_val(inout m, fn_i)
+            let _vi = mir_emit(inout m, vec_body, MirInst {
+                op: MOP_VBIN(), dst: v_inv, ty_id: vtid, a: v_cmp, b: v_ones, c: MOP_XOR(), dead: 0, pad: -1, sym: "", int_val: 0,
+            })
+            v_cmp = v_inv
+        }
+        let m_val = mir_fresh_val(inout m, fn_i)
+        let _vm = mir_emit(inout m, vec_body, MirInst {
+            op: MOP_VREDUCE(), dst: m_val, ty_id: TID_U64(), a: v_cmp, b: vtid, c: VOP_MOVMASK(), dead: 0, pad: -1, sym: "", int_val: 0,
+        })
+        mir_emit_store(inout m, vec_body, m_slot, m_val, TID_U64())
+        mir_emit_br(inout m, vec_body, ext_hdr)
+
+        // ext_hdr: while m != 0
+        let eh_m = mir_emit_load(inout m, fn_i, ext_hdr, m_slot, TID_U64())
+        let c_z64 = mir_emit_const(inout m, fn_i, ext_hdr, TID_U64(), 0)
+        let eh_nz = mir_emit_bin(inout m, fn_i, ext_hdr, MOP_NE(), TID_BOOL(), eh_m, c_z64)
+        m.insts[usize(m.blocks[usize(ext_hdr)].preds_start)].c = TID_U64()
+        mir_emit_br_cond(inout m, ext_hdr, eh_nz, ext_body, ext_done)
+
+        // ext_body: lane = tzcnt(m); out[cnt] = cast(iv + lane); cnt += 1; m = m & (m - 1)
+        let eb_m = mir_emit_load(inout m, fn_i, ext_body, m_slot, TID_U64())
+        let eb_lane = mir_fresh_val(inout m, fn_i)
+        let _tz = mir_emit(inout m, ext_body, MirInst {
+            op: MOP_TZCNT(), dst: eb_lane, ty_id: TID_U64(), a: eb_m, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+        })
+        let eb_iv = mir_emit_load(inout m, fn_i, ext_body, iv_a, iv_ty)
+        let eb_lane_iv = vf_emit_cast(inout m, fn_i, ext_body, eb_lane, TID_U64(), iv_ty)
+        let eb_idx = mir_emit_bin(inout m, fn_i, ext_body, MOP_ADD(), iv_ty, eb_iv, eb_lane_iv)
+        let eb_out_v = vf_emit_cast(inout m, fn_i, ext_body, eb_idx, iv_ty, out_ty)
+        let eb_cnt = mir_emit_load(inout m, fn_i, ext_body, cnt_a, cnt_ty)
+        let eb_cnt_u = vf_emit_cast(inout m, fn_i, ext_body, eb_cnt, cnt_ty, TID_USIZE())
+        let eb_out_esz = mir_emit_const(inout m, fn_i, ext_body, TID_USIZE(), u64(out_esz))
+        let eb_out_off = mir_emit_bin(inout m, fn_i, ext_body, MOP_MUL(), TID_USIZE(), eb_cnt_u, eb_out_esz)
+        let eb_out_ptr = mir_emit_bin(inout m, fn_i, ext_body, MOP_GEP(), TID_USIZE(), out_base, eb_out_off)
+        mir_emit_store(inout m, ext_body, eb_out_ptr, eb_out_v, out_ty)
+        let c_1_cnt = mir_emit_const(inout m, fn_i, ext_body, cnt_ty, 1)
+        let eb_ncnt = mir_emit_bin(inout m, fn_i, ext_body, MOP_ADD(), cnt_ty, eb_cnt, c_1_cnt)
+        mir_emit_store(inout m, ext_body, cnt_a, eb_ncnt, cnt_ty)
+        let c_1_u64 = mir_emit_const(inout m, fn_i, ext_body, TID_U64(), 1)
+        let eb_m1 = mir_emit_bin(inout m, fn_i, ext_body, MOP_SUB(), TID_U64(), eb_m, c_1_u64)
+        let eb_nm = mir_emit_bin(inout m, fn_i, ext_body, MOP_AND(), TID_U64(), eb_m, eb_m1)
+        mir_emit_store(inout m, ext_body, m_slot, eb_nm, TID_U64())
+        mir_emit_br(inout m, ext_body, ext_hdr)
+
+        // ext_done: iv += VF; br vec_hdr
+        let ed_iv = mir_emit_load(inout m, fn_i, ext_done, iv_a, iv_ty)
+        let c_vf = mir_emit_const(inout m, fn_i, ext_done, iv_ty, u64(vf))
+        let ed_niv = mir_emit_bin(inout m, fn_i, ext_done, MOP_ADD(), iv_ty, ed_iv, c_vf)
+        mir_emit_store(inout m, ext_done, iv_a, ed_niv, iv_ty)
+        mir_emit_br(inout m, ext_done, vec_hdr)
+
+        // vec_exit: vzeroupper -> scalar tail
+        let _vz = mir_emit(inout m, vec_exit, MirInst {
+            op: MOP_VZEROUPPER(), dst: -1, ty_id: TID_VOID(), a: 0, b: 0, c: 0, dead: 0, pad: -1, sym: "", int_val: 0,
+        })
+        mir_emit_br(inout m, vec_exit, hdr_abs)
+        m.folded_count += 1
+        return true
+    }
+}
+

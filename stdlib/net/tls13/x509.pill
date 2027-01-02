@@ -1,0 +1,138 @@
+// stdlib/net/tls13/x509.pill — Pure-Pill DER self-signed X.509v3 Ed25519 certificate generator
+// Emits a valid RFC 5280 / RFC 8410 DER certificate for CN=localhost with SAN DNS:localhost & IP:127.0.0.1.
+
+import std.crypto.ed25519 { ed25519_public_key, ed25519_sign }
+
+fn der_write_len(dst: *mut u8, pos: usize, n: usize) -> usize {
+    unsafe {
+        if n < 128 {
+            dst[pos] = u8(n)
+            return pos + 1
+        }
+        if n < 256 {
+            dst[pos] = 0x81
+            dst[pos + 1] = u8(n)
+            return pos + 2
+        }
+        dst[pos] = 0x82
+        dst[pos + 1] = u8((n >> 8) & 0xFF)
+        dst[pos + 2] = u8(n & 0xFF)
+        return pos + 3
+    }
+}
+
+fn der_wrap_tlv(tag: u8, body: *u8, body_len: usize, dst: *mut u8, pos: usize) -> usize {
+    unsafe {
+        dst[pos] = tag
+        var p = der_write_len(dst, pos + 1, body_len)
+        var i: usize = 0
+        while i < body_len {
+            dst[p + i] = body[i]
+            i += 1
+        }
+        return p + body_len
+    }
+}
+
+fn der_append_bytes(dst: *mut u8, pos: usize, src: *u8, n: usize) -> usize {
+    unsafe {
+        var i: usize = 0
+        while i < n {
+            dst[pos + i] = src[i]
+            i += 1
+        }
+        return pos + n
+    }
+}
+
+// Writes a DER-encoded self-signed X.509v3 certificate signed with Ed25519 `seed32` into `out_der`.
+// Returns DER byte length (0 if `out_cap` < 512).
+pub fn tls13_build_self_signed_ed25519_cert(seed32: *u8, out_der: *mut u8, out_cap: usize) -> usize {
+    if out_cap < 512 { return 0 }
+    var pub32: [u8; 32] = [0; 32]
+    ed25519_public_key(seed32, (&pub32[0]) as *mut u8)
+
+    // Pre-encoded RFC 5280 / RFC 8410 DER fragments
+    // version [0] EXPLICIT INTEGER v3 (2)
+    var ver: [u8; 5] = [0xA0, 0x03, 0x02, 0x01, 0x02]
+    // serialNumber INTEGER 0x50494C4C31333031 (positive, MSB=0)
+    var serial: [u8; 10] = [0x02, 0x08, 0x50, 0x49, 0x4C, 0x4C, 0x31, 0x33, 0x30, 0x31]
+    // AlgorithmIdentifier: Ed25519 (OID 1.3.101.112, no NULL params per RFC 8410)
+    var alg_id: [u8; 7] = [0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70]
+    // Name: CN=localhost
+    var dn_localhost: [u8; 22] = [
+        0x30, 0x14, 0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03,
+        0x0C, 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't',
+    ]
+    // Validity: 2025-01-01T00:00:00Z .. 2035-01-01T00:00:00Z
+    var validity: [u8; 32] = [
+        0x30, 0x1E,
+        0x17, 0x0D, b'2', b'5', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0', b'Z',
+        0x17, 0x0D, b'3', b'5', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0', b'Z',
+    ]
+    // SubjectPublicKeyInfo header for Ed25519 (44 bytes total when followed by pub32)
+    var spki_hdr: [u8; 12] = [
+        0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ]
+    // Extensions [3] EXPLICIT SEQUENCE:
+    //   1. basicConstraints (2.5.29.19), critical, CA:TRUE -> 30 0F 06 03 55 1D 13 01 01 FF 04 05 30 03 01 01 FF
+    //   2. subjectAltName (2.5.29.17): DNS:localhost + IP:127.0.0.1
+    //      SAN value = 30 11 82 09 "localhost" 87 04 7F 00 00 01 (19 bytes)
+    //      ext = 30 1C 06 03 55 1D 11 04 15 30 13 82 09 "localhost" 87 04 7F 00 00 01
+    //      Wait: count exact lengths!
+    //        82 09 (2) + localhost (9) = 11
+    //        87 04 (2) + 7F 00 00 01 (4) = 6
+    //        SAN seq body = 17 (0x11), total SAN seq = 19 (0x13)
+    //        OCTET STRING = 04 13 + 19 = 21 (0x15)
+    //        OID = 06 03 55 1D 11 (5)
+    //        ext body = 5 + 21 = 26 (0x1A), total ext = 28 (0x1C)
+    //      Extensions SEQ body = 17 (basicConstraints) + 28 (SAN) = 45 (0x2D), total = 47 (0x2F)
+    //      [3] EXPLICIT = A3 2F + 47 = 49 bytes
+    var exts: [u8; 49] = [
+        0xA3, 0x2F,
+        0x30, 0x2D,
+        // basicConstraints critical CA:TRUE
+        0x30, 0x0F, 0x06, 0x03, 0x55, 0x1D, 0x13, 0x01, 0x01, 0xFF, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xFF,
+        // subjectAltName: DNS:localhost, IP:127.0.0.1
+        0x30, 0x1C, 0x06, 0x03, 0x55, 0x1D, 0x11, 0x04, 0x13,
+        0x30, 0x11,
+        0x82, 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't',
+        0x87, 0x04, 127, 0, 0, 1,
+    ]
+    // Fix OCTET STRING length byte (21 = 0x15, wait above was 0x13? Wait: 0x04 0x13 + 19 bytes = 21 bytes; yes 0x13 = 19 is the body length of OCTET STRING!)
+    // Verify ext body: 5 (OID) + 2 (04 13) + 19 (SAN seq) = 26 (0x1A)! Let's check byte 21: 0x30 0x1A!
+    exts[22] = 0x1A // ext SEQUENCE body len = 26
+    exts[3] = 0x2D  // Extensions SEQ body len = 17 + 28 = 45 (0x2D)
+    // Wait: count basicConstraints bytes! 30 0F (2) + 06 03 55 1D 13 (5) + 01 01 FF (3) + 04 05 (2) + 30 03 01 01 FF (5) = 17 bytes total, body = 15 (0x0F). Correct!
+    // Count SAN ext bytes: 30 1A (2) + 06 03 55 1D 11 (5) + 04 13 (2) + 30 11 (2) + 82 09 localhost (11) + 87 04 127.0.0.1 (6) = 28 bytes total, body = 26 (0x1A). Correct!
+
+    var tbs_body: [u8; 256] = [0; 256]
+    var p: usize = 0
+    p = der_append_bytes((&tbs_body[0]) as *mut u8, p, (&ver[0]) as *u8, 5)
+    p = der_append_bytes((&tbs_body[0]) as *mut u8, p, (&serial[0]) as *u8, 10)
+    p = der_append_bytes((&tbs_body[0]) as *mut u8, p, (&alg_id[0]) as *u8, 7)
+    p = der_append_bytes((&tbs_body[0]) as *mut u8, p, (&dn_localhost[0]) as *u8, 22)
+    p = der_append_bytes((&tbs_body[0]) as *mut u8, p, (&validity[0]) as *u8, 32)
+    p = der_append_bytes((&tbs_body[0]) as *mut u8, p, (&dn_localhost[0]) as *u8, 22)
+    p = der_append_bytes((&tbs_body[0]) as *mut u8, p, (&spki_hdr[0]) as *u8, 12)
+    p = der_append_bytes((&tbs_body[0]) as *mut u8, p, (&pub32[0]) as *u8, 32)
+    p = der_append_bytes((&tbs_body[0]) as *mut u8, p, (&exts[0]) as *u8, 49)
+
+    var tbs_der: [u8; 264] = [0; 264]
+    let tbs_len = der_wrap_tlv(0x30, (&tbs_body[0]) as *u8, p, (&tbs_der[0]) as *mut u8, 0)
+
+    var sig64: [u8; 64] = [0; 64]
+    ed25519_sign(seed32, unsafe { make_slice((&tbs_der[0]) as *u8, tbs_len) }, (&sig64[0]) as *mut u8)
+
+    var cert_body: [u8; 384] = [0; 384]
+    var cp: usize = 0
+    cp = der_append_bytes((&cert_body[0]) as *mut u8, cp, (&tbs_der[0]) as *u8, tbs_len)
+    cp = der_append_bytes((&cert_body[0]) as *mut u8, cp, (&alg_id[0]) as *u8, 7)
+    unsafe {
+        cert_body[cp] = 0x03 // BIT STRING
+        cert_body[cp + 1] = 65 // 0x00 unused-bits + 64-byte Ed25519 sig
+        cert_body[cp + 2] = 0x00
+    }
+    cp = der_append_bytes((&cert_body[0]) as *mut u8, cp + 3, (&sig64[0]) as *u8, 64)
+    return der_wrap_tlv(0x30, (&cert_body[0]) as *u8, cp, out_der, 0)
+}

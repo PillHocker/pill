@@ -1,0 +1,237 @@
+// stdlib/io/block.pill — Canonical BlockDevice algebraic effect & DirectFileDevice handler
+// Zero global state; safe across threads; lexical `ply` calls devirtualize to direct calls.
+
+import std.core.alloc { * }
+import std.core.fs { * }
+
+pub const PAGE_SIZE: u64 = 4096
+const DIRECT_FILE_MAGIC: u64 = 0x50494C4C44495231
+const MAX_PAGE_ID: u64 = 0x0007FFFFFFFFFFFF // (0x7FFFFFFFFFFFFFFE / 4096) - 1
+
+@align(4096)
+pub struct PageBuf {
+    pub data: [u8; 4096],
+}
+
+pub pea fn page_buf_zero() -> PageBuf {
+    return PageBuf { data: [0; 4096] }
+}
+
+pub pea fn page_buf_clear(p: inout PageBuf) {
+    // SAFETY: `PageBuf.data` is 4096 bytes = 512 u64 words.
+    unsafe {
+        let qp = (&p.data[0]) as *mut u64
+        var i: usize = 0
+        while i < 512 {
+            qp[i] = 0
+            i += 1
+        }
+    }
+}
+
+pub enum IoError {
+    Ok,
+    Eof,
+    ShortRead,
+    ShortWrite,
+    Corrupt,
+    Perm,
+    NoSpace,
+    Unknown,
+}
+
+pub pea fn io_is_ok(e: IoError) -> bool {
+    return e == IoError.Ok
+}
+
+pub effect BlockDevice {
+    fn read_page(dev: u64, page_id: u64, dst: inout PageBuf) -> IoError
+    fn write_page(dev: u64, page_id: u64, src: let PageBuf) -> IoError
+    fn sync(dev: u64) -> IoError
+    fn num_pages(dev: u64) -> u64
+    fn truncate_pages(dev: u64, count: u64) -> IoError
+}
+
+fn map_os_err(rc: i64) -> IoError {
+    if rc >= 0 { return IoError.Ok }
+    // Linux EACCES (-13) / Win32 ERROR_ACCESS_DENIED (-5), Linux EPERM (-1)
+    if rc == -13 or rc == -5 or rc == -1 { return IoError.Perm }
+    // Linux ENOSPC (-28) / Win32 ERROR_DISK_FULL (-112)
+    if rc == -28 or rc == -112 { return IoError.NoSpace }
+    return IoError.Unknown
+}
+
+struct DirectFileInner {
+    magic: u64,
+    file: File,
+}
+
+pub struct DirectFileDevice {
+    priv inner: *mut DirectFileInner,
+}
+
+pub fn direct_file_open(path: [u8], flags: u32) -> DirectFileDevice {
+    let f = file_open(path, flags)
+    if not f.valid {
+        return DirectFileDevice { inner: unsafe { 0 as *mut DirectFileInner } }
+    }
+    let sz = @size_of(DirectFileInner)
+    // SAFETY: allocates heap-pinned `DirectFileInner` so `handle()` remains valid for `ply` dispatch.
+    unsafe {
+        let p = pill_alloc_zeroed(usize(sz), 8) as *mut DirectFileInner
+        if (p as usize) == 0 {
+            var tmp = f
+            let _c = file_close(inout tmp)
+            return DirectFileDevice { inner: 0 as *mut DirectFileInner }
+        }
+        p[0] = DirectFileInner { magic: DIRECT_FILE_MAGIC, file: f }
+        return DirectFileDevice { inner: p }
+    }
+}
+
+pub fn direct_file_close(d: inout DirectFileDevice) -> IoError {
+    if (d.inner as usize) == 0 {
+        return IoError.Ok
+    }
+    let sz = @size_of(DirectFileInner)
+    var rc: i64 = 0
+    unsafe {
+        let p = d.inner
+        if p[0].magic == DIRECT_FILE_MAGIC {
+            p[0].magic = 0
+            var f = p[0].file
+            rc = file_close(inout f)
+            p[0].file = f
+        }
+        pill_alloc_free(p as *mut u8, usize(sz), 8)
+        d.inner = 0 as *mut DirectFileInner
+    }
+    return map_os_err(rc)
+}
+
+impl DirectFileDevice {
+    pub fn is_valid(self) -> bool {
+        if (self.inner as usize) == 0 { return false }
+        unsafe { return self.inner[0].magic == DIRECT_FILE_MAGIC and self.inner[0].file.valid }
+    }
+
+    pub fn handle(self) -> u64 {
+        return u64(self.inner as usize)
+    }
+
+    pub fn read_page(self, page_id: u64, dst: inout PageBuf) -> IoError {
+        return direct_read_page(self.handle(), page_id, inout dst)
+    }
+
+    pub fn write_page(self, page_id: u64, src: let PageBuf) -> IoError {
+        return direct_write_page(self.handle(), page_id, src)
+    }
+
+    pub fn sync(self) -> IoError {
+        return direct_sync(self.handle())
+    }
+
+    pub fn num_pages(self) -> u64 {
+        return direct_num_pages(self.handle())
+    }
+
+    pub fn truncate_pages(self, count: u64) -> IoError {
+        return direct_truncate_pages(self.handle(), count)
+    }
+
+    pub fn allocate_pages(self, count: u64) -> IoError {
+        if not self.is_valid() { return IoError.Unknown }
+        if count > MAX_PAGE_ID { return IoError.NoSpace }
+        unsafe {
+            let rc = file_allocate(self.inner[0].file, count * PAGE_SIZE)
+            return map_os_err(rc)
+        }
+    }
+
+    pub fn lock_exclusive(self) -> IoError {
+        if not self.is_valid() { return IoError.Unknown }
+        unsafe { return map_os_err(file_lock_exclusive(self.inner[0].file)) }
+    }
+
+    pub fn unlock(self) -> IoError {
+        if not self.is_valid() { return IoError.Unknown }
+        unsafe { return map_os_err(file_unlock(self.inner[0].file)) }
+    }
+}
+
+impl Drop for DirectFileDevice {
+    fn drop(sink self) {
+        if (self.inner as usize) == 0 { return }
+        let sz = @size_of(DirectFileInner)
+        // SAFETY: zeroes magic, closes OS descriptor, and frees heap state once via `sink`.
+        unsafe {
+            let p = self.inner
+            if p[0].magic == DIRECT_FILE_MAGIC {
+                p[0].magic = 0
+                var f = p[0].file
+                let _c = file_close(inout f)
+                p[0].file = f
+            }
+            pill_alloc_free(p as *mut u8, usize(sz), 8)
+        }
+    }
+}
+
+pub fn direct_read_page(dev: u64, page_id: u64, dst: inout PageBuf) -> IoError {
+    if dev == 0 { return IoError.Unknown }
+    if page_id > MAX_PAGE_ID { return IoError.Eof }
+    unsafe {
+        let p = dev as *mut DirectFileInner
+        if p[0].magic != DIRECT_FILE_MAGIC or not p[0].file.valid { return IoError.Unknown }
+        let off = page_id * PAGE_SIZE
+        let n = file_pread(p[0].file, &dst.data[0], PAGE_SIZE, off)
+        if n == 0 { return IoError.Eof }
+        if n < 0 { return map_os_err(n) }
+        if u64(n) < PAGE_SIZE { return IoError.ShortRead }
+        return IoError.Ok
+    }
+}
+
+pub fn direct_write_page(dev: u64, page_id: u64, src: let PageBuf) -> IoError {
+    if dev == 0 { return IoError.Unknown }
+    if page_id > MAX_PAGE_ID { return IoError.NoSpace }
+    unsafe {
+        let p = dev as *mut DirectFileInner
+        if p[0].magic != DIRECT_FILE_MAGIC or not p[0].file.valid { return IoError.Unknown }
+        let off = page_id * PAGE_SIZE
+        let n = file_pwrite(p[0].file, (&src.data[0]) as *u8, PAGE_SIZE, off)
+        if n < 0 { return map_os_err(n) }
+        if u64(n) < PAGE_SIZE { return IoError.ShortWrite }
+        return IoError.Ok
+    }
+}
+
+pub fn direct_sync(dev: u64) -> IoError {
+    if dev == 0 { return IoError.Unknown }
+    unsafe {
+        let p = dev as *mut DirectFileInner
+        if p[0].magic != DIRECT_FILE_MAGIC or not p[0].file.valid { return IoError.Unknown }
+        return map_os_err(file_sync_data(p[0].file))
+    }
+}
+
+pub fn direct_num_pages(dev: u64) -> u64 {
+    if dev == 0 { return 0 }
+    unsafe {
+        let p = dev as *mut DirectFileInner
+        if p[0].magic != DIRECT_FILE_MAGIC or not p[0].file.valid { return 0 }
+        let sz = file_size(p[0].file)
+        if sz <= 0 { return 0 }
+        return u64(sz) / PAGE_SIZE
+    }
+}
+
+pub fn direct_truncate_pages(dev: u64, count: u64) -> IoError {
+    if dev == 0 { return IoError.Unknown }
+    if count > MAX_PAGE_ID { return IoError.NoSpace }
+    unsafe {
+        let p = dev as *mut DirectFileInner
+        if p[0].magic != DIRECT_FILE_MAGIC or not p[0].file.valid { return IoError.Unknown }
+        return map_os_err(file_truncate(p[0].file, count * PAGE_SIZE))
+    }
+}

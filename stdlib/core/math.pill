@@ -81,16 +81,28 @@ pub fn next_pow2_usize(x: usize) -> usize {
     return p
 }
 
-pub fn popcnt(x: u64) -> u64 {
+pub pea fn popcnt(x: u64) -> u64 {
     return popcnt_u64(x)
 }
 
-pub fn lzcnt(x: u64) -> u64 {
+pub pea fn lzcnt(x: u64) -> u64 {
     return lzcnt_u64(x)
 }
 
-pub fn tzcnt(x: u64) -> u64 {
+pub pea fn tzcnt(x: u64) -> u64 {
     return tzcnt_u64(x)
+}
+
+pub pea fn bswap32(x: u32) -> u32 {
+    return bswap_u32(x)
+}
+
+pub pea fn bswap64(x: u64) -> u64 {
+    return bswap_u64(x)
+}
+
+pub pea fn prefetch_t0(ptr: *u8) {
+    prefetch_read(ptr)
 }
 
 pub fn sqrt(x: f64) -> f64 {

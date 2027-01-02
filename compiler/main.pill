@@ -468,14 +468,14 @@ fn main() -> i32 {
                 mir_lower_program(inout mod, env, ar)
                 mir_synthesize_autodiff(inout mod, env, ar)
                 mir_optimize(inout mod)
+                if not mir_verify_refinements(inout mod, env, ar, entry, inout diag) {
+                    return 1
+                }
                 let verrs = mir_verify(inout mod)
                 if verrs > 0 {
                     return 1
                 }
                 var ok = false
-                if not mir_verify_refinements(mod, env, ar, entry, inout diag) {
-                    return 1
-                }
                 if target_arch == 1 {
                     ok = backend_compile_mir_arm64(mod, env, out_path, false, inout diag)
                 } else if target_arch == 2 {
@@ -516,6 +516,9 @@ fn main() -> i32 {
             mir_lower_program(inout mod, env, ar)
             mir_synthesize_autodiff(inout mod, env, ar)
             mir_optimize(inout mod)
+            if not mir_verify_refinements(inout mod, env, ar, entry, inout diag) {
+                return 1
+            }
             let verrs = mir_verify(inout mod)
             if verrs > 0 {
                 return 1
@@ -596,6 +599,12 @@ fn main() -> i32 {
             mem_free(test_fns.ptr as *mut u8)
 
             mir_optimize(inout mod)
+            if not mir_verify_refinements(inout mod, env, ar, entry, inout diag) {
+                err_str("FAIL ")
+                err_str(entry)
+                err_str(" (verify error)\n")
+                return 1
+            }
             let verrs = mir_verify(inout mod)
             var ok = false
             if verrs == 0 {
@@ -634,6 +643,7 @@ fn main() -> i32 {
             mir_lower_program(inout mod, env, ar)
             mir_synthesize_autodiff(inout mod, env, ar)
             mir_optimize(inout mod)
+            let _vref_ok = mir_verify_refinements(inout mod, env, ar, entry, inout diag)
             let verrs = mir_verify(inout mod)
             if show_mir {
                 if show_loops {

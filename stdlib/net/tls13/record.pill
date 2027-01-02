@@ -1,0 +1,278 @@
+// stdlib/net/tls13/record.pill — RFC 8446 TLS 1.3 record framing & ChaCha20-Poly1305 AEAD layer
+// Uses TLS_CHACHA20_POLY1305_SHA256 (0x1303) with 64-bit seq XOR nonce and 16 KiB fragmenting.
+
+import std.core.alloc { pill_alloc_zeroed, pill_alloc_free }
+import std.core.os { os_panic }
+import std.net.tcp { tcp_read_fd, tcp_write_all_fd }
+import std.crypto.ct { ct_zero, ct_nonzero_u64 }
+import std.crypto.poly1305 { chacha20_poly1305_seal, chacha20_poly1305_open }
+import std.crypto.hkdf { tls13_hkdf_expand_label }
+
+pub const TLS_CT_CCS: u8 = 20
+pub const TLS_CT_ALERT: u8 = 21
+pub const TLS_CT_HANDSHAKE: u8 = 22
+pub const TLS_CT_APP_DATA: u8 = 23
+
+pub const TLS_MAX_PLAINTEXT: usize = 16384
+pub const TLS_MAX_CIPHERTEXT: usize = 16640 // 16384 + 256 per RFC 8446 §5.2
+pub const TLS_REC_BUF_CAP: usize = 16704
+
+pub struct TlsRecordState {
+    pub fd: i64,
+    pub tx_key: [u8; 32],
+    pub tx_iv: [u8; 12],
+    pub tx_seq: u64,
+    pub tx_encrypted: bool,
+    pub rx_key: [u8; 32],
+    pub rx_iv: [u8; 12],
+    pub rx_seq: u64,
+    pub rx_encrypted: bool,
+    pub tx_buf: *mut u8,
+    pub rx_ct: *mut u8,
+    pub rx_pt: *mut u8,
+    pub rx_pt_pos: usize,
+    pub rx_pt_len: usize,
+    pub peer_closed: bool,
+}
+
+pub fn tls_rec_new(fd: i64) -> TlsRecordState {
+    let tb = pill_alloc_zeroed(TLS_REC_BUF_CAP, 8)
+    let rct = pill_alloc_zeroed(TLS_REC_BUF_CAP, 8)
+    let rpt = pill_alloc_zeroed(TLS_REC_BUF_CAP, 8)
+    if (tb as usize) == 0 or (rct as usize) == 0 or (rpt as usize) == 0 {
+        os_panic("panic: TlsRecordState OOM\n")
+    }
+    return TlsRecordState {
+        fd: fd,
+        tx_key: [0; 32],
+        tx_iv: [0; 12],
+        tx_seq: 0,
+        tx_encrypted: false,
+        rx_key: [0; 32],
+        rx_iv: [0; 12],
+        rx_seq: 0,
+        rx_encrypted: false,
+        tx_buf: tb,
+        rx_ct: rct,
+        rx_pt: rpt,
+        rx_pt_pos: 0,
+        rx_pt_len: 0,
+        peer_closed: false,
+    }
+}
+
+pub fn tls_rec_free(st: inout TlsRecordState) {
+    unsafe {
+        // Scrub key material and record buffers before freeing
+        ct_zero((&st.tx_key[0]) as *mut u8, 32)
+        ct_zero((&st.rx_key[0]) as *mut u8, 32)
+        ct_zero((&st.tx_iv[0]) as *mut u8, 12)
+        ct_zero((&st.rx_iv[0]) as *mut u8, 12)
+        if (st.tx_buf as usize) != 0 {
+            ct_zero(st.tx_buf, TLS_REC_BUF_CAP)
+            pill_alloc_free(st.tx_buf, TLS_REC_BUF_CAP, 8)
+        }
+        if (st.rx_ct as usize) != 0 {
+            ct_zero(st.rx_ct, TLS_REC_BUF_CAP)
+            pill_alloc_free(st.rx_ct, TLS_REC_BUF_CAP, 8)
+        }
+        if (st.rx_pt as usize) != 0 {
+            ct_zero(st.rx_pt, TLS_REC_BUF_CAP)
+            pill_alloc_free(st.rx_pt, TLS_REC_BUF_CAP, 8)
+        }
+    }
+    st.tx_buf = unsafe { 0 as *mut u8 }
+    st.rx_ct = unsafe { 0 as *mut u8 }
+    st.rx_pt = unsafe { 0 as *mut u8 }
+}
+
+pub fn tls_rec_set_tx_secret(st: inout TlsRecordState, secret32: *u8) {
+    tls13_hkdf_expand_label(secret32, "key", "", (&st.tx_key[0]) as *mut u8, 32)
+    tls13_hkdf_expand_label(secret32, "iv", "", (&st.tx_iv[0]) as *mut u8, 12)
+    st.tx_seq = 0
+    st.tx_encrypted = true
+}
+
+pub fn tls_rec_set_rx_secret(st: inout TlsRecordState, secret32: *u8) {
+    tls13_hkdf_expand_label(secret32, "key", "", (&st.rx_key[0]) as *mut u8, 32)
+    tls13_hkdf_expand_label(secret32, "iv", "", (&st.rx_iv[0]) as *mut u8, 12)
+    st.rx_seq = 0
+    st.rx_encrypted = true
+}
+
+fn tls_make_nonce(iv: let [u8; 12], seq: u64, out12: *mut u8) {
+    unsafe {
+        var i: usize = 0
+        while i < 12 { out12[i] = iv[i]; i += 1 }
+        out12[4] = out12[4] ^ u8((seq >> 56) & 0xFF)
+        out12[5] = out12[5] ^ u8((seq >> 48) & 0xFF)
+        out12[6] = out12[6] ^ u8((seq >> 40) & 0xFF)
+        out12[7] = out12[7] ^ u8((seq >> 32) & 0xFF)
+        out12[8] = out12[8] ^ u8((seq >> 24) & 0xFF)
+        out12[9] = out12[9] ^ u8((seq >> 16) & 0xFF)
+        out12[10] = out12[10] ^ u8((seq >> 8) & 0xFF)
+        out12[11] = out12[11] ^ u8(seq & 0xFF)
+    }
+}
+
+pub fn tls_read_exact(fd: i64, dst: *mut u8, n: usize) -> bool {
+    var got: usize = 0
+    while got < n {
+        let r = tcp_read_fd(fd, unsafe { ((dst as usize) + got) as *mut u8 }, n - got)
+        if r <= 0 { return false }
+        got += usize(r)
+    }
+    return true
+}
+
+pub fn tls_rec_send_plain(st: inout TlsRecordState, ct: u8, payload: *u8, n: usize) -> bool {
+    if n > TLS_MAX_PLAINTEXT { return false }
+    unsafe {
+        st.tx_buf[0] = ct
+        st.tx_buf[1] = 0x03
+        st.tx_buf[2] = 0x03
+        st.tx_buf[3] = u8((n >> 8) & 0xFF)
+        st.tx_buf[4] = u8(n & 0xFF)
+        var i: usize = 0
+        while i < n { st.tx_buf[5 + i] = payload[i]; i += 1 }
+        return tcp_write_all_fd(st.fd, st.tx_buf as *u8, 5 + n) == i64(5 + n)
+    }
+}
+
+pub fn tls_rec_send(st: inout TlsRecordState, inner_ct: u8, payload: *u8, n: usize) -> bool {
+    if not st.tx_encrypted {
+        return tls_rec_send_plain(inout st, inner_ct, payload, n)
+    }
+    var off: usize = 0
+    while off < n or (n == 0 and off == 0) {
+        var chunk = n - off
+        if chunk > TLS_MAX_PLAINTEXT { chunk = TLS_MAX_PLAINTEXT }
+        let inner_len = chunk + 1
+        let rec_len = inner_len + 16
+        unsafe {
+            // Reuse rx_pt? No, build inner plaintext in a temporary tail slice of tx_buf or allocate?
+            // Use stack inner buffer? 16 KiB on stack is fine or copy into tx_buf[5..] and encrypt in-place!
+            // chacha20_xor supports in-place src == dst!
+            st.tx_buf[0] = TLS_CT_APP_DATA
+            st.tx_buf[1] = 0x03
+            st.tx_buf[2] = 0x03
+            st.tx_buf[3] = u8((rec_len >> 8) & 0xFF)
+            st.tx_buf[4] = u8(rec_len & 0xFF)
+            var i: usize = 0
+            while i < chunk {
+                st.tx_buf[5 + i] = payload[off + i]
+                i += 1
+            }
+            st.tx_buf[5 + chunk] = inner_ct
+            var nonce: [u8; 12] = [0; 12]
+            tls_make_nonce(st.tx_iv, st.tx_seq, (&nonce[0]) as *mut u8)
+            chacha20_poly1305_seal(
+                (&st.tx_key[0]) as *u8,
+                (&nonce[0]) as *u8,
+                st.tx_buf as *u8,
+                5,
+                ((st.tx_buf as usize) + 5) as *u8,
+                inner_len,
+                ((st.tx_buf as usize) + 5) as *mut u8,
+                ((st.tx_buf as usize) + 5 + inner_len) as *mut u8,
+            )
+            ct_zero((&nonce[0]) as *mut u8, 12)
+            st.tx_seq += 1
+            if tcp_write_all_fd(st.fd, st.tx_buf as *u8, 5 + rec_len) != i64(5 + rec_len) {
+                return false
+            }
+        }
+        off += chunk
+        if n == 0 { break }
+    }
+    return true
+}
+
+// Scans decrypted TLS 1.3 inner plaintext in constant time across all `inner_len` bytes
+// to extract the last non-zero byte (content type) and payload length without leaking padding length.
+pub fn tls_rec_strip_padding_ct(buf: *u8, inner_len: usize, out_ct: inout u8, out_len: inout usize) -> bool / no_alloc {
+    if inner_len == 0 { return false }
+    var found: u64 = 0
+    var ct_acc: u64 = 0
+    var pos_acc: u64 = 0
+    var i: i64 = i64(inner_len) - 1
+    unsafe {
+        while i >= 0 {
+            let b = u64(buf[usize(i)])
+            let is_nz = ct_nonzero_u64(b)
+            let take = (1 - found) & is_nz
+            let mask = 0 - take
+            ct_acc = ct_acc | (mask & b)
+            pos_acc = pos_acc | (mask & u64(i))
+            found = found | is_nz
+            i -= 1
+        }
+    }
+    if found == 0 { return false }
+    out_ct = u8(ct_acc & 0xFF)
+    out_len = usize(pos_acc)
+    return true
+}
+
+// Reads one TLS record, decrypting if rx_encrypted is set.
+// Plaintext is stored in `st.rx_pt[0..out_len]`, inner content type written to `out_ct`.
+pub fn tls_rec_recv(st: inout TlsRecordState, out_ct: inout u8, out_len: inout usize) -> bool {
+    var hdr: [u8; 5] = [0; 5]
+    if not tls_read_exact(st.fd, (&hdr[0]) as *mut u8, 5) {
+        return false
+    }
+    let outer_ct = hdr[0]
+    let rec_len = (usize(hdr[3]) << 8) | usize(hdr[4])
+    if hdr[1] != 0x03 or (hdr[2] != 0x03 and hdr[2] != 0x01 and hdr[2] != 0x02) {
+        return false
+    }
+    if rec_len > TLS_MAX_CIPHERTEXT {
+        return false
+    }
+    if not st.rx_encrypted {
+        if rec_len > 0 and not tls_read_exact(st.fd, st.rx_pt, rec_len) {
+            return false
+        }
+        out_ct = outer_ct
+        out_len = rec_len
+        return true
+    }
+    // RFC 8446 §5: tolerate middlebox compatibility ChangeCipherSpec during handshake
+    if outer_ct == TLS_CT_CCS {
+        if rec_len != 1 { return false }
+        var dummy: u8 = 0
+        if not tls_read_exact(st.fd, (&dummy) as *mut u8, 1) { return false }
+        if dummy != 1 { return false }
+        return tls_rec_recv(inout st, inout out_ct, inout out_len)
+    }
+    if outer_ct != TLS_CT_APP_DATA or rec_len < 17 {
+        return false
+    }
+    if not tls_read_exact(st.fd, st.rx_ct, rec_len) {
+        return false
+    }
+    let inner_len = rec_len - 16
+    var nonce: [u8; 12] = [0; 12]
+    tls_make_nonce(st.rx_iv, st.rx_seq, (&nonce[0]) as *mut u8)
+    let ok = unsafe {
+        chacha20_poly1305_open(
+            (&st.rx_key[0]) as *u8,
+            (&nonce[0]) as *u8,
+            (&hdr[0]) as *u8,
+            5,
+            st.rx_ct as *u8,
+            inner_len,
+            ((st.rx_ct as usize) + inner_len) as *u8,
+            st.rx_pt,
+        )
+    }
+    ct_zero((&nonce[0]) as *mut u8, 12)
+    if not ok { return false }
+    st.rx_seq += 1
+    return tls_rec_strip_padding_ct(st.rx_pt as *u8, inner_len, inout out_ct, inout out_len)
+}
+
+pub fn tls_rec_send_alert(st: inout TlsRecordState, level: u8, desc: u8) -> bool {
+    var alert: [u8; 2] = [level, desc]
+    return tls_rec_send(inout st, TLS_CT_ALERT, (&alert[0]) as *u8, 2)
+}

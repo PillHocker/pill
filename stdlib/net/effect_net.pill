@@ -1,0 +1,182 @@
+// stdlib/net/effect_net.pill — Zero-global Network effect & CRC32C-framed TCP peer transport
+
+import std.core.alloc { * }
+import std.core.os { os_panic, os_monotonic_ns, os_random_u64 }
+import std.crypto.crc32c { crc32c_bytes, crc32c_mask }
+import std.io.block { IoError, io_is_ok }
+import std.io.wire { read_u32_le, write_u32_le }
+import std.net.tcp { tcp_connect_ipv4_timeout, tcp_write_all_fd, tcp_read_fd, tcp_close_fd, tcp_set_read_timeout_ms, tcp_set_write_timeout_ms }
+
+pub const NET_MAX_PEERS: usize = 16
+pub const NET_MAX_FRAME: usize = 1048576 // 1 MiB safety cap
+
+pub effect Network {
+    fn send(net_id: u64, to_node: u32, msg: *u8, len: u64) -> IoError
+    fn now_ms(net_id: u64) -> u64
+    fn random_u64(net_id: u64) -> u64
+}
+
+const TCP_NET_MAGIC: u64 = 0x50494C4C544E4531
+
+struct TcpNetInner {
+    magic: u64,
+    peer_ip: [u32; 16],
+    peer_port: [u16; 16],
+    peer_fd: [i64; 16],
+    peer_valid: [u8; 16],
+    timeout_ms: u64,
+}
+
+pub struct TcpNetwork {
+    priv inner: *mut TcpNetInner,
+}
+
+pub fn tcp_net_new(timeout_ms: u64) -> TcpNetwork {
+    unsafe {
+        let sz = @size_of(TcpNetInner)
+        let p = pill_alloc_zeroed(usize(sz), 8) as *mut TcpNetInner
+        if (p as usize) == 0 {
+            os_panic("panic: TcpNetwork OOM\n")
+        }
+        p[0].magic = TCP_NET_MAGIC
+        var tmo = timeout_ms
+        if tmo == 0 { tmo = 2000 }
+        p[0].timeout_ms = tmo
+        var i: usize = 0
+        while i < NET_MAX_PEERS {
+            p[0].peer_fd[i] = -1
+            p[0].peer_valid[i] = 0
+            i += 1
+        }
+        return TcpNetwork { inner: p }
+    }
+}
+
+impl TcpNetwork {
+    pub fn handle(self) -> u64 {
+        return u64(self.inner as usize)
+    }
+}
+
+impl Drop for TcpNetwork {
+    fn drop(sink self) {
+        if (self.inner as usize) == 0 { return }
+        unsafe {
+            let p = self.inner
+            if p[0].magic == TCP_NET_MAGIC {
+                p[0].magic = 0
+                var i: usize = 0
+                while i < NET_MAX_PEERS {
+                    if p[0].peer_fd[i] >= 0 {
+                        let _c = tcp_close_fd(p[0].peer_fd[i])
+                        p[0].peer_fd[i] = -1
+                    }
+                    i += 1
+                }
+            }
+            let sz = @size_of(TcpNetInner)
+            pill_alloc_free(p as *mut u8, usize(sz), 8)
+        }
+    }
+}
+
+pub fn tcp_net_set_peer(net_id: u64, node_id: u32, ip_be: u32, port: u16) -> bool {
+    if net_id == 0 or usize(node_id) >= NET_MAX_PEERS { return false }
+    unsafe {
+        let p = net_id as *mut TcpNetInner
+        let idx = usize(node_id)
+        if p[0].peer_fd[idx] >= 0 {
+            let _c = tcp_close_fd(p[0].peer_fd[idx])
+            p[0].peer_fd[idx] = -1
+        }
+        p[0].peer_ip[idx] = ip_be
+        p[0].peer_port[idx] = port
+        p[0].peer_valid[idx] = 1
+    }
+    return true
+}
+
+fn tcp_read_exact(fd: i64, buf: *mut u8, n: usize) -> bool {
+    var got: usize = 0
+    unsafe {
+        while got < n {
+            let r = tcp_read_fd(fd, ((buf as usize) + got) as *mut u8, n - got)
+            if r <= 0 { return false }
+            got += usize(r)
+        }
+    }
+    return true
+}
+
+// Sends a length-prefixed + CRC32C-checksummed frame over TCP.
+pub fn tcp_net_send(net_id: u64, to_node: u32, msg: *u8, len: u64) -> IoError {
+    if net_id == 0 or usize(to_node) >= NET_MAX_PEERS or usize(len) > NET_MAX_FRAME {
+        return IoError.Unknown
+    }
+    if len > 0 and (msg as usize) == 0 {
+        return IoError.Unknown
+    }
+    unsafe {
+        let p = net_id as *mut TcpNetInner
+        if p[0].magic != TCP_NET_MAGIC { return IoError.Eof }
+        let idx = usize(to_node)
+        if p[0].peer_valid[idx] == 0 { return IoError.Unknown }
+        var fd = p[0].peer_fd[idx]
+        if fd < 0 {
+            fd = tcp_connect_ipv4_timeout(p[0].peer_ip[idx], p[0].peer_port[idx], p[0].timeout_ms)
+            if fd < 0 { return IoError.Unknown }
+            let _rt = tcp_set_read_timeout_ms(fd, p[0].timeout_ms)
+            let _wt = tcp_set_write_timeout_ms(fd, p[0].timeout_ms)
+            p[0].peer_fd[idx] = fd
+        }
+        var hdr: [u8; 8] = [0; 8]
+        write_u32_le((&hdr[0]) as *mut u8, u32(len))
+        var crc: u32 = 0
+        if len > 0 { crc = crc32c_mask(crc32c_bytes(msg, len)) }
+        else { crc = crc32c_mask(0) }
+        write_u32_le((&hdr[4]) as *mut u8, crc)
+        if tcp_write_all_fd(fd, (&hdr[0]) as *u8, 8) != 8 {
+            let _c = tcp_close_fd(fd)
+            p[0].peer_fd[idx] = -1
+            return IoError.ShortWrite
+        }
+        if len > 0 and tcp_write_all_fd(fd, msg, usize(len)) != i64(len) {
+            let _c = tcp_close_fd(fd)
+            p[0].peer_fd[idx] = -1
+            return IoError.ShortWrite
+        }
+        return IoError.Ok
+    }
+}
+
+pub fn tcp_net_now_ms(_net_id: u64) -> u64 {
+    return os_monotonic_ns() / 1000000
+}
+
+pub fn tcp_net_random_u64(_net_id: u64) -> u64 {
+    return os_random_u64()
+}
+
+// Reads one length-prefixed + CRC32C-verified frame from an accepted TCP socket.
+// Returns payload length on success, -1 on EOF/error/corrupt CRC/oversize.
+pub fn tcp_net_recv_frame(fd: i64, dst: *mut u8, cap: usize) -> i64 {
+    var hdr: [u8; 8] = [0; 8]
+    if not tcp_read_exact(fd, (&hdr[0]) as *mut u8, 8) {
+        return -1
+    }
+    let flen = usize(read_u32_le((&hdr[0]) as *u8))
+    let want_crc = read_u32_le((&hdr[4]) as *u8)
+    if flen > NET_MAX_FRAME or flen > cap {
+        return -1
+    }
+    if flen > 0 and not tcp_read_exact(fd, dst, flen) {
+        return -1
+    }
+    var got_crc: u32 = 0
+    if flen > 0 { got_crc = crc32c_mask(crc32c_bytes(dst as *u8, u64(flen))) }
+    else { got_crc = crc32c_mask(0) }
+    if got_crc != want_crc {
+        return -1
+    }
+    return i64(flen)
+}

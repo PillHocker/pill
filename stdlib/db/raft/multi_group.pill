@@ -1,0 +1,126 @@
+// stdlib/db/raft/multi_group.pill — Multi-Group Raft multiplexer routing RPC frames by hdr.group_id
+// Up to MULTI_RAFT_MAX_GROUPS independent consensus groups share a single Network transport handle.
+
+import std.core.alloc { pill_alloc_zeroed, pill_alloc_free }
+import std.core.os { os_panic }
+import std.io.block { BlockDevice }
+import std.net.effect_net { Network }
+import std.db.metrics { DbMetricsHandle }
+import std.db.mvcc.tx { MvccHandle }
+import std.db.raft.wire { RaftRpcHeader, raft_decode_header }
+import std.db.raft.node { RaftNode, RAFT_LEADER, raft_node_new, raft_node_release, raft_tick, raft_propose, raft_handle_msg }
+
+pub const MULTI_RAFT_MAX_GROUPS: usize = 8
+
+pub struct MultiRaftNode {
+    pub node_id: u32,
+    pub num_nodes: u32,
+    pub net_id: u64,
+    pub group_count: usize,
+    pub group_ids: [u16; 8],
+    pub groups: *mut RaftNode,
+}
+
+pub fn multi_raft_new(node_id: u32, num_nodes: u32, net_id: u64) -> MultiRaftNode {
+    let gsz = @size_of(RaftNode)
+    let gs = unsafe { pill_alloc_zeroed(MULTI_RAFT_MAX_GROUPS * usize(gsz), 8) as *mut RaftNode }
+    if (gs as usize) == 0 {
+        os_panic("panic: MultiRaftNode OOM\n")
+    }
+    return MultiRaftNode {
+        node_id: node_id,
+        num_nodes: num_nodes,
+        net_id: net_id,
+        group_count: 0,
+        group_ids: [0; 8],
+        groups: gs,
+    }
+}
+
+pub fn multi_raft_free(m: inout MultiRaftNode) {
+    if (m.groups as usize) == 0 { return }
+    let gsz = @size_of(RaftNode)
+    unsafe {
+        var i: usize = 0
+        while i < m.group_count {
+            raft_node_release(inout m.groups[i])
+            i += 1
+        }
+        pill_alloc_free(m.groups as *mut u8, MULTI_RAFT_MAX_GROUPS * usize(gsz), 8)
+    }
+    m.groups = unsafe { 0 as *mut RaftNode }
+    m.group_count = 0
+}
+
+pub fn multi_raft_add_group(
+    m: inout MultiRaftNode,
+    group_id: u16,
+    log_cap: u64,
+    dev: u64,
+    mvcc: MvccHandle,
+    metrics: DbMetricsHandle,
+) -> i32 {
+    if m.group_count >= MULTI_RAFT_MAX_GROUPS { return -1 }
+    var i: usize = 0
+    while i < m.group_count {
+        if m.group_ids[i] == group_id { return -1 }
+        i += 1
+    }
+    let idx = m.group_count
+    var node = raft_node_new(m.node_id, m.num_nodes, log_cap, dev, m.net_id, mvcc, metrics)
+    node.group_id = group_id
+    unsafe {
+        m.groups[idx] = node
+    }
+    m.group_ids[idx] = group_id
+    m.group_count = idx + 1
+    return i32(idx)
+}
+
+pub fn multi_raft_find_group(m: let MultiRaftNode, group_id: u16) -> i32 {
+    var i: usize = 0
+    while i < m.group_count {
+        if m.group_ids[i] == group_id { return i32(i) }
+        i += 1
+    }
+    return -1
+}
+
+pub fn multi_raft_handle_msg(m: inout MultiRaftNode, msg: *u8, total_len: usize) -> bool / BlockDevice + Network {
+    var hdr = RaftRpcHeader { msg_type: 0, flags: 0, group_id: 0, from_node: 0, payload_len: 0, crc32c: 0 }
+    if not raft_decode_header(msg, total_len, inout hdr) {
+        return false
+    }
+    let gi = multi_raft_find_group(m, hdr.group_id)
+    if gi < 0 { return false }
+    unsafe {
+        raft_handle_msg(inout m.groups[usize(gi)], msg, total_len)
+    }
+    return true
+}
+
+pub fn multi_raft_tick_all(m: inout MultiRaftNode) / BlockDevice + Network {
+    var i: usize = 0
+    while i < m.group_count {
+        unsafe {
+            raft_tick(inout m.groups[i])
+        }
+        i += 1
+    }
+}
+
+pub fn multi_raft_propose(m: inout MultiRaftNode, group_id: u16, op: u8, key: u64, val: u64) -> i64 / BlockDevice + Network {
+    let gi = multi_raft_find_group(m, group_id)
+    if gi < 0 { return -1 }
+    unsafe {
+        return raft_propose(inout m.groups[usize(gi)], op, key, val)
+    }
+}
+
+pub fn multi_raft_is_leader(m: let MultiRaftNode, group_id: u16) -> bool {
+    let gi = multi_raft_find_group(m, group_id)
+    if gi < 0 { return false }
+    unsafe {
+        return m.groups[usize(gi)].role == RAFT_LEADER
+    }
+}

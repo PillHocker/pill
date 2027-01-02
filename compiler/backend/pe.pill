@@ -302,7 +302,7 @@ pub fn pe_write_exe_dyn(out_path: [u8], code: inout CodeBuf, rdata: let ByteBuf,
         write_u32_at(out, opt + 60, header_size)                   // SizeOfHeaders
         write_u16_at(out, opt + 68, 3)                             // Subsystem: CUI
         write_u16_at(out, opt + 70, 0x8560)                        // DllCharacteristics: HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | NO_SEH | TERMINAL_SERVER_AWARE
-        write_u64_at(out, opt + 72, 0x00100000)                    // SizeOfStackReserve (1 MB)
+        write_u64_at(out, opt + 72, 0x00800000)                    // SizeOfStackReserve (8 MB)
         write_u64_at(out, opt + 80, 0x00010000)                    // SizeOfStackCommit (64 KB)
         write_u64_at(out, opt + 88, 0x00100000)                    // SizeOfHeapReserve (1 MB)
         write_u64_at(out, opt + 96, 0x00001000)                    // SizeOfHeapCommit (4 KB)

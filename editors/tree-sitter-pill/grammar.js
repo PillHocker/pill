@@ -179,6 +179,26 @@ module.exports = grammar({
       ')',
     ),
 
+    packed_attribute: _ => '@packed',
+
+    soa_attribute: _ => '@soa',
+
+    no_padding_attribute: _ => '@no_padding',
+
+    page_attribute: $ => seq(
+      '@page',
+      '(',
+      $.integer_literal,
+      ')',
+    ),
+
+    align_attribute: $ => seq(
+      '@align',
+      '(',
+      $.integer_literal,
+      ')',
+    ),
+
     parameter: $ => choice(
       seq(
         optional(field('mode', $.parameter_mode)),
@@ -196,7 +216,14 @@ module.exports = grammar({
     parameter_mode: _ => choice('let', 'inout', 'sink'),
 
     struct_declaration: $ => seq(
-      repeat($.derive_attribute),
+      repeat(choice(
+        $.derive_attribute,
+        $.packed_attribute,
+        $.soa_attribute,
+        $.no_padding_attribute,
+        $.page_attribute,
+        $.align_attribute,
+      )),
       optional($.visibility_modifier),
       'struct',
       field('name', alias($.identifier, $.type_identifier)),
@@ -300,6 +327,7 @@ module.exports = grammar({
       $.let_declaration,
       $.var_declaration,
       $.return_statement,
+      $.defer_statement,
       $.break_statement,
       $.continue_statement,
       $.while_statement,
@@ -309,6 +337,7 @@ module.exports = grammar({
     ),
 
     let_declaration: $ => seq(
+      optional($.align_attribute),
       'let',
       field('name', $.identifier),
       optional(seq(':', field('type', $._type))),
@@ -317,6 +346,7 @@ module.exports = grammar({
     ),
 
     var_declaration: $ => seq(
+      optional($.align_attribute),
       'var',
       field('name', $.identifier),
       optional(seq(':', field('type', $._type))),
@@ -325,6 +355,8 @@ module.exports = grammar({
     ),
 
     return_statement: $ => prec.right(seq('return', optional($._expression))),
+
+    defer_statement: $ => prec.right(seq('defer', choice($.block, $._statement))),
 
     break_statement: _ => 'break',
 

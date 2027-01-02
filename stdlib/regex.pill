@@ -1,0 +1,694 @@
+// stdlib/regex.pill — Linear-time Thompson/Pike NFA regular expression engine
+// Zero mutable globals, zero backtracking (guaranteed O(n * m) time, immune to ReDoS).
+
+import std.string { String }
+import std.vec { Vec }
+
+pea fn RX_MATCH() -> i32 { return 0 }
+pea fn RX_LIT() -> i32   { return 1 }
+pea fn RX_ANY() -> i32   { return 2 }
+pea fn RX_CLASS() -> i32 { return 3 }
+pea fn RX_SPLIT() -> i32 { return 4 }
+pea fn RX_BOL() -> i32   { return 5 }
+pea fn RX_EOL() -> i32   { return 6 }
+
+pub struct RegexError {
+    pub msg: [u8],
+    pub offset: usize,
+}
+
+pub struct RegexMatch {
+    pub start: usize,
+    pub end: usize,
+}
+
+struct RxState {
+    op: i32,
+    ch: u8,
+    class_idx: i32,
+    out: i32,
+    out1: i32,
+}
+
+pub struct Regex {
+    priv states: Vec[RxState],
+    priv classes: Vec[u64], // 4 x u64 (256-bit bitmap) per character class
+    priv start: i32,
+}
+
+struct RxFrag {
+    start: i32,
+    patch_head: i32,
+}
+
+struct RxCompiler {
+    pat: [u8],
+    pos: usize,
+    depth: i32,
+    patch_target: Vec[i32], // encoded as state_idx * 2 + (0=out, 1=out1)
+    patch_next: Vec[i32],
+    has_err: bool,
+    err: RegexError,
+}
+
+fn rxc_fail(c: inout RxCompiler, msg: [u8], off: usize) {
+    if not c.has_err {
+        c.has_err = true
+        c.err = RegexError { msg: msg, offset: off }
+    }
+}
+
+fn rxc_add_state(re: inout Regex, op: i32, ch: u8, class_idx: i32, out: i32, out1: i32) -> i32 {
+    let id = i32(re.states.len())
+    re.states.push(RxState { op: op, ch: ch, class_idx: class_idx, out: out, out1: out1 })
+    return id
+}
+
+fn rxc_new_patch(c: inout RxCompiler, state: i32, which: i32) -> i32 {
+    let id = i32(c.patch_target.len())
+    c.patch_target.push(state * 2 + which)
+    c.patch_next.push(-1)
+    return id
+}
+
+fn rxc_append_patch(c: inout RxCompiler, a: i32, b: i32) -> i32 {
+    if a < 0 { return b }
+    if b < 0 { return a }
+    var cur = a
+    while true {
+        let nx = c.patch_next.as_slice()[usize(cur)]
+        if nx < 0 {
+            c.patch_next.set(usize(cur), b)
+            return a
+        }
+        cur = nx
+    }
+    return a
+}
+
+fn rxc_patch(c: let RxCompiler, re: inout Regex, head: i32, target: i32) {
+    var cur = head
+    while cur >= 0 {
+        let code = c.patch_target.as_slice()[usize(cur)]
+        let st_i = usize(code / 2)
+        let which = code & 1
+        var st = re.states.as_slice()[st_i]
+        if which == 0 { st.out = target } else { st.out1 = target }
+        re.states.set(st_i, st)
+        cur = c.patch_next.as_slice()[usize(cur)]
+    }
+}
+
+pea fn rxc_is_digit(b: u8) -> bool {
+    return b >= b'0' and b <= b'9'
+}
+
+pea fn rxc_is_word(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_'
+}
+
+pea fn rxc_is_space(b: u8) -> bool {
+    return b == b' ' or b == b'\t' or b == b'\n' or b == b'\r' or b == 0x0B or b == 0x0C
+}
+
+fn rxc_bits_set(bits: inout [u64; 4], b: u8) {
+    let idx = usize(b >> 6)
+    let sh = u64(b & 63)
+    bits[idx] = bits[idx] | (u64(1) << sh)
+}
+
+fn rxc_bits_set_range(bits: inout [u64; 4], lo: u8, hi: u8) {
+    var x: u32 = u32(lo)
+    let end: u32 = u32(hi)
+    while x <= end {
+        rxc_bits_set(inout bits, u8(x))
+        x += 1
+    }
+}
+
+fn rxc_bits_fill_shorthand(bits: inout [u64; 4], kind: u8) {
+    var x: u32 = 0
+    while x < 256 {
+        let b = u8(x)
+        var hit = false
+        if kind == b'd' { hit = rxc_is_digit(b) }
+        else if kind == b'D' { hit = not rxc_is_digit(b) }
+        else if kind == b'w' { hit = rxc_is_word(b) }
+        else if kind == b'W' { hit = not rxc_is_word(b) }
+        else if kind == b's' { hit = rxc_is_space(b) }
+        else if kind == b'S' { hit = not rxc_is_space(b) }
+        if hit { rxc_bits_set(inout bits, b) }
+        x += 1
+    }
+}
+
+fn rxc_push_class(re: inout Regex, bits: let [u64; 4]) -> i32 {
+    let cid = i32(re.classes.len() / 4)
+    re.classes.push(bits[0])
+    re.classes.push(bits[1])
+    re.classes.push(bits[2])
+    re.classes.push(bits[3])
+    return cid
+}
+
+fn rxc_class_match(classes: [u64], class_idx: i32, b: u8) -> bool {
+    let base = usize(class_idx) * 4
+    let word = classes[base + usize(b >> 6)]
+    return (word & (u64(1) << u64(b & 63))) != 0
+}
+
+fn rxc_parse_escape_byte(c: inout RxCompiler, esc_off: usize) -> u8 {
+    if c.pos >= c.pat.len {
+        rxc_fail(inout c, "trailing backslash escape", esc_off)
+        return 0
+    }
+    let ch = c.pat[c.pos]
+    c.pos += 1
+    if ch == b'n' { return b'\n' }
+    if ch == b'r' { return b'\r' }
+    if ch == b't' { return b'\t' }
+    if ch == b'0' { return 0 }
+    return ch
+}
+
+fn rxc_parse_class(c: inout RxCompiler, re: inout Regex, start_off: usize) -> RxFrag {
+    var bits: [u64; 4] = [0; 4]
+    var neg = false
+    if c.pos < c.pat.len and c.pat[c.pos] == b'^' {
+        neg = true
+        c.pos += 1
+    }
+    var first = true
+    var closed = false
+    while c.pos < c.pat.len {
+        let ch = c.pat[c.pos]
+        if ch == b']' and not first {
+            c.pos += 1
+            closed = true
+            break
+        }
+        first = false
+        var lo: u8 = 0
+        var is_short = false
+        let item_off = c.pos
+        if ch == b'\\' {
+            c.pos += 1
+            if c.pos >= c.pat.len {
+                rxc_fail(inout c, "unterminated escape in character class", item_off)
+                return RxFrag { start: -1, patch_head: -1 }
+            }
+            let e = c.pat[c.pos]
+            if e == b'd' or e == b'D' or e == b'w' or e == b'W' or e == b's' or e == b'S' {
+                c.pos += 1
+                rxc_bits_fill_shorthand(inout bits, e)
+                is_short = true
+            } else {
+                lo = rxc_parse_escape_byte(inout c, item_off)
+                if c.has_err { return RxFrag { start: -1, patch_head: -1 } }
+            }
+        } else {
+            lo = ch
+            c.pos += 1
+        }
+        if not is_short {
+            if c.pos + 1 < c.pat.len and c.pat[c.pos] == b'-' and c.pat[c.pos + 1] != b']' {
+                let dash_off = c.pos
+                c.pos += 1
+                var hi: u8 = 0
+                if c.pat[c.pos] == b'\\' {
+                    let e_off = c.pos
+                    c.pos += 1
+                    hi = rxc_parse_escape_byte(inout c, e_off)
+                    if c.has_err { return RxFrag { start: -1, patch_head: -1 } }
+                } else {
+                    hi = c.pat[c.pos]
+                    c.pos += 1
+                }
+                if hi < lo {
+                    rxc_fail(inout c, "character class range out of order", dash_off)
+                    return RxFrag { start: -1, patch_head: -1 }
+                }
+                rxc_bits_set_range(inout bits, lo, hi)
+            } else {
+                rxc_bits_set(inout bits, lo)
+            }
+        }
+    }
+    if not closed {
+        rxc_fail(inout c, "unclosed character class '['", start_off)
+        return RxFrag { start: -1, patch_head: -1 }
+    }
+    if neg {
+        bits[0] = bits[0] ^ 0xFFFFFFFFFFFFFFFF
+        bits[1] = bits[1] ^ 0xFFFFFFFFFFFFFFFF
+        bits[2] = bits[2] ^ 0xFFFFFFFFFFFFFFFF
+        bits[3] = bits[3] ^ 0xFFFFFFFFFFFFFFFF
+    }
+    let cid = rxc_push_class(inout re, bits)
+    let st = rxc_add_state(inout re, RX_CLASS(), 0, cid, -1, -1)
+    let ph = rxc_new_patch(inout c, st, 0)
+    return RxFrag { start: st, patch_head: ph }
+}
+
+fn rxc_parse_atom(c: inout RxCompiler, re: inout Regex) -> RxFrag {
+    if c.pos >= c.pat.len {
+        return RxFrag { start: -1, patch_head: -1 }
+    }
+    let off = c.pos
+    let ch = c.pat[off]
+    if ch == b'*' or ch == b'+' or ch == b'?' {
+        rxc_fail(inout c, "quantifier has nothing to repeat", off)
+        return RxFrag { start: -1, patch_head: -1 }
+    }
+    if ch == b')' {
+        rxc_fail(inout c, "unmatched ')'", off)
+        return RxFrag { start: -1, patch_head: -1 }
+    }
+    if ch == b'(' {
+        if c.depth >= 128 {
+            rxc_fail(inout c, "group nesting too deep", off)
+            return RxFrag { start: -1, patch_head: -1 }
+        }
+        c.pos += 1
+        c.depth += 1
+        let inner = rxc_parse_alt(inout c, inout re)
+        c.depth -= 1
+        if c.has_err { return RxFrag { start: -1, patch_head: -1 } }
+        if c.pos >= c.pat.len or c.pat[c.pos] != b')' {
+            rxc_fail(inout c, "unclosed '('", off)
+            return RxFrag { start: -1, patch_head: -1 }
+        }
+        c.pos += 1
+        return inner
+    }
+    if ch == b'[' {
+        c.pos += 1
+        return rxc_parse_class(inout c, inout re, off)
+    }
+    if ch == b'.' {
+        c.pos += 1
+        let st = rxc_add_state(inout re, RX_ANY(), 0, -1, -1, -1)
+        let ph = rxc_new_patch(inout c, st, 0)
+        return RxFrag { start: st, patch_head: ph }
+    }
+    if ch == b'^' {
+        c.pos += 1
+        let st = rxc_add_state(inout re, RX_BOL(), 0, -1, -1, -1)
+        let ph = rxc_new_patch(inout c, st, 0)
+        return RxFrag { start: st, patch_head: ph }
+    }
+    if ch == b'$' {
+        c.pos += 1
+        let st = rxc_add_state(inout re, RX_EOL(), 0, -1, -1, -1)
+        let ph = rxc_new_patch(inout c, st, 0)
+        return RxFrag { start: st, patch_head: ph }
+    }
+    if ch == b'\\' {
+        c.pos += 1
+        if c.pos >= c.pat.len {
+            rxc_fail(inout c, "trailing backslash escape", off)
+            return RxFrag { start: -1, patch_head: -1 }
+        }
+        let e = c.pat[c.pos]
+        if e == b'd' or e == b'D' or e == b'w' or e == b'W' or e == b's' or e == b'S' {
+            c.pos += 1
+            var bits: [u64; 4] = [0; 4]
+            rxc_bits_fill_shorthand(inout bits, e)
+            let cid = rxc_push_class(inout re, bits)
+            let st = rxc_add_state(inout re, RX_CLASS(), 0, cid, -1, -1)
+            let ph = rxc_new_patch(inout c, st, 0)
+            return RxFrag { start: st, patch_head: ph }
+        }
+        let b = rxc_parse_escape_byte(inout c, off)
+        if c.has_err { return RxFrag { start: -1, patch_head: -1 } }
+        let st = rxc_add_state(inout re, RX_LIT(), b, -1, -1, -1)
+        let ph = rxc_new_patch(inout c, st, 0)
+        return RxFrag { start: st, patch_head: ph }
+    }
+    c.pos += 1
+    let st = rxc_add_state(inout re, RX_LIT(), ch, -1, -1, -1)
+    let ph = rxc_new_patch(inout c, st, 0)
+    return RxFrag { start: st, patch_head: ph }
+}
+
+fn rxc_parse_quant(c: inout RxCompiler, re: inout Regex) -> RxFrag {
+    var frag = rxc_parse_atom(inout c, inout re)
+    if c.has_err { return frag }
+    while c.pos < c.pat.len {
+        let q = c.pat[c.pos]
+        if q != b'*' and q != b'+' and q != b'?' {
+            break
+        }
+        let q_off = c.pos
+        c.pos += 1
+        var lazy = false
+        if c.pos < c.pat.len and c.pat[c.pos] == b'?' {
+            lazy = true
+            c.pos += 1
+        }
+        if frag.start < 0 {
+            rxc_fail(inout c, "quantifier has nothing to repeat", q_off)
+            return RxFrag { start: -1, patch_head: -1 }
+        }
+        if q == b'*' {
+            var sp: i32 = 0
+            var exit_which: i32 = 1
+            if lazy {
+                sp = rxc_add_state(inout re, RX_SPLIT(), 0, -1, -1, frag.start)
+                exit_which = 0
+            } else {
+                sp = rxc_add_state(inout re, RX_SPLIT(), 0, -1, frag.start, -1)
+                exit_which = 1
+            }
+            rxc_patch(c, inout re, frag.patch_head, sp)
+            let ph = rxc_new_patch(inout c, sp, exit_which)
+            frag = RxFrag { start: sp, patch_head: ph }
+        } else if q == b'+' {
+            var sp: i32 = 0
+            var exit_which: i32 = 1
+            if lazy {
+                sp = rxc_add_state(inout re, RX_SPLIT(), 0, -1, -1, frag.start)
+                exit_which = 0
+            } else {
+                sp = rxc_add_state(inout re, RX_SPLIT(), 0, -1, frag.start, -1)
+                exit_which = 1
+            }
+            rxc_patch(c, inout re, frag.patch_head, sp)
+            let ph = rxc_new_patch(inout c, sp, exit_which)
+            frag = RxFrag { start: frag.start, patch_head: ph }
+        } else {
+            var sp: i32 = 0
+            var exit_which: i32 = 1
+            if lazy {
+                sp = rxc_add_state(inout re, RX_SPLIT(), 0, -1, -1, frag.start)
+                exit_which = 0
+            } else {
+                sp = rxc_add_state(inout re, RX_SPLIT(), 0, -1, frag.start, -1)
+                exit_which = 1
+            }
+            let p_skip = rxc_new_patch(inout c, sp, exit_which)
+            let ph = rxc_append_patch(inout c, frag.patch_head, p_skip)
+            frag = RxFrag { start: sp, patch_head: ph }
+        }
+    }
+    return frag
+}
+
+fn rxc_parse_concat(c: inout RxCompiler, re: inout Regex) -> RxFrag {
+    var has_any = false
+    var acc = RxFrag { start: -1, patch_head: -1 }
+    while c.pos < c.pat.len {
+        let ch = c.pat[c.pos]
+        if ch == b'|' or ch == b')' {
+            break
+        }
+        let next_f = rxc_parse_quant(inout c, inout re)
+        if c.has_err { return acc }
+        if not has_any {
+            acc = next_f
+            has_any = true
+        } else {
+            rxc_patch(c, inout re, acc.patch_head, next_f.start)
+            acc = RxFrag { start: acc.start, patch_head: next_f.patch_head }
+        }
+    }
+    if not has_any {
+        let sp = rxc_add_state(inout re, RX_SPLIT(), 0, -1, -1, -1)
+        // Represent empty sequence as a single pass-through state (reuse RX_BOL? No, use RX_SPLIT with out1=-1 skipped cleanly)
+        let ph = rxc_new_patch(inout c, sp, 0)
+        return RxFrag { start: sp, patch_head: ph }
+    }
+    return acc
+}
+
+fn rxc_parse_alt(c: inout RxCompiler, re: inout Regex) -> RxFrag {
+    var left = rxc_parse_concat(inout c, inout re)
+    if c.has_err { return left }
+    while c.pos < c.pat.len and c.pat[c.pos] == b'|' {
+        c.pos += 1
+        let right = rxc_parse_concat(inout c, inout re)
+        if c.has_err { return left }
+        let sp = rxc_add_state(inout re, RX_SPLIT(), 0, -1, left.start, right.start)
+        let ph = rxc_append_patch(inout c, left.patch_head, right.patch_head)
+        left = RxFrag { start: sp, patch_head: ph }
+    }
+    return left
+}
+
+struct RxScratch {
+    seen: Vec[i32],
+    gen: i32,
+    dfs_s: Vec[i32],
+    dfs_st: Vec[usize],
+}
+
+fn rx_add_thread(
+    states: [RxState],
+    text: [u8],
+    pos: usize,
+    init_state: i32,
+    init_start: usize,
+    sc: inout RxScratch,
+    out_s: inout Vec[i32],
+    out_st: inout Vec[usize],
+    found: inout bool,
+    best_s: inout usize,
+    best_e: inout usize,
+) -> bool {
+    if init_state < 0 { return false }
+    sc.dfs_s.clear()
+    sc.dfs_st.clear()
+    sc.dfs_s.push(init_state)
+    sc.dfs_st.push(init_start)
+    while sc.dfs_s.len() > 0 {
+        let top = sc.dfs_s.len() - 1
+        let sid = sc.dfs_s.as_slice()[top]
+        let st_pos = sc.dfs_st.as_slice()[top]
+        let _p1 = sc.dfs_s.pop()
+        let _p2 = sc.dfs_st.pop()
+        if sid < 0 { continue }
+        let us = usize(sid)
+        if sc.seen.as_slice()[us] == sc.gen { continue }
+        sc.seen.set(us, sc.gen)
+        let node = states[us]
+        if node.op == RX_SPLIT() {
+            // LIFO push: push out1 first so out is visited first (preserves greedy vs lazy priority)
+            if node.out1 >= 0 {
+                sc.dfs_s.push(node.out1)
+                sc.dfs_st.push(st_pos)
+            }
+            if node.out >= 0 {
+                sc.dfs_s.push(node.out)
+                sc.dfs_st.push(st_pos)
+            }
+        } else if node.op == RX_BOL() {
+            if pos == 0 and node.out >= 0 {
+                sc.dfs_s.push(node.out)
+                sc.dfs_st.push(st_pos)
+            }
+        } else if node.op == RX_EOL() {
+            if pos == text.len and node.out >= 0 {
+                sc.dfs_s.push(node.out)
+                sc.dfs_st.push(st_pos)
+            }
+        } else if node.op == RX_MATCH() {
+            if not found or st_pos < best_s or (st_pos == best_s and pos >= best_e) {
+                found = true
+                best_s = st_pos
+                best_e = pos
+            }
+            // Cut off lower-priority branches at this step (Pike VM leftmost-first invariant)
+            return true
+        } else {
+            out_s.push(sid)
+            out_st.push(st_pos)
+        }
+    }
+    return false
+}
+
+fn rx_exec_from(re: let Regex, text: [u8], from_pos: usize) -> Option[RegexMatch] {
+    let states = re.states.as_slice()
+    let classes = re.classes.as_slice()
+    let nstates = states.len
+    if nstates == 0 or from_pos > text.len {
+        return None
+    }
+    var cur_s = Vec[i32].with_cap(nstates)
+    var cur_st = Vec[usize].with_cap(nstates)
+    var nxt_s = Vec[i32].with_cap(nstates)
+    var nxt_st = Vec[usize].with_cap(nstates)
+    var seen_v = Vec[i32].with_cap(nstates)
+    var si: usize = 0
+    while si < nstates {
+        seen_v.push(0)
+        si += 1
+    }
+    var sc = RxScratch {
+        seen: sink seen_v,
+        gen: 0,
+        dfs_s: Vec[i32].with_cap(nstates),
+        dfs_st: Vec[usize].with_cap(nstates),
+    }
+
+    var found = false
+    var best_s: usize = 0
+    var best_e: usize = 0
+
+    var pos = from_pos
+    while pos <= text.len {
+        // Build active thread list for `pos` from `cur_s` + (if no match yet) new unanchored start at `pos`
+        nxt_s.clear()
+        nxt_st.clear()
+        sc.gen += 1
+        var matched_here = false
+        var ci: usize = 0
+        while ci < cur_s.len() {
+            let sid = cur_s.as_slice()[ci]
+            let stp = cur_st.as_slice()[ci]
+            if found and stp > best_s {
+                break
+            }
+            if rx_add_thread(states, text, pos, sid, stp, inout sc, inout nxt_s, inout nxt_st, inout found, inout best_s, inout best_e) {
+                matched_here = true
+                break
+            }
+            ci += 1
+        }
+        if not found and not matched_here {
+            let _m = rx_add_thread(states, text, pos, re.start, pos, inout sc, inout nxt_s, inout nxt_st, inout found, inout best_s, inout best_e)
+        }
+
+        // Swap active list (`nxt` -> `cur`) and advance matching consuming transitions on `text[pos]`
+        cur_s.clear()
+        cur_st.clear()
+        if pos == text.len {
+            break
+        }
+        let b = text[pos]
+        ci = 0
+        while ci < nxt_s.len() {
+            let sid = nxt_s.as_slice()[ci]
+            let stp = nxt_st.as_slice()[ci]
+            let node = states[usize(sid)]
+            var ok = false
+            if node.op == RX_LIT() {
+                ok = node.ch == b
+            } else if node.op == RX_ANY() {
+                ok = b != b'\n'
+            } else if node.op == RX_CLASS() {
+                ok = rxc_class_match(classes, node.class_idx, b)
+            }
+            if ok and node.out >= 0 {
+                cur_s.push(node.out)
+                cur_st.push(stp)
+            }
+            ci += 1
+        }
+        if found and cur_s.len() == 0 {
+            break
+        }
+        pos += 1
+    }
+
+    if not found {
+        return None
+    }
+    return Some(RegexMatch { start: best_s, end: best_e })
+}
+
+impl Regex {
+    pub fn compile(pattern: [u8]) -> Result[Regex, RegexError] {
+        var re = Regex {
+            states: Vec[RxState].new(),
+            classes: Vec[u64].new(),
+            start: -1,
+        }
+        var c = RxCompiler {
+            pat: pattern,
+            pos: 0,
+            depth: 0,
+            patch_target: Vec[i32].new(),
+            patch_next: Vec[i32].new(),
+            has_err: false,
+            err: RegexError { msg: "", offset: 0 },
+        }
+        let frag = rxc_parse_alt(inout c, inout re)
+        if c.has_err {
+            return Err(c.err)
+        }
+        if c.pos < c.pat.len {
+            return Err(RegexError { msg: "unmatched ')'", offset: c.pos })
+        }
+        let m_st = rxc_add_state(inout re, RX_MATCH(), 0, -1, -1, -1)
+        rxc_patch(c, inout re, frag.patch_head, m_st)
+        re.start = frag.start
+        return Ok(re)
+    }
+
+    pub fn is_match(self, text: [u8]) -> bool {
+        match rx_exec_from(self, text, 0) {
+            Some(_) => { return true }
+            None => { return false }
+        }
+    }
+
+    pub fn find(self, text: [u8]) -> Option[RegexMatch] {
+        return rx_exec_from(self, text, 0)
+    }
+
+    pub fn find_all(self, text: [u8]) -> Vec[RegexMatch] {
+        var out = Vec[RegexMatch].new()
+        var pos: usize = 0
+        while pos <= text.len {
+            var got = false
+            var ms: usize = 0
+            var me: usize = 0
+            match rx_exec_from(self, text, pos) {
+                Some(m) => { got = true; ms = m.start; me = m.end }
+                None => {}
+            }
+            if not got { break }
+            out.push(RegexMatch { start: ms, end: me })
+            if me == ms {
+                if ms >= text.len { break }
+                pos = ms + 1
+            } else {
+                pos = me
+            }
+        }
+        return out
+    }
+
+    pub fn replace_all(self, text: [u8], repl: [u8]) -> String {
+        var out = String.with_cap(text.len)
+        var pos: usize = 0
+        while pos <= text.len {
+            var got = false
+            var ms: usize = 0
+            var me: usize = 0
+            match rx_exec_from(self, text, pos) {
+                Some(m) => { got = true; ms = m.start; me = m.end }
+                None => {}
+            }
+            if not got {
+                if pos < text.len {
+                    out.push_str(text[pos..text.len])
+                }
+                break
+            }
+            if ms > pos {
+                out.push_str(text[pos..ms])
+            }
+            out.push_str(repl)
+            if me == ms {
+                if ms >= text.len { break }
+                out.push_byte(text[ms])
+                pos = ms + 1
+            } else {
+                pos = me
+            }
+        }
+        return out
+    }
+}

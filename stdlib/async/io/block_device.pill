@@ -1,0 +1,416 @@
+// stdlib/async/io/block_device.pill — Windows IOCP overlapped AsyncBlockDevice backend
+// Automatically swapped for stdlib/async/io/block_device_linux.pill when building with --target=linux.
+
+import std.core.alloc { * }
+import std.core.fs { FILE_RDONLY, FILE_WRONLY, FILE_RDWR, FILE_CREAT, FILE_TRUNC, FILE_DIRECT, FILE_SYNC }
+import std.io.block { PAGE_SIZE, PageBuf, IoError }
+import std.io.async_block { IoCompletion, io_completion_zero }
+
+extern "C" fn CreateFileW(
+    lpFileName: *u16,
+    dwDesiredAccess: u32,
+    dwShareMode: u32,
+    lpSecurityAttributes: *mut u8,
+    dwCreationDisposition: u32,
+    dwFlagsAndAttributes: u32,
+    hTemplateFile: i64,
+) -> i64
+extern "C" fn CreateIoCompletionPort(
+    fileHandle: i64,
+    existingCompletionPort: i64,
+    completionKey: u64,
+    numberOfConcurrentThreads: u32,
+) -> i64
+extern "C" fn ReadFile(
+    hFile: i64,
+    lpBuffer: *mut u8,
+    nNumberOfBytesToRead: u32,
+    lpNumberOfBytesRead: *mut u32,
+    lpOverlapped: *mut u8,
+) -> i32
+extern "C" fn WriteFile(
+    hFile: i64,
+    lpBuffer: *u8,
+    nNumberOfBytesToWrite: u32,
+    lpNumberOfBytesWritten: *mut u32,
+    lpOverlapped: *mut u8,
+) -> i32
+extern "C" fn FlushFileBuffers(hFile: i64) -> i32
+extern "C" fn PostQueuedCompletionStatus(
+    completionPort: i64,
+    dwNumberOfBytesTransferred: u32,
+    dwCompletionKey: u64,
+    lpOverlapped: *mut u8,
+) -> i32
+extern "C" fn GetQueuedCompletionStatusEx(
+    completionPort: i64,
+    lpCompletionPortEntries: *mut u8,
+    ulCount: u32,
+    ulNumEntriesRemoved: *mut u32,
+    dwMilliseconds: u32,
+    fAlertable: i32,
+) -> i32
+extern "C" fn CancelIoEx(hFile: i64, lpOverlapped: *mut u8) -> i32
+extern "C" fn CloseHandle(hObject: i64) -> i32
+extern "C" fn GetLastError() -> u32
+
+const ASYNC_WIN_MAGIC: u64 = 0x50494C4C494F4331
+const MAX_PENDING_OPS: usize = 256
+const MAX_PAGE_ID: u64 = 0x0007FFFFFFFFFFFF
+const INVALID_HANDLE: i64 = -1
+
+const OP_KIND_READ: i32 = 1
+const OP_KIND_WRITE: i32 = 2
+const OP_KIND_SYNC: i32 = 3
+
+// OVERLAPPED (32 bytes @ offset 0) + request tracking metadata.
+struct AsyncWinOp {
+    internal: u64,
+    internal_high: u64,
+    off_lo: u32,
+    off_hi: u32,
+    h_event: i64,
+    req_id: u64,
+    kind: i32,
+    in_use: i32,
+    sync_err: u32,
+    pad: u32,
+}
+
+// Win64 OVERLAPPED_ENTRY (32 bytes)
+struct OvEntry {
+    completion_key: u64,
+    lp_overlapped: *mut AsyncWinOp,
+    internal: u64,
+    bytes: u32,
+    pad: u32,
+}
+
+struct AsyncIocpInner {
+    magic: u64,
+    h_file: i64,
+    iocp: i64,
+    in_flight: u32,
+    pad: u32,
+    ops: *mut AsyncWinOp,
+}
+
+pub struct AsyncFileDevice {
+    priv inner: *mut AsyncIocpInner,
+}
+
+fn map_win_err(ec: u32) -> IoError {
+    if ec == 0 { return IoError.Ok }
+    if ec == 5 { return IoError.Perm }
+    if ec == 112 { return IoError.NoSpace }
+    if ec == 38 { return IoError.Eof }
+    return IoError.Unknown
+}
+
+fn win_utf8_to_utf16(s: [u8], out_len: inout usize) -> *mut u16 {
+    let max_u16 = s.len * 2 + 2
+    unsafe {
+        let buf = pill_alloc_zeroed(max_u16 * 2, 2) as *mut u16
+        if (buf as usize) == 0 { out_len = 0; return buf }
+        var i: usize = 0
+        var n: usize = 0
+        while i < s.len {
+            let b0 = u32(s[i])
+            if b0 < 0x80 {
+                buf[n] = u16(b0); n += 1; i += 1
+            } else if (b0 & 0xE0) == 0xC0 and i + 1 < s.len {
+                let cp = ((b0 & 0x1F) << 6) | (u32(s[i + 1]) & 0x3F)
+                buf[n] = u16(cp); n += 1; i += 2
+            } else if (b0 & 0xF0) == 0xE0 and i + 2 < s.len {
+                let cp = ((b0 & 0x0F) << 12) | ((u32(s[i + 1]) & 0x3F) << 6) | (u32(s[i + 2]) & 0x3F)
+                buf[n] = u16(cp); n += 1; i += 3
+            } else if (b0 & 0xF8) == 0xF0 and i + 3 < s.len {
+                let cp = ((b0 & 0x07) << 18) | ((u32(s[i + 1]) & 0x3F) << 12) | ((u32(s[i + 2]) & 0x3F) << 6) | (u32(s[i + 3]) & 0x3F)
+                let v = cp - 0x10000
+                buf[n] = u16(0xD800 + (v >> 10)); n += 1
+                buf[n] = u16(0xDC00 + (v & 0x3FF)); n += 1
+                i += 4
+            } else {
+                buf[n] = u16(0xFFFD); n += 1; i += 1
+            }
+        }
+        buf[n] = 0
+        out_len = max_u16
+        return buf
+    }
+}
+
+fn win_alloc_op(p: *mut AsyncIocpInner, req_id: u64, kind: i32, off: u64) -> *mut AsyncWinOp {
+    unsafe {
+        var i: usize = 0
+        while i < MAX_PENDING_OPS {
+            if p[0].ops[i].in_use == 0 {
+                p[0].ops[i] = AsyncWinOp {
+                    internal: 0,
+                    internal_high: 0,
+                    off_lo: u32(off & 0xFFFFFFFF),
+                    off_hi: u32(off >> 32),
+                    h_event: 0,
+                    req_id: req_id,
+                    kind: kind,
+                    in_use: 1,
+                    sync_err: 0,
+                    pad: 0,
+                }
+                return &p[0].ops[i]
+            }
+            i += 1
+        }
+        return 0 as *mut AsyncWinOp
+    }
+}
+
+fn win_cleanup_inner(p: *mut AsyncIocpInner) {
+    unsafe {
+        if p[0].h_file != INVALID_HANDLE and p[0].h_file != 0 {
+            if p[0].in_flight > 0 {
+                let _cn = CancelIoEx(p[0].h_file, 0 as *mut u8)
+            }
+            let _c = CloseHandle(p[0].h_file)
+        }
+        if p[0].iocp != 0 {
+            let _c = CloseHandle(p[0].iocp)
+        }
+        if (p[0].ops as usize) != 0 {
+            let osz = @size_of(AsyncWinOp)
+            pill_alloc_free(p[0].ops as *mut u8, MAX_PENDING_OPS * usize(osz), 8)
+        }
+    }
+}
+
+pub fn async_file_open(path: [u8], flags: u32, _queue_depth: u32) -> AsyncFileDevice {
+    let mode = flags & 3
+    if mode == 3 {
+        return AsyncFileDevice { inner: unsafe { 0 as *mut AsyncIocpInner } }
+    }
+    var access: u32 = 0x80000000 // GENERIC_READ
+    if mode == FILE_WRONLY() { access = 0x40000000 }
+    else if mode == FILE_RDWR() { access = 0xC0000000 }
+
+    let has_creat = (flags & FILE_CREAT()) != 0
+    let has_trunc = (flags & FILE_TRUNC()) != 0
+    var disp: u32 = 3 // OPEN_EXISTING
+    if has_creat and has_trunc { disp = 2 }       // CREATE_ALWAYS
+    else if has_creat { disp = 4 }                // OPEN_ALWAYS
+    else if has_trunc { disp = 5 }                // TRUNCATE_EXISTING
+
+    // FILE_ATTRIBUTE_NORMAL (0x80) | FILE_FLAG_OVERLAPPED (0x40000000)
+    var attrs: u32 = 0x40000080
+    if (flags & FILE_SYNC()) != 0 { attrs = attrs | 0x80000000 } // FILE_FLAG_WRITE_THROUGH
+    let _unused_direct = flags & FILE_DIRECT()
+
+    var wlen: usize = 0
+    let wp = win_utf8_to_utf16(path, inout wlen)
+    if (wp as usize) == 0 {
+        return AsyncFileDevice { inner: unsafe { 0 as *mut AsyncIocpInner } }
+    }
+    unsafe {
+        let h = CreateFileW(wp as *u16, access, 3, 0 as *mut u8, disp, attrs, 0)
+        pill_alloc_free(wp as *mut u8, wlen * 2, 2)
+        if h == INVALID_HANDLE or h == 0 {
+            return AsyncFileDevice { inner: 0 as *mut AsyncIocpInner }
+        }
+        let iocp = CreateIoCompletionPort(h, 0, 0, 0)
+        if iocp == 0 {
+            let _c = CloseHandle(h)
+            return AsyncFileDevice { inner: 0 as *mut AsyncIocpInner }
+        }
+        let osz = @size_of(AsyncWinOp)
+        let ops = pill_alloc_zeroed(MAX_PENDING_OPS * usize(osz), 8) as *mut AsyncWinOp
+        let isz = @size_of(AsyncIocpInner)
+        let p = pill_alloc_zeroed(usize(isz), 8) as *mut AsyncIocpInner
+        if (ops as usize) == 0 or (p as usize) == 0 {
+            if (ops as usize) != 0 { pill_alloc_free(ops as *mut u8, MAX_PENDING_OPS * usize(osz), 8) }
+            if (p as usize) != 0 { pill_alloc_free(p as *mut u8, usize(isz), 8) }
+            let _c1 = CloseHandle(h)
+            let _c2 = CloseHandle(iocp)
+            return AsyncFileDevice { inner: 0 as *mut AsyncIocpInner }
+        }
+        p[0] = AsyncIocpInner {
+            magic: ASYNC_WIN_MAGIC,
+            h_file: h,
+            iocp: iocp,
+            in_flight: 0,
+            pad: 0,
+            ops: ops,
+        }
+        return AsyncFileDevice { inner: p }
+    }
+}
+
+pub fn async_file_close(d: inout AsyncFileDevice) -> IoError {
+    if (d.inner as usize) == 0 { return IoError.Ok }
+    unsafe {
+        let p = d.inner
+        if p[0].magic == ASYNC_WIN_MAGIC {
+            p[0].magic = 0
+            win_cleanup_inner(p)
+        }
+        let isz = @size_of(AsyncIocpInner)
+        pill_alloc_free(p as *mut u8, usize(isz), 8)
+        d.inner = 0 as *mut AsyncIocpInner
+    }
+    return IoError.Ok
+}
+
+impl AsyncFileDevice {
+    pub fn is_valid(self) -> bool {
+        if (self.inner as usize) == 0 { return false }
+        unsafe { return self.inner[0].magic == ASYNC_WIN_MAGIC }
+    }
+
+    pub fn handle(self) -> u64 {
+        return u64(self.inner as usize)
+    }
+}
+
+impl Drop for AsyncFileDevice {
+    fn drop(sink self) {
+        if (self.inner as usize) == 0 { return }
+        unsafe {
+            let p = self.inner
+            if p[0].magic == ASYNC_WIN_MAGIC {
+                p[0].magic = 0
+                win_cleanup_inner(p)
+            }
+            let isz = @size_of(AsyncIocpInner)
+            pill_alloc_free(p as *mut u8, usize(isz), 8)
+        }
+    }
+}
+
+pub fn async_os_submit_read(dev: u64, req_id: u64, page_id: u64, dst: *mut PageBuf) -> IoError {
+    if dev == 0 or (dst as usize) == 0 { return IoError.Unknown }
+    if page_id > MAX_PAGE_ID { return IoError.Eof }
+    unsafe {
+        let p = dev as *mut AsyncIocpInner
+        if p[0].magic != ASYNC_WIN_MAGIC { return IoError.Unknown }
+        let op = win_alloc_op(p, req_id, OP_KIND_READ, page_id * PAGE_SIZE)
+        if (op as usize) == 0 { return IoError.NoSpace }
+        var dummy: u32 = 0
+        // Without FILE_SKIP_COMPLETION_PORT_ON_SUCCESS, both TRUE and ERROR_IO_PENDING (997) post to IOCP.
+        let ok = ReadFile(p[0].h_file, &dst[0].data[0], u32(PAGE_SIZE), &dummy, op as *mut u8)
+        if ok == 0 {
+            let ec = GetLastError()
+            if ec != 997 {
+                op[0].in_use = 0
+                return map_win_err(ec)
+            }
+        }
+        p[0].in_flight += 1
+        return IoError.Ok
+    }
+}
+
+pub fn async_os_submit_write(dev: u64, req_id: u64, page_id: u64, src: *PageBuf) -> IoError {
+    if dev == 0 or (src as usize) == 0 { return IoError.Unknown }
+    if page_id > MAX_PAGE_ID { return IoError.NoSpace }
+    unsafe {
+        let p = dev as *mut AsyncIocpInner
+        if p[0].magic != ASYNC_WIN_MAGIC { return IoError.Unknown }
+        let op = win_alloc_op(p, req_id, OP_KIND_WRITE, page_id * PAGE_SIZE)
+        if (op as usize) == 0 { return IoError.NoSpace }
+        var dummy: u32 = 0
+        let ok = WriteFile(p[0].h_file, (&src[0].data[0]) as *u8, u32(PAGE_SIZE), &dummy, op as *mut u8)
+        if ok == 0 {
+            let ec = GetLastError()
+            if ec != 997 {
+                op[0].in_use = 0
+                return map_win_err(ec)
+            }
+        }
+        p[0].in_flight += 1
+        return IoError.Ok
+    }
+}
+
+pub fn async_os_submit_sync(dev: u64, req_id: u64) -> IoError {
+    if dev == 0 { return IoError.Unknown }
+    unsafe {
+        let p = dev as *mut AsyncIocpInner
+        if p[0].magic != ASYNC_WIN_MAGIC { return IoError.Unknown }
+        let op = win_alloc_op(p, req_id, OP_KIND_SYNC, 0)
+        if (op as usize) == 0 { return IoError.NoSpace }
+        if FlushFileBuffers(p[0].h_file) == 0 {
+            op[0].sync_err = GetLastError()
+        }
+        let posted = PostQueuedCompletionStatus(p[0].iocp, 0, 0, op as *mut u8)
+        if posted == 0 {
+            op[0].in_use = 0
+            return map_win_err(GetLastError())
+        }
+        p[0].in_flight += 1
+        return IoError.Ok
+    }
+}
+
+pub fn async_os_flush_and_poll(dev: u64, completions: inout [IoCompletion; 64], min_complete: u64) -> u64 {
+    if dev == 0 { return 0 }
+    unsafe {
+        let p = dev as *mut AsyncIocpInner
+        if p[0].magic != ASYNC_WIN_MAGIC { return 0 }
+        var target = min_complete
+        if target > 64 { target = 64 }
+        if target > u64(p[0].in_flight) { target = u64(p[0].in_flight) }
+        var entries: [OvEntry; 64] = [OvEntry {
+            completion_key: 0, lp_overlapped: 0 as *mut AsyncWinOp, internal: 0, bytes: 0, pad: 0,
+        }; 64]
+        var got: u64 = 0
+        while got < 64 {
+            let max_rem = u32(64 - got)
+            var timeout: u32 = 0
+            if got < target { timeout = 0xFFFFFFFF }
+            var removed: u32 = 0
+            let ok = GetQueuedCompletionStatusEx(p[0].iocp, (&entries[0]) as *mut u8, max_rem, &removed, timeout, 0)
+            if ok == 0 { break }
+            if removed == 0 { break }
+            var i: u32 = 0
+            while i < removed and got < 64 {
+                let ent = entries[usize(i)]
+                var comp = io_completion_zero()
+                let op = ent.lp_overlapped
+                if (op as usize) != 0 and op[0].in_use != 0 {
+                    comp.req_id = op[0].req_id
+                    let kind = op[0].kind
+                    let serr = op[0].sync_err
+                    op[0].in_use = 0
+                    if kind == OP_KIND_SYNC {
+                        comp.bytes = 0
+                        comp.err = map_win_err(serr)
+                    } else {
+                        let nt = i32(ent.internal & 0xFFFFFFFF)
+                        if nt == -1073741807 { // STATUS_END_OF_FILE (0xC0000011)
+                            comp.err = IoError.Eof
+                            comp.bytes = 0
+                        } else if nt < 0 {
+                            comp.err = IoError.Unknown
+                            comp.bytes = 0
+                        } else {
+                            comp.bytes = ent.bytes
+                            if kind == OP_KIND_READ {
+                                if ent.bytes == 0 { comp.err = IoError.Eof }
+                                else if u64(ent.bytes) < PAGE_SIZE { comp.err = IoError.ShortRead }
+                                else { comp.err = IoError.Ok }
+                            } else if u64(ent.bytes) < PAGE_SIZE {
+                                comp.err = IoError.ShortWrite
+                            } else {
+                                comp.err = IoError.Ok
+                            }
+                        }
+                    }
+                }
+                completions[usize(got)] = comp
+                got += 1
+                if p[0].in_flight > 0 { p[0].in_flight -= 1 }
+                i += 1
+            }
+            if got >= target { break }
+        }
+        return got
+    }
+}

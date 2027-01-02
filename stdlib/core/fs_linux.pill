@@ -6,8 +6,29 @@ import std.core.alloc { * }
 extern "C" fn open(path: *u8, flags: i32, mode: i32) -> i32
 extern "C" fn read(fd: i32, buf: *mut u8, len: usize) -> i64
 extern "C" fn write(fd: i32, buf: *u8, len: usize) -> i64
+extern "C" fn pread64(fd: i32, buf: *mut u8, len: usize, offset: i64) -> i64
+extern "C" fn pwrite64(fd: i32, buf: *u8, len: usize, offset: i64) -> i64
 extern "C" fn close(fd: i32) -> i32
 extern "C" fn lseek(fd: i32, off: i64, whence: i32) -> i64
+extern "C" fn flock(fd: i32, op: i32) -> i32
+extern "C" fn fsync(fd: i32) -> i32
+extern "C" fn fdatasync(fd: i32) -> i32
+extern "C" fn ftruncate(fd: i32, length: i64) -> i32
+extern "C" fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32
+extern "C" fn rename(old_path: *u8, new_path: *u8) -> i32
+
+pub pea fn FILE_RDONLY() -> u32 { return 0 }
+pub pea fn FILE_WRONLY() -> u32 { return 1 }
+pub pea fn FILE_RDWR() -> u32   { return 2 }
+pub pea fn FILE_CREAT() -> u32  { return 4 }
+pub pea fn FILE_TRUNC() -> u32  { return 8 }
+pub pea fn FILE_DIRECT() -> u32 { return 16 }
+pub pea fn FILE_SYNC() -> u32   { return 32 }
+
+pub struct File {
+    pub fd: i64,
+    pub valid: bool,
+}
 
 pub struct FsBytes {
     pub ok: bool,
@@ -30,6 +51,159 @@ fn fs_cstr_alloc(s: [u8]) -> *mut u8 {
         }
         p[s.len] = 0
         return p
+    }
+}
+
+pub fn file_open(path: [u8], flags: u32) -> File {
+    if path.len == 0 {
+        return File { fd: -1, valid: false }
+    }
+    let cp = fs_cstr_alloc(path)
+    if (cp as usize) == 0 {
+        return File { fd: -1, valid: false }
+    }
+    let acc_mode = flags & 3
+    if acc_mode == 3 {
+        return File { fd: -1, valid: false }
+    }
+    var os_flags: i32 = i32(acc_mode)
+    if (flags & FILE_CREAT()) != 0 { os_flags = os_flags | 0x40 }     // O_CREAT
+    if (flags & FILE_TRUNC()) != 0 { os_flags = os_flags | 0x200 }    // O_TRUNC
+    if (flags & FILE_DIRECT()) != 0 { os_flags = os_flags | 0x4000 }  // O_DIRECT
+    if (flags & FILE_SYNC()) != 0 { os_flags = os_flags | 0x101000 }  // O_SYNC
+    // SAFETY: `cp` is NUL-terminated and freed right after `open`; mode 0644 = 420.
+    unsafe {
+        let fd = open(cp as *u8, os_flags, 420)
+        pill_alloc_free(cp, path.len + 1, 1)
+        if fd < 0 {
+            return File { fd: -1, valid: false }
+        }
+        return File { fd: i64(fd), valid: true }
+    }
+}
+
+pub fn file_close(f: inout File) -> i64 {
+    if not f.valid or f.fd < 0 {
+        return -9
+    }
+    let rc = unsafe { close(i32(f.fd)) }
+    f.fd = -1
+    f.valid = false
+    return i64(rc)
+}
+
+pub fn file_pread(f: let File, buf: *mut u8, len: u64, offset: u64) -> i64 {
+    if not f.valid or f.fd < 0 { return -9 }
+    if len == 0 { return 0 }
+    if (buf as usize) == 0 { return -22 }
+    if offset > 0x7FFFFFFFFFFFFFFE or len > 0x7FFFFFFFFFFFFFFE or len > 0x7FFFFFFFFFFFFFFE - offset { return -22 }
+    var total: u64 = 0
+    // SAFETY: caller guarantees `buf` is writable for `len` bytes.
+    unsafe {
+        while total < len {
+            let dst = ((buf as usize) + usize(total)) as *mut u8
+            let n = pread64(i32(f.fd), dst, usize(len - total), i64(offset + total))
+            if n == -4 { continue } // -EINTR
+            if n < 0 {
+                if total > 0 { break }
+                return n
+            }
+            if n == 0 { break }
+            total += u64(n)
+        }
+    }
+    return i64(total)
+}
+
+pub fn file_pwrite(f: let File, buf: *u8, len: u64, offset: u64) -> i64 {
+    if not f.valid or f.fd < 0 { return -9 }
+    if len == 0 { return 0 }
+    if (buf as usize) == 0 { return -22 }
+    if offset > 0x7FFFFFFFFFFFFFFE or len > 0x7FFFFFFFFFFFFFFE or len > 0x7FFFFFFFFFFFFFFE - offset { return -22 }
+    var total: u64 = 0
+    // SAFETY: caller guarantees `buf` is readable for `len` bytes.
+    unsafe {
+        while total < len {
+            let src = ((buf as usize) + usize(total)) as *u8
+            let n = pwrite64(i32(f.fd), src, usize(len - total), i64(offset + total))
+            if n == -4 { continue } // -EINTR
+            if n < 0 {
+                if total > 0 { break }
+                return n
+            }
+            if n == 0 { break }
+            total += u64(n)
+        }
+    }
+    return i64(total)
+}
+
+pub fn file_sync_data(f: let File) -> i64 {
+    if not f.valid or f.fd < 0 { return -9 }
+    return i64(unsafe { fdatasync(i32(f.fd)) })
+}
+
+pub fn file_sync_all(f: let File) -> i64 {
+    if not f.valid or f.fd < 0 { return -9 }
+    return i64(unsafe { fsync(i32(f.fd)) })
+}
+
+pub fn file_size(f: let File) -> i64 {
+    if not f.valid or f.fd < 0 { return -9 }
+    // SEEK_END = 2
+    return unsafe { lseek(i32(f.fd), 0, 2) }
+}
+
+pub fn file_truncate(f: let File, size: u64) -> i64 {
+    if not f.valid or f.fd < 0 { return -9 }
+    if size > 0x7FFFFFFFFFFFFFFE { return -22 }
+    return i64(unsafe { ftruncate(i32(f.fd), i64(size)) })
+}
+
+pub fn file_allocate(f: let File, size: u64) -> i64 {
+    if not f.valid or f.fd < 0 { return -9 }
+    if size > 0x7FFFFFFFFFFFFFFE { return -22 }
+    let rc = unsafe { fallocate(i32(f.fd), 0, 0, i64(size)) }
+    if rc == 0 { return 0 }
+    if rc == -95 or rc == -38 {
+        // -EOPNOTSUPP / -ENOSYS fallback: never shrink existing files.
+        let cur = file_size(f)
+        if cur < 0 { return cur }
+        if u64(cur) >= size { return 0 }
+        return file_truncate(f, size)
+    }
+    return i64(rc)
+}
+
+pub fn file_lock_exclusive(f: let File) -> i64 {
+    if not f.valid or f.fd < 0 { return -9 }
+    return i64(unsafe { flock(i32(f.fd), 2) }) // LOCK_EX
+}
+
+pub fn file_lock_shared(f: let File) -> i64 {
+    if not f.valid or f.fd < 0 { return -9 }
+    return i64(unsafe { flock(i32(f.fd), 1) }) // LOCK_SH
+}
+
+pub fn file_unlock(f: let File) -> i64 {
+    if not f.valid or f.fd < 0 { return -9 }
+    return i64(unsafe { flock(i32(f.fd), 8) }) // LOCK_UN
+}
+
+pub fn file_rename_atomic(old_path: [u8], new_path: [u8]) -> i64 {
+    if old_path.len == 0 or new_path.len == 0 { return -22 }
+    let co = fs_cstr_alloc(old_path)
+    if (co as usize) == 0 { return -12 }
+    let cn = fs_cstr_alloc(new_path)
+    if (cn as usize) == 0 {
+        unsafe { pill_alloc_free(co, old_path.len + 1, 1) }
+        return -12
+    }
+    unsafe {
+        let rc = rename(co as *u8, cn as *u8)
+        pill_alloc_free(co, old_path.len + 1, 1)
+        pill_alloc_free(cn, new_path.len + 1, 1)
+        return i64(rc)
     }
 }
 

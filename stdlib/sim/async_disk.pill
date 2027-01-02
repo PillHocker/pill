@@ -1,0 +1,224 @@
+// stdlib/sim/async_disk.pill — Deterministic async fault-injecting block device simulator
+// Wraps FaultSimDevice and reorders queued I/O completions via SplitMix64 Fisher-Yates shuffle.
+
+import std.core.alloc { * }
+import std.io.block { PAGE_SIZE, PageBuf, IoError, page_buf_zero }
+import std.io.async_block { IoCompletion, io_completion_zero }
+import std.sim.disk { FaultConfig, FaultSimDevice, sim_disk_init, sim_disk_crash, sim_disk_durable_hash, sim_read_page, sim_write_page, sim_sync }
+
+const ASYNC_SIM_MAGIC: u64 = 0x50494C4C41534931
+const MAX_QUEUED_OPS: usize = 256
+
+const SIM_OP_READ: i32 = 1
+const SIM_OP_WRITE: i32 = 2
+const SIM_OP_SYNC: i32 = 3
+
+struct SimPendingOp {
+    req_id: u64,
+    page_id: u64,
+    kind: i32,
+    pad: i32,
+    dst: *mut PageBuf,
+    src: *PageBuf,
+}
+
+struct AsyncFaultSimInner {
+    magic: u64,
+    rng_state: u64,
+    disk: FaultSimDevice,
+    q_len: usize,
+    queue: *mut SimPendingOp,
+}
+
+pub struct AsyncFaultSimDevice {
+    priv inner: *mut AsyncFaultSimInner,
+}
+
+fn asim_next_u64(p: *mut AsyncFaultSimInner) -> u64 {
+    unsafe {
+        p[0].rng_state = p[0].rng_state + 0x9E3779B97F4A7C15
+        var z = p[0].rng_state
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+        return z ^ (z >> 31)
+    }
+}
+
+pub fn async_sim_disk_new(seed: u64, cfg: FaultConfig) -> AsyncFaultSimDevice {
+    unsafe {
+        let qsz = @size_of(SimPendingOp)
+        let queue = pill_alloc_zeroed(MAX_QUEUED_OPS * usize(qsz), 8) as *mut SimPendingOp
+        let isz = @size_of(AsyncFaultSimInner)
+        let p = pill_alloc_zeroed(usize(isz), 8) as *mut AsyncFaultSimInner
+        if (queue as usize) == 0 or (p as usize) == 0 {
+            if (queue as usize) != 0 { pill_alloc_free(queue as *mut u8, MAX_QUEUED_OPS * usize(qsz), 8) }
+            if (p as usize) != 0 { pill_alloc_free(p as *mut u8, usize(isz), 8) }
+            return AsyncFaultSimDevice { inner: 0 as *mut AsyncFaultSimInner }
+        }
+        p[0] = AsyncFaultSimInner {
+            magic: ASYNC_SIM_MAGIC,
+            rng_state: seed ^ 0xA5A55A5A3C3CC3C3,
+            disk: sim_disk_init(seed, cfg),
+            q_len: 0,
+            queue: queue,
+        }
+        return AsyncFaultSimDevice { inner: p }
+    }
+}
+
+impl AsyncFaultSimDevice {
+    pub fn is_valid(self) -> bool {
+        if (self.inner as usize) == 0 { return false }
+        unsafe { return self.inner[0].magic == ASYNC_SIM_MAGIC }
+    }
+
+    pub fn handle(self) -> u64 {
+        return u64(self.inner as usize)
+    }
+
+    pub fn sync_handle(self) -> u64 {
+        if (self.inner as usize) == 0 { return 0 }
+        unsafe { return self.inner[0].disk.handle() }
+    }
+}
+
+impl Drop for AsyncFaultSimDevice {
+    fn drop(sink self) {
+        if (self.inner as usize) == 0 { return }
+        unsafe {
+            let p = self.inner
+            if p[0].magic == ASYNC_SIM_MAGIC {
+                p[0].magic = 0
+                if (p[0].queue as usize) != 0 {
+                    let qsz = @size_of(SimPendingOp)
+                    pill_alloc_free(p[0].queue as *mut u8, MAX_QUEUED_OPS * usize(qsz), 8)
+                }
+                // Explicitly drop nested FaultSimDevice before freeing outer heap struct.
+                let dp = ((&p[0].disk) as usize) as *mut FaultSimDevice
+                let _d: FaultSimDevice = dp[0]
+            }
+            let isz = @size_of(AsyncFaultSimInner)
+            pill_alloc_free(p as *mut u8, usize(isz), 8)
+        }
+    }
+}
+
+pub fn async_sim_disk_crash(d: inout AsyncFaultSimDevice) {
+    if not d.is_valid() { return }
+    unsafe {
+        d.inner[0].q_len = 0
+        sim_disk_crash(inout d.inner[0].disk)
+    }
+}
+
+pub fn async_sim_disk_durable_hash(d: let AsyncFaultSimDevice) -> u64 {
+    if not d.is_valid() { return 0 }
+    unsafe { return sim_disk_durable_hash(d.inner[0].disk) }
+}
+
+fn asim_enqueue(p: *mut AsyncFaultSimInner, op: SimPendingOp) -> IoError {
+    unsafe {
+        if p[0].q_len >= MAX_QUEUED_OPS { return IoError.NoSpace }
+        p[0].queue[p[0].q_len] = op
+        p[0].q_len += 1
+        return IoError.Ok
+    }
+}
+
+pub fn async_sim_submit_read(dev: u64, req_id: u64, page_id: u64, dst: *mut PageBuf) -> IoError {
+    if dev == 0 or (dst as usize) == 0 { return IoError.Unknown }
+    unsafe {
+        let p = dev as *mut AsyncFaultSimInner
+        if p[0].magic != ASYNC_SIM_MAGIC { return IoError.Unknown }
+        return asim_enqueue(p, SimPendingOp {
+            req_id: req_id, page_id: page_id, kind: SIM_OP_READ, pad: 0, dst: dst, src: 0 as *PageBuf,
+        })
+    }
+}
+
+pub fn async_sim_submit_write(dev: u64, req_id: u64, page_id: u64, src: *PageBuf) -> IoError {
+    if dev == 0 or (src as usize) == 0 { return IoError.Unknown }
+    unsafe {
+        let p = dev as *mut AsyncFaultSimInner
+        if p[0].magic != ASYNC_SIM_MAGIC { return IoError.Unknown }
+        return asim_enqueue(p, SimPendingOp {
+            req_id: req_id, page_id: page_id, kind: SIM_OP_WRITE, pad: 0, dst: 0 as *mut PageBuf, src: src,
+        })
+    }
+}
+
+pub fn async_sim_submit_sync(dev: u64, req_id: u64) -> IoError {
+    if dev == 0 { return IoError.Unknown }
+    unsafe {
+        let p = dev as *mut AsyncFaultSimInner
+        if p[0].magic != ASYNC_SIM_MAGIC { return IoError.Unknown }
+        return asim_enqueue(p, SimPendingOp {
+            req_id: req_id, page_id: 0, kind: SIM_OP_SYNC, pad: 0, dst: 0 as *mut PageBuf, src: 0 as *PageBuf,
+        })
+    }
+}
+
+pub fn async_sim_flush_and_poll(dev: u64, completions: inout [IoCompletion; 64], _min_complete: u64) -> u64 {
+    if dev == 0 { return 0 }
+    unsafe {
+        let p = dev as *mut AsyncFaultSimInner
+        if p[0].magic != ASYNC_SIM_MAGIC { return 0 }
+        let total = p[0].q_len
+        if total == 0 { return 0 }
+        var n = total
+        if n > 64 { n = 64 }
+
+        // Deterministic Fisher-Yates shuffle over the first `n` queued ops to model out-of-order completions.
+        var order: [usize; 64] = [0; 64]
+        var i: usize = 0
+        while i < n { order[i] = i; i += 1 }
+        if n > 1 {
+            var j = n - 1
+            while j > 0 {
+                let k = usize(asim_next_u64(p) % u64(j + 1))
+                let tmp = order[j]
+                order[j] = order[k]
+                order[k] = tmp
+                j -= 1
+            }
+        }
+
+        let dh = p[0].disk.handle()
+        i = 0
+        while i < n {
+            let op = p[0].queue[order[i]]
+            var comp = io_completion_zero()
+            comp.req_id = op.req_id
+            if op.kind == SIM_OP_READ {
+                var dst_p = op.dst
+                let err = sim_read_page(dh, op.page_id, inout dst_p[0])
+                comp.err = err
+                if err == IoError.Ok { comp.bytes = u32(PAGE_SIZE) }
+            } else if op.kind == SIM_OP_WRITE {
+                var tmp = page_buf_zero()
+                let dq = (&tmp.data[0]) as *mut u64
+                let sq = (&op.src[0].data[0]) as *u64
+                var w: usize = 0
+                while w < 512 { dq[w] = sq[w]; w += 1 }
+                let err = sim_write_page(dh, op.page_id, tmp)
+                comp.err = err
+                if err == IoError.Ok { comp.bytes = u32(PAGE_SIZE) }
+            } else {
+                comp.err = sim_sync(dh)
+                comp.bytes = 0
+            }
+            completions[i] = comp
+            i += 1
+        }
+
+        // Shift remaining queued ops down.
+        let rem = total - n
+        var r: usize = 0
+        while r < rem {
+            p[0].queue[r] = p[0].queue[n + r]
+            r += 1
+        }
+        p[0].q_len = rem
+        return u64(n)
+    }
+}

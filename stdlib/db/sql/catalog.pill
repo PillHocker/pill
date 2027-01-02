@@ -1,0 +1,860 @@
+// stdlib/db/sql/catalog.pill — Columnar 2048-row-chunk SQL catalog with NULL bitmaps,
+// secondary SwissTable hash indexes, MVCC row versions & _pill_metrics.
+
+import std.core.alloc { * }
+import std.core.os { os_panic }
+import std.db.metrics { * }
+import std.db.mvcc.tx { MvccStore, MvccHandle, TxMode, TxHandle, mvcc_new, mvcc_tx_begin, mvcc_tx_rollback, mvcc_commit_ts, mvcc_bump_commit_ts }
+import std.db.sql.token { sql_eq_ci }
+import std.db.sql.ast { SQL_MAX_COLS, SQL_COL_INT, SQL_COL_TEXT }
+import std.db.sql.index { SqlHashIndex, sql_index_empty, sql_index_init, sql_index_free, sql_index_insert, sql_hash_text_ci }
+
+pub const SQL_MAX_TABLES: usize = 16
+pub const SQL_MAX_INDEXES: usize = 4
+pub const SQL_CHUNK_ROWS: usize = 2048
+pub const SQL_MAX_CHUNKS: usize = 8192
+pub const SQL_TEXT_MAX: usize = 63
+pub const SQL_TS_LIVE: u64 = 0x7FFFFFFFFFFFFFFF // signed i64 max (safe for AVX2 vpcmpgtq)
+pub const SQL_TX_PENDING_BIT: u64 = 0x4000000000000000
+
+pub struct SqlStrCell {
+    pub len: u8,
+    pub data: [u8; 63],
+}
+
+pub struct SqlColStore {
+    pub col_type: u8,
+    pub name: [u8; 32],
+    pub name_len: usize,
+    pub int_chunks: *mut *mut i64,
+    pub str_chunks: *mut *mut SqlStrCell,
+    pub chunk_count: usize,
+    pub chunk_cap: usize,
+    pub null_chunks: *mut *mut u64, // bit=1 means NULL (32 u64 words per 2048 rows)
+    pub null_chunk_count: usize,
+    pub null_chunk_cap: usize,
+    pub has_nulls: bool,
+}
+
+pub struct SqlTable {
+    pub active: bool,
+    pub name: [u8; 64],
+    pub name_len: usize,
+    pub col_count: usize,
+    pub cols: [SqlColStore; 16],
+    pub indexes: [SqlHashIndex; 4],
+    pub index_count: usize,
+    pub create_ts_chunks: *mut *mut u64,
+    pub expire_ts_chunks: *mut *mut u64,
+    pub meta_chunk_count: usize,
+    pub meta_chunk_cap: usize,
+    pub row_count: usize,
+    pub all_live: bool,
+}
+
+pub struct SqlTxUndo {
+    pub table_idx: usize,
+    pub row_idx: usize,
+    pub is_create: bool,
+}
+
+pub struct SqlEngine {
+    pub tables: *mut SqlTable,
+    pub table_count: usize,
+    pub metrics: DbMetricsHandle,
+    pub mvcc_owned: MvccStore,
+    pub mvcc: MvccHandle,
+    pub in_tx: bool,
+    pub cur_tx_id: u64,
+    pub cur_read_ts: u64,
+    pub tx_tag: u64,
+    pub undo: *mut SqlTxUndo,
+    pub undo_len: usize,
+    pub undo_cap: usize,
+    pub has_active_tx_obj: bool,
+    pub tx_obj_store: TxHandle,
+}
+
+pub struct SqlResultCell {
+    pub is_int: bool,
+    pub is_null: bool,
+    pub int_val: i64,
+    pub text: [u8; 64],
+    pub text_len: usize,
+}
+
+pub struct SqlResultSet {
+    pub is_error: bool,
+    pub err_msg: [u8; 128],
+    pub err_len: usize,
+    pub cmd_tag: [u8; 64],
+    pub cmd_len: usize,
+    pub has_rows: bool,
+    pub col_count: usize,
+    pub col_names: [u8; 512],
+    pub col_name_lens: [usize; 16],
+    pub col_types: [u8; 16],
+    pub rows: *mut SqlResultCell,
+    pub row_count: usize,
+    pub row_cap: usize,
+    pub rows_affected: u64,
+    pub last_jit_used: bool,
+    pub last_jit_compile_ns: u64,
+}
+
+fn sql_empty_col() -> SqlColStore {
+    return SqlColStore {
+        col_type: 0,
+        name: [0; 32],
+        name_len: 0,
+        int_chunks: unsafe { 0 as *mut *mut i64 },
+        str_chunks: unsafe { 0 as *mut *mut SqlStrCell },
+        chunk_count: 0,
+        chunk_cap: 0,
+        null_chunks: unsafe { 0 as *mut *mut u64 },
+        null_chunk_count: 0,
+        null_chunk_cap: 0,
+        has_nulls: false,
+    }
+}
+
+fn sql_empty_table() -> SqlTable {
+    return SqlTable {
+        active: false,
+        name: [0; 64],
+        name_len: 0,
+        col_count: 0,
+        cols: [sql_empty_col(); 16],
+        indexes: [sql_index_empty(), sql_index_empty(), sql_index_empty(), sql_index_empty()],
+        index_count: 0,
+        create_ts_chunks: unsafe { 0 as *mut *mut u64 },
+        expire_ts_chunks: unsafe { 0 as *mut *mut u64 },
+        meta_chunk_count: 0,
+        meta_chunk_cap: 0,
+        row_count: 0,
+        all_live: true,
+    }
+}
+
+pub fn sql_result_new() -> SqlResultSet {
+    return SqlResultSet {
+        is_error: false,
+        err_msg: [0; 128],
+        err_len: 0,
+        cmd_tag: [0; 64],
+        cmd_len: 0,
+        has_rows: false,
+        col_count: 0,
+        col_names: [0; 512],
+        col_name_lens: [0; 16],
+        col_types: [0; 16],
+        rows: unsafe { 0 as *mut SqlResultCell },
+        row_count: 0,
+        row_cap: 0,
+        rows_affected: 0,
+        last_jit_used: false,
+        last_jit_compile_ns: 0,
+    }
+}
+
+impl Drop for SqlResultSet {
+    fn drop(sink self) {
+        if (self.rows as usize) != 0 and self.row_cap > 0 and self.col_count > 0 {
+            let csz = @size_of(SqlResultCell)
+            unsafe {
+                pill_alloc_free(self.rows as *mut u8, self.row_cap * self.col_count * usize(csz), 8)
+            }
+        }
+        self.rows = unsafe { 0 as *mut SqlResultCell }
+        self.row_cap = 0
+    }
+}
+
+pub fn sql_res_set_err(res: inout SqlResultSet, msg: [u8]) {
+    res.is_error = true
+    res.has_rows = false
+    var n = msg.len
+    if n > 127 { n = 127 }
+    var i: usize = 0
+    while i < n { res.err_msg[i] = msg[i]; i += 1 }
+    res.err_len = n
+}
+
+pub fn sql_res_set_tag(res: inout SqlResultSet, tag: [u8]) {
+    var n = tag.len
+    if n > 63 { n = 63 }
+    var i: usize = 0
+    while i < n { res.cmd_tag[i] = tag[i]; i += 1 }
+    res.cmd_len = n
+}
+
+pub fn sql_res_set_tag_u64(res: inout SqlResultSet, prefix: [u8], num: u64) {
+    var pos: usize = 0
+    var i: usize = 0
+    while i < prefix.len and pos < 60 {
+        res.cmd_tag[pos] = prefix[i]
+        pos += 1
+        i += 1
+    }
+    var tmp: [u8; 24] = [0; 24]
+    var tl: usize = 0
+    var v = num
+    if v == 0 {
+        tmp[0] = b'0'
+        tl = 1
+    } else {
+        while v > 0 and tl < 24 {
+            tmp[tl] = b'0' + u8(v % 10)
+            v = v / 10
+            tl += 1
+        }
+    }
+    while tl > 0 and pos < 63 {
+        tl -= 1
+        res.cmd_tag[pos] = tmp[tl]
+        pos += 1
+    }
+    res.cmd_len = pos
+}
+
+pub fn sql_res_add_col(res: inout SqlResultSet, name: [u8], col_type: u8) -> usize {
+    let ci = res.col_count
+    if ci >= SQL_MAX_COLS { return ci }
+    var n = name.len
+    if n > 31 { n = 31 }
+    var i: usize = 0
+    while i < n {
+        res.col_names[ci * 32 + i] = name[i]
+        i += 1
+    }
+    res.col_name_lens[ci] = n
+    res.col_types[ci] = col_type
+    res.col_count = ci + 1
+    return ci
+}
+
+pub fn sql_res_push_row(res: inout SqlResultSet) -> usize {
+    if res.col_count == 0 { return 0 }
+    let csz = @size_of(SqlResultCell)
+    unsafe {
+        if res.row_count >= res.row_cap {
+            let old_cap = res.row_cap
+            var ncap = old_cap * 2
+            if ncap < 32 { ncap = 32 }
+            let nbuf = pill_alloc_zeroed(ncap * res.col_count * usize(csz), 8) as *mut SqlResultCell
+            if (nbuf as usize) == 0 { os_panic("panic: SqlResultSet OOM\n") }
+            var i: usize = 0
+            let total = res.row_count * res.col_count
+            while i < total { nbuf[i] = res.rows[i]; i += 1 }
+            if (res.rows as usize) != 0 and old_cap > 0 {
+                pill_alloc_free(res.rows as *mut u8, old_cap * res.col_count * usize(csz), 8)
+            }
+            res.rows = nbuf
+            res.row_cap = ncap
+        }
+        let r = res.row_count
+        res.row_count = r + 1
+        return r
+    }
+}
+
+pub fn sql_res_set_int(res: inout SqlResultSet, row: usize, col: usize, val: i64) {
+    unsafe {
+        res.rows[row * res.col_count + col] = SqlResultCell { is_int: true, is_null: false, int_val: val, text: [0; 64], text_len: 0 }
+    }
+}
+
+pub fn sql_res_set_null(res: inout SqlResultSet, row: usize, col: usize, is_int: bool) {
+    unsafe {
+        res.rows[row * res.col_count + col] = SqlResultCell { is_int: is_int, is_null: true, int_val: 0, text: [0; 64], text_len: 0 }
+    }
+}
+
+pub fn sql_res_set_text(res: inout SqlResultSet, row: usize, col: usize, s: [u8]) {
+    var cell = SqlResultCell { is_int: false, is_null: false, int_val: 0, text: [0; 64], text_len: 0 }
+    var n = s.len
+    if n > 63 { n = 63 }
+    var i: usize = 0
+    while i < n { cell.text[i] = s[i]; i += 1 }
+    cell.text_len = n
+    unsafe {
+        res.rows[row * res.col_count + col] = cell
+    }
+}
+
+pub fn sql_engine_new(metrics: DbMetricsHandle) -> SqlEngine {
+    let tsz = @size_of(SqlTable)
+    let tables = unsafe { pill_alloc_zeroed(SQL_MAX_TABLES * usize(tsz), 8) as *mut SqlTable }
+    if (tables as usize) == 0 { os_panic("panic: SqlEngine OOM\n") }
+    var i: usize = 0
+    unsafe {
+        while i < SQL_MAX_TABLES {
+            tables[i] = sql_empty_table()
+            i += 1
+        }
+    }
+    var mv = mvcc_new(128, metrics)
+    let mh = mv.handle()
+    let dummy_tx = mvcc_tx_begin(mh, TxMode.ReadOnly)
+    var eng = SqlEngine {
+        tables: tables,
+        table_count: 0,
+        metrics: metrics,
+        mvcc_owned: mv,
+        mvcc: mh,
+        in_tx: false,
+        cur_tx_id: 0,
+        cur_read_ts: 0,
+        tx_tag: 0,
+        undo: unsafe { 0 as *mut SqlTxUndo },
+        undo_len: 0,
+        undo_cap: 0,
+        has_active_tx_obj: false,
+        tx_obj_store: dummy_tx,
+    }
+    mvcc_tx_rollback(inout eng.tx_obj_store)
+    return eng
+}
+
+fn sql_free_table_chunks(t: *mut SqlTable) {
+    unsafe {
+        var xi: usize = 0
+        while xi < t[0].index_count {
+            sql_index_free(&t[0].indexes[xi])
+            xi += 1
+        }
+        var c: usize = 0
+        while c < t[0].col_count {
+            let ct = t[0].cols[c].col_type
+            var k: usize = 0
+            while k < t[0].cols[c].chunk_count {
+                if ct == SQL_COL_INT and (t[0].cols[c].int_chunks[k] as usize) != 0 {
+                    pill_alloc_free(t[0].cols[c].int_chunks[k] as *mut u8, SQL_CHUNK_ROWS * 8, 32)
+                } else if ct == SQL_COL_TEXT and (t[0].cols[c].str_chunks[k] as usize) != 0 {
+                    let ssz = @size_of(SqlStrCell)
+                    pill_alloc_free(t[0].cols[c].str_chunks[k] as *mut u8, SQL_CHUNK_ROWS * usize(ssz), 8)
+                }
+                k += 1
+            }
+            if t[0].cols[c].chunk_cap > 0 {
+                if ct == SQL_COL_INT and (t[0].cols[c].int_chunks as usize) != 0 {
+                    pill_alloc_free(t[0].cols[c].int_chunks as *mut u8, t[0].cols[c].chunk_cap * 8, 8)
+                } else if ct == SQL_COL_TEXT and (t[0].cols[c].str_chunks as usize) != 0 {
+                    pill_alloc_free(t[0].cols[c].str_chunks as *mut u8, t[0].cols[c].chunk_cap * 8, 8)
+                }
+            }
+            var nk: usize = 0
+            while nk < t[0].cols[c].null_chunk_count {
+                if (t[0].cols[c].null_chunks[nk] as usize) != 0 {
+                    pill_alloc_free(t[0].cols[c].null_chunks[nk] as *mut u8, 32 * 8, 8)
+                }
+                nk += 1
+            }
+            if t[0].cols[c].null_chunk_cap > 0 and (t[0].cols[c].null_chunks as usize) != 0 {
+                pill_alloc_free(t[0].cols[c].null_chunks as *mut u8, t[0].cols[c].null_chunk_cap * 8, 8)
+            }
+            c += 1
+        }
+        var mk: usize = 0
+        while mk < t[0].meta_chunk_count {
+            if (t[0].create_ts_chunks[mk] as usize) != 0 {
+                pill_alloc_free(t[0].create_ts_chunks[mk] as *mut u8, SQL_CHUNK_ROWS * 8, 8)
+            }
+            if (t[0].expire_ts_chunks[mk] as usize) != 0 {
+                pill_alloc_free(t[0].expire_ts_chunks[mk] as *mut u8, SQL_CHUNK_ROWS * 8, 8)
+            }
+            mk += 1
+        }
+        if t[0].meta_chunk_cap > 0 {
+            if (t[0].create_ts_chunks as usize) != 0 {
+                pill_alloc_free(t[0].create_ts_chunks as *mut u8, t[0].meta_chunk_cap * 8, 8)
+            }
+            if (t[0].expire_ts_chunks as usize) != 0 {
+                pill_alloc_free(t[0].expire_ts_chunks as *mut u8, t[0].meta_chunk_cap * 8, 8)
+            }
+        }
+    }
+}
+
+impl Drop for SqlEngine {
+    fn drop(sink self) {
+        if self.in_tx {
+            sql_tx_rollback(inout self)
+        }
+        if (self.undo as usize) != 0 and self.undo_cap > 0 {
+            let usz = @size_of(SqlTxUndo)
+            unsafe { pill_alloc_free(self.undo as *mut u8, self.undo_cap * usize(usz), 8) }
+        }
+        if (self.tables as usize) != 0 {
+            unsafe {
+                var i: usize = 0
+                while i < SQL_MAX_TABLES {
+                    if self.tables[i].active {
+                        sql_free_table_chunks(&self.tables[i])
+                    }
+                    i += 1
+                }
+                let tsz = @size_of(SqlTable)
+                pill_alloc_free(self.tables as *mut u8, SQL_MAX_TABLES * usize(tsz), 8)
+            }
+            self.tables = unsafe { 0 as *mut SqlTable }
+        }
+    }
+}
+
+pub fn sql_find_table(eng: let SqlEngine, name: [u8]) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < eng.table_count {
+            if eng.tables[i].active {
+                let tname = make_slice((&eng.tables[i].name[0]) as *u8, eng.tables[i].name_len)
+                if sql_eq_ci(tname, name) { return i32(i) }
+            }
+            i += 1
+        }
+    }
+    return -1
+}
+
+pub fn sql_find_col(t: *SqlTable, name: [u8]) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < t[0].col_count {
+            let cname = make_slice((&t[0].cols[i].name[0]) as *u8, t[0].cols[i].name_len)
+            if sql_eq_ci(cname, name) { return i32(i) }
+            i += 1
+        }
+    }
+    return -1
+}
+
+pub fn sql_find_index_for_col(t: *SqlTable, col_idx: usize) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < t[0].index_count {
+            if t[0].indexes[i].active and t[0].indexes[i].col_idx == col_idx {
+                return i32(i)
+            }
+            i += 1
+        }
+    }
+    return -1
+}
+
+pub fn sql_create_table(
+    eng: inout SqlEngine,
+    name: [u8],
+    src: [u8],
+    col_starts: *usize,
+    col_lens: *usize,
+    col_types: *u8,
+    col_count: usize,
+    if_not_exists: bool,
+) -> i32 {
+    let existing = sql_find_table(eng, name)
+    if existing >= 0 {
+        if if_not_exists { return existing }
+        return -1
+    }
+    if eng.table_count >= SQL_MAX_TABLES or col_count == 0 or col_count > SQL_MAX_COLS {
+        return -2
+    }
+    let tidx = eng.table_count
+    unsafe {
+        var tp = &eng.tables[tidx]
+        tp[0] = sql_empty_table()
+        tp[0].active = true
+        var nl = name.len
+        if nl > 63 { nl = 63 }
+        var i: usize = 0
+        while i < nl { tp[0].name[i] = name[i]; i += 1 }
+        tp[0].name_len = nl
+        tp[0].col_count = col_count
+        var c: usize = 0
+        while c < col_count {
+            let cs = col_starts[c]
+            var cl = col_lens[c]
+            if cl > 31 { cl = 31 }
+            var j: usize = 0
+            while j < cl { tp[0].cols[c].name[j] = src[cs + j]; j += 1 }
+            tp[0].cols[c].name_len = cl
+            tp[0].cols[c].col_type = col_types[c]
+            c += 1
+        }
+        eng.table_count = tidx + 1
+    }
+    return i32(tidx)
+}
+
+pub fn sql_create_index(
+    eng: inout SqlEngine,
+    idx_name: [u8],
+    tbl_name: [u8],
+    col_name: [u8],
+    if_not_exists: bool,
+) -> i32 {
+    let tidx_i = sql_find_table(eng, tbl_name)
+    if tidx_i < 0 { return -1 }
+    let tp = unsafe { &eng.tables[usize(tidx_i)] }
+    let ci_i = sql_find_col(tp, col_name)
+    if ci_i < 0 { return -2 }
+    unsafe {
+        let ct = tp[0].cols[usize(ci_i)].col_type
+        if ct != SQL_COL_INT and ct != SQL_COL_TEXT { return -3 }
+        var xi: usize = 0
+        while xi < tp[0].index_count {
+            let en = make_slice((&tp[0].indexes[xi].name[0]) as *u8, tp[0].indexes[xi].name_len)
+            if sql_eq_ci(en, idx_name) {
+                if if_not_exists { return i32(xi) }
+                return -4
+            }
+            xi += 1
+        }
+        if tp[0].index_count >= SQL_MAX_INDEXES { return -5 }
+        let slot = tp[0].index_count
+        tp[0].indexes[slot] = sql_index_init(idx_name, usize(ci_i), ct)
+        tp[0].index_count = slot + 1
+        // Backfill existing visible non-NULL rows
+        var r: usize = 0
+        while r < tp[0].row_count {
+            if sql_row_visible(eng, tp, r) and not sql_table_is_null(tp, r, usize(ci_i)) {
+                var k: i64 = 0
+                if ct == SQL_COL_INT {
+                    k = sql_table_get_int(tp, r, usize(ci_i))
+                } else {
+                    let cell = tp[0].cols[usize(ci_i)].str_chunks[r / SQL_CHUNK_ROWS][r % SQL_CHUNK_ROWS]
+                    k = i64(sql_hash_text_ci(make_slice((&cell.data[0]) as *u8, usize(cell.len))))
+                }
+                sql_index_insert(&tp[0].indexes[slot], k, r)
+            }
+            r += 1
+        }
+        return i32(slot)
+    }
+}
+
+pub fn sql_table_index_row(t: *mut SqlTable, row: usize) {
+    unsafe {
+        var xi: usize = 0
+        while xi < t[0].index_count {
+            if t[0].indexes[xi].active {
+                let ci = t[0].indexes[xi].col_idx
+                let ct = t[0].cols[ci].col_type
+                if not sql_table_is_null(t, row, ci) {
+                    var k: i64 = 0
+                    if ct == SQL_COL_INT {
+                        k = sql_table_get_int(t, row, ci)
+                    } else {
+                        let cell = t[0].cols[ci].str_chunks[row / SQL_CHUNK_ROWS][row % SQL_CHUNK_ROWS]
+                        k = i64(sql_hash_text_ci(make_slice((&cell.data[0]) as *u8, usize(cell.len))))
+                    }
+                    sql_index_insert(&t[0].indexes[xi], k, row)
+                }
+            }
+            xi += 1
+        }
+    }
+}
+
+fn sql_ensure_chunk_for_row(t: *mut SqlTable, row_idx: usize) -> bool {
+    let need_chunk = row_idx / SQL_CHUNK_ROWS
+    if need_chunk >= SQL_MAX_CHUNKS { return false }
+    unsafe {
+        while t[0].meta_chunk_count <= need_chunk {
+            if t[0].meta_chunk_count >= t[0].meta_chunk_cap {
+                let oc = t[0].meta_chunk_cap
+                var nc = oc * 2
+                if nc < 16 { nc = 16 }
+                let ncr = pill_alloc_zeroed(nc * 8, 8) as *mut *mut u64
+                let nex = pill_alloc_zeroed(nc * 8, 8) as *mut *mut u64
+                if (ncr as usize) == 0 or (nex as usize) == 0 { return false }
+                var j: usize = 0
+                while j < t[0].meta_chunk_count {
+                    ncr[j] = t[0].create_ts_chunks[j]
+                    nex[j] = t[0].expire_ts_chunks[j]
+                    j += 1
+                }
+                if oc > 0 {
+                    pill_alloc_free(t[0].create_ts_chunks as *mut u8, oc * 8, 8)
+                    pill_alloc_free(t[0].expire_ts_chunks as *mut u8, oc * 8, 8)
+                }
+                t[0].create_ts_chunks = ncr
+                t[0].expire_ts_chunks = nex
+                t[0].meta_chunk_cap = nc
+            }
+            let cpg = pill_alloc_zeroed(SQL_CHUNK_ROWS * 8, 32) as *mut u64
+            let epg = pill_alloc_zeroed(SQL_CHUNK_ROWS * 8, 32) as *mut u64
+            if (cpg as usize) == 0 or (epg as usize) == 0 { return false }
+            let k = t[0].meta_chunk_count
+            t[0].create_ts_chunks[k] = cpg
+            t[0].expire_ts_chunks[k] = epg
+            t[0].meta_chunk_count = k + 1
+        }
+        var c: usize = 0
+        while c < t[0].col_count {
+            let ct = t[0].cols[c].col_type
+            while t[0].cols[c].chunk_count <= need_chunk {
+                if t[0].cols[c].chunk_count >= t[0].cols[c].chunk_cap {
+                    let oc = t[0].cols[c].chunk_cap
+                    var nc = oc * 2
+                    if nc < 16 { nc = 16 }
+                    let nptr = pill_alloc_zeroed(nc * 8, 8)
+                    if (nptr as usize) == 0 { return false }
+                    if ct == SQL_COL_INT {
+                        let na = nptr as *mut *mut i64
+                        var j: usize = 0
+                        while j < t[0].cols[c].chunk_count { na[j] = t[0].cols[c].int_chunks[j]; j += 1 }
+                        if oc > 0 { pill_alloc_free(t[0].cols[c].int_chunks as *mut u8, oc * 8, 8) }
+                        t[0].cols[c].int_chunks = na
+                    } else {
+                        let na = nptr as *mut *mut SqlStrCell
+                        var j: usize = 0
+                        while j < t[0].cols[c].chunk_count { na[j] = t[0].cols[c].str_chunks[j]; j += 1 }
+                        if oc > 0 { pill_alloc_free(t[0].cols[c].str_chunks as *mut u8, oc * 8, 8) }
+                        t[0].cols[c].str_chunks = na
+                    }
+                    t[0].cols[c].chunk_cap = nc
+                }
+                let k = t[0].cols[c].chunk_count
+                if ct == SQL_COL_INT {
+                    let pg = pill_alloc_zeroed(SQL_CHUNK_ROWS * 8, 32) as *mut i64
+                    if (pg as usize) == 0 { return false }
+                    t[0].cols[c].int_chunks[k] = pg
+                } else {
+                    let ssz = @size_of(SqlStrCell)
+                    let pg = pill_alloc_zeroed(SQL_CHUNK_ROWS * usize(ssz), 8) as *mut SqlStrCell
+                    if (pg as usize) == 0 { return false }
+                    t[0].cols[c].str_chunks[k] = pg
+                }
+                t[0].cols[c].chunk_count = k + 1
+            }
+            c += 1
+        }
+    }
+    return true
+}
+
+fn sql_record_undo(eng: inout SqlEngine, table_idx: usize, row_idx: usize, is_create: bool) {
+    unsafe {
+        if eng.undo_len >= eng.undo_cap {
+            let oc = eng.undo_cap
+            var nc = oc * 2
+            if nc < 32 { nc = 32 }
+            let usz = @size_of(SqlTxUndo)
+            let nu = pill_alloc_zeroed(nc * usize(usz), 8) as *mut SqlTxUndo
+            if (nu as usize) == 0 { os_panic("panic: SqlTxUndo OOM\n") }
+            var i: usize = 0
+            while i < eng.undo_len { nu[i] = eng.undo[i]; i += 1 }
+            if oc > 0 { pill_alloc_free(eng.undo as *mut u8, oc * usize(usz), 8) }
+            eng.undo = nu
+            eng.undo_cap = nc
+        }
+        eng.undo[eng.undo_len] = SqlTxUndo { table_idx: table_idx, row_idx: row_idx, is_create: is_create }
+        eng.undo_len += 1
+    }
+}
+
+pub fn sql_tx_begin(eng: inout SqlEngine) {
+    if eng.in_tx { return }
+    eng.tx_obj_store = mvcc_tx_begin(eng.mvcc, TxMode.ReadWrite)
+    eng.has_active_tx_obj = true
+    eng.in_tx = true
+    eng.cur_tx_id = eng.tx_obj_store.tx_id
+    eng.cur_read_ts = eng.tx_obj_store.read_ts
+    eng.tx_tag = SQL_TX_PENDING_BIT | eng.cur_tx_id
+    eng.undo_len = 0
+}
+
+pub fn sql_tx_commit(eng: inout SqlEngine) {
+    if not eng.in_tx { return }
+    let tag = eng.tx_tag
+    let had_writes = eng.undo_len > 0
+    mvcc_tx_rollback(inout eng.tx_obj_store)
+    eng.has_active_tx_obj = false
+    var stamp = mvcc_commit_ts(eng.mvcc)
+    if had_writes {
+        stamp = mvcc_bump_commit_ts(eng.mvcc)
+    }
+    unsafe {
+        var i: usize = 0
+        while i < eng.undo_len {
+            let u = eng.undo[i]
+            let tp = &eng.tables[u.table_idx]
+            let ch = u.row_idx / SQL_CHUNK_ROWS
+            let off = u.row_idx % SQL_CHUNK_ROWS
+            if u.is_create {
+                if tp[0].create_ts_chunks[ch][off] == tag {
+                    tp[0].create_ts_chunks[ch][off] = stamp
+                }
+            } else {
+                if tp[0].expire_ts_chunks[ch][off] == tag {
+                    tp[0].expire_ts_chunks[ch][off] = stamp
+                }
+            }
+            i += 1
+        }
+    }
+    eng.undo_len = 0
+    eng.in_tx = false
+}
+
+pub fn sql_tx_rollback(eng: inout SqlEngine) {
+    if not eng.in_tx { return }
+    let tag = eng.tx_tag
+    unsafe {
+        var i: usize = 0
+        while i < eng.undo_len {
+            let u = eng.undo[i]
+            let tp = &eng.tables[u.table_idx]
+            let ch = u.row_idx / SQL_CHUNK_ROWS
+            let off = u.row_idx % SQL_CHUNK_ROWS
+            if u.is_create {
+                if tp[0].create_ts_chunks[ch][off] == tag {
+                    tp[0].create_ts_chunks[ch][off] = SQL_TS_LIVE
+                    tp[0].expire_ts_chunks[ch][off] = 0
+                    tp[0].all_live = false
+                }
+            } else {
+                if tp[0].expire_ts_chunks[ch][off] == tag {
+                    tp[0].expire_ts_chunks[ch][off] = SQL_TS_LIVE
+                }
+            }
+            i += 1
+        }
+    }
+    if eng.has_active_tx_obj {
+        mvcc_tx_rollback(inout eng.tx_obj_store)
+        eng.has_active_tx_obj = false
+    }
+    eng.undo_len = 0
+    eng.in_tx = false
+}
+
+pub fn sql_row_visible(eng: let SqlEngine, t: *SqlTable, row_idx: usize) -> bool {
+    unsafe {
+        if t[0].all_live and not eng.in_tx { return true }
+        let ch = row_idx / SQL_CHUNK_ROWS
+        let off = row_idx % SQL_CHUNK_ROWS
+        let cr = t[0].create_ts_chunks[ch][off]
+        let ex = t[0].expire_ts_chunks[ch][off]
+        if eng.in_tx {
+            let tag = eng.tx_tag
+            if cr == tag { return ex != tag }
+            if ex == tag { return false }
+            let rts = eng.cur_read_ts
+            if (cr & SQL_TX_PENDING_BIT) != 0 { return false }
+            if (ex & SQL_TX_PENDING_BIT) != 0 { return cr <= rts }
+            return cr <= rts and rts < ex
+        }
+        let rts = mvcc_commit_ts(eng.mvcc)
+        if (cr & SQL_TX_PENDING_BIT) != 0 { return false }
+        if (ex & SQL_TX_PENDING_BIT) != 0 { return cr <= rts }
+        return cr <= rts and rts < ex
+    }
+}
+
+pub fn sql_table_alloc_row(eng: inout SqlEngine, table_idx: usize) -> i64 {
+    unsafe {
+        let tp = &eng.tables[table_idx]
+        let r = tp[0].row_count
+        if not sql_ensure_chunk_for_row(tp, r) { return -1 }
+        let ch = r / SQL_CHUNK_ROWS
+        let off = r % SQL_CHUNK_ROWS
+        if eng.in_tx {
+            tp[0].create_ts_chunks[ch][off] = eng.tx_tag
+            tp[0].expire_ts_chunks[ch][off] = SQL_TS_LIVE
+            tp[0].all_live = false
+            sql_record_undo(inout eng, table_idx, r, true)
+        } else {
+            let cts = mvcc_commit_ts(eng.mvcc)
+            tp[0].create_ts_chunks[ch][off] = cts
+            tp[0].expire_ts_chunks[ch][off] = SQL_TS_LIVE
+        }
+        tp[0].row_count = r + 1
+        return i64(r)
+    }
+}
+
+pub fn sql_table_expire_row(eng: inout SqlEngine, table_idx: usize, row_idx: usize) {
+    unsafe {
+        let tp = &eng.tables[table_idx]
+        let ch = row_idx / SQL_CHUNK_ROWS
+        let off = row_idx % SQL_CHUNK_ROWS
+        tp[0].all_live = false
+        if eng.in_tx {
+            tp[0].expire_ts_chunks[ch][off] = eng.tx_tag
+            sql_record_undo(inout eng, table_idx, row_idx, false)
+        } else {
+            tp[0].expire_ts_chunks[ch][off] = mvcc_commit_ts(eng.mvcc)
+        }
+    }
+}
+
+pub fn sql_table_set_null(t: *mut SqlTable, row: usize, col: usize, is_null: bool) {
+    unsafe {
+        if not is_null and not t[0].cols[col].has_nulls { return }
+        let ch = row / SQL_CHUNK_ROWS
+        while t[0].cols[col].null_chunk_count <= ch {
+            if t[0].cols[col].null_chunk_count >= t[0].cols[col].null_chunk_cap {
+                let oc = t[0].cols[col].null_chunk_cap
+                var nc = oc * 2
+                if nc < 16 { nc = 16 }
+                let na = pill_alloc_zeroed(nc * 8, 8) as *mut *mut u64
+                if (na as usize) == 0 { os_panic("panic: SqlColStore null_chunks OOM\n") }
+                var j: usize = 0
+                while j < t[0].cols[col].null_chunk_count { na[j] = t[0].cols[col].null_chunks[j]; j += 1 }
+                if oc > 0 { pill_alloc_free(t[0].cols[col].null_chunks as *mut u8, oc * 8, 8) }
+                t[0].cols[col].null_chunks = na
+                t[0].cols[col].null_chunk_cap = nc
+            }
+            let pg = pill_alloc_zeroed(32 * 8, 8) as *mut u64
+            if (pg as usize) == 0 { os_panic("panic: SqlColStore null page OOM\n") }
+            let k = t[0].cols[col].null_chunk_count
+            t[0].cols[col].null_chunks[k] = pg
+            t[0].cols[col].null_chunk_count = k + 1
+        }
+        let off = row % SQL_CHUNK_ROWS
+        let w = off >> 6
+        let bit = u64(1) << u64(off & 63)
+        if is_null {
+            t[0].cols[col].null_chunks[ch][w] = t[0].cols[col].null_chunks[ch][w] | bit
+            t[0].cols[col].has_nulls = true
+        } else {
+            t[0].cols[col].null_chunks[ch][w] = t[0].cols[col].null_chunks[ch][w] & (0xFFFFFFFFFFFFFFFF ^ bit)
+        }
+    }
+}
+
+pub fn sql_table_is_null(t: *SqlTable, row: usize, col: usize) -> bool {
+    unsafe {
+        if not t[0].cols[col].has_nulls { return false }
+        let ch = row / SQL_CHUNK_ROWS
+        if ch >= t[0].cols[col].null_chunk_count { return false }
+        let off = row % SQL_CHUNK_ROWS
+        return ((t[0].cols[col].null_chunks[ch][off >> 6] >> u64(off & 63)) & 1) != 0
+    }
+}
+
+pub fn sql_table_set_int(t: *mut SqlTable, row: usize, col: usize, val: i64) {
+    unsafe {
+        t[0].cols[col].int_chunks[row / SQL_CHUNK_ROWS][row % SQL_CHUNK_ROWS] = val
+    }
+}
+
+pub fn sql_table_get_int(t: *SqlTable, row: usize, col: usize) -> i64 {
+    unsafe {
+        return t[0].cols[col].int_chunks[row / SQL_CHUNK_ROWS][row % SQL_CHUNK_ROWS]
+    }
+}
+
+pub fn sql_table_set_text(t: *mut SqlTable, row: usize, col: usize, s: [u8]) {
+    var cell = SqlStrCell { len: 0, data: [0; 63] }
+    var n = s.len
+    if n > SQL_TEXT_MAX { n = SQL_TEXT_MAX }
+    var i: usize = 0
+    while i < n { cell.data[i] = s[i]; i += 1 }
+    cell.len = u8(n)
+    unsafe {
+        t[0].cols[col].str_chunks[row / SQL_CHUNK_ROWS][row % SQL_CHUNK_ROWS] = cell
+    }
+}

@@ -1,0 +1,842 @@
+// stdlib/db/btree.pill — Copy-on-Write slotted-page B+Tree & free-page allocator for pilldb
+// Committed pages (hdr.lsn <= checkpoint_lsn) are never overwritten in place on disk.
+
+import std.core.alloc { * }
+import std.ds.swisstable { * }
+import std.io.block { * }
+import std.db.format { * }
+import std.db.pool { * }
+
+struct U64Vec {
+    ptr: *mut u64,
+    len: usize,
+    cap: usize,
+}
+
+fn u64vec_new() -> U64Vec {
+    return U64Vec { ptr: unsafe { 0 as *mut u64 }, len: 0, cap: 0 }
+}
+
+fn u64vec_push(v: inout U64Vec, x: u64) {
+    unsafe {
+        if v.len >= v.cap {
+            var ncap = v.cap * 2
+            if ncap < 32 { ncap = 32 }
+            let nbuf = pill_alloc_zeroed(ncap * 8, 8) as *mut u64
+            if (nbuf as usize) == 0 { return }
+            var i: usize = 0
+            while i < v.len {
+                nbuf[i] = v.ptr[i]
+                i += 1
+            }
+            if (v.ptr as usize) != 0 and v.cap > 0 {
+                pill_alloc_free(v.ptr as *mut u8, v.cap * 8, 8)
+            }
+            v.ptr = nbuf
+            v.cap = ncap
+        }
+        v.ptr[v.len] = x
+        v.len += 1
+    }
+}
+
+fn u64vec_pop(v: inout U64Vec, out: inout u64) -> bool {
+    if v.len == 0 { return false }
+    v.len -= 1
+    unsafe { out = v.ptr[v.len] }
+    return true
+}
+
+fn u64vec_clear(v: inout U64Vec) {
+    v.len = 0
+}
+
+impl Drop for U64Vec {
+    fn drop(sink self) {
+        if (self.ptr as usize) != 0 and self.cap > 0 {
+            unsafe { pill_alloc_free(self.ptr as *mut u8, self.cap * 8, 8) }
+        }
+    }
+}
+
+pub struct PageAllocator {
+    pub page_count: u64,
+    priv free_pages: U64Vec,
+    priv retired_cur: U64Vec,
+    priv retired_prev: U64Vec,
+}
+
+pub fn page_alloc_new(page_count: u64) -> PageAllocator {
+    return PageAllocator {
+        page_count: page_count,
+        free_pages: u64vec_new(),
+        retired_cur: u64vec_new(),
+        retired_prev: u64vec_new(),
+    }
+}
+
+pub fn alloc_page(a: inout PageAllocator) -> u64 {
+    var recycled: u64 = 0
+    if u64vec_pop(inout a.free_pages, inout recycled) {
+        return recycled
+    }
+    let pid = a.page_count
+    a.page_count += 1
+    return pid
+}
+
+pub fn retire_page(a: inout PageAllocator, pid: u64) {
+    u64vec_push(inout a.retired_cur, pid)
+}
+
+pub fn alloc_commit_epoch(a: inout PageAllocator) {
+    var pid: u64 = 0
+    while u64vec_pop(inout a.retired_prev, inout pid) {
+        u64vec_push(inout a.free_pages, pid)
+    }
+    while u64vec_pop(inout a.retired_cur, inout pid) {
+        u64vec_push(inout a.retired_prev, pid)
+    }
+}
+
+fn copy_page_buf(dst: inout PageBuf, src: let PageBuf) {
+    unsafe {
+        let dq = (&dst.data[0]) as *mut u64
+        let sq = (&src.data[0]) as *u64
+        var i: usize = 0
+        while i < 512 {
+            dq[i] = sq[i]
+            i += 1
+        }
+    }
+}
+
+// Rebuilds free_pages exactly by walking every page reachable from `root_id`.
+pub fn rebuild_free_list(
+    a: inout PageAllocator,
+    pool: inout BufferPool,
+    dev: u64,
+    root_id: u64,
+) -> IoError / BlockDevice {
+    u64vec_clear(inout a.free_pages)
+    u64vec_clear(inout a.retired_cur)
+    u64vec_clear(inout a.retired_prev)
+    if a.page_count <= DATA_START_PAGE {
+        return IoError.Ok
+    }
+    let total_data = usize(a.page_count - DATA_START_PAGE)
+    let bit_bytes = (total_data + 7) >> 3
+    let visited = pill_alloc_zeroed(bit_bytes, 1)
+    if (visited as usize) == 0 {
+        return IoError.NoSpace
+    }
+    var stack = u64vec_new()
+    u64vec_push(inout stack, root_id)
+    var pid: u64 = 0
+    var err = IoError.Ok
+    while u64vec_pop(inout stack, inout pid) {
+        if pid < DATA_START_PAGE or pid >= a.page_count {
+            err = IoError.Corrupt
+            break
+        }
+        let rel = usize(pid - DATA_START_PAGE)
+        let bi = rel >> 3
+        let mask = u8(1) << u8(rel & 7)
+        unsafe {
+            if (visited[bi] & mask) != 0 {
+                continue
+            }
+            visited[bi] = visited[bi] | mask
+        }
+        var g = guard_empty()
+        let ferr = pool_fetch_page(inout pool, dev, pid, true, inout g)
+        if not io_is_ok(ferr) {
+            err = ferr
+            break
+        }
+        unsafe {
+            let fp = pool_frame_ptr(pool, g.frame_id)
+            if page_get_type(fp[0]) == PAGE_INTERNAL {
+                let nk = page_get_num_keys(fp[0])
+                var ci: u16 = 0
+                while ci <= nk {
+                    u64vec_push(inout stack, page_child_at(fp[0], ci))
+                    ci += 1
+                }
+            }
+        }
+        guard_unpin(inout g)
+    }
+    if io_is_ok(err) {
+        var r: usize = 0
+        while r < total_data {
+            let bi = r >> 3
+            let mask = u8(1) << u8(r & 7)
+            unsafe {
+                if (visited[bi] & mask) == 0 {
+                    u64vec_push(inout a.free_pages, DATA_START_PAGE + u64(r))
+                }
+            }
+            r += 1
+        }
+    }
+    unsafe { pill_alloc_free(visited, bit_bytes, 1) }
+    return err
+}
+
+// Pure zero-allocation (`pea fn`) hot-path lookup over cached buffer-pool frames.
+// Returns: 1 = found, 0 = absent, -1 = cache miss (caller should fall back to `btree_get`).
+pub pea fn btree_get_cached(pool: let BufferPool, root_id: u64, key: u64, out_val: inout u64) -> i32 {
+    var cur = root_id
+    var depth: u32 = 0
+    while depth < 16 {
+        var fid_u: u64 = 0
+        if not swiss_get(pool.table, cur, inout fid_u) {
+            return -1
+        }
+        unsafe {
+            let fp = pool_frame_ptr(pool, u32(fid_u))
+            let pty = page_get_type(fp[0])
+            if pty == PAGE_LEAF {
+                let nk = page_get_num_keys(fp[0])
+                let idx = page_binary_search(fp[0], key)
+                if idx < nk and page_key_at(fp[0], idx) == key {
+                    out_val = page_val_at(fp[0], idx)
+                    return 1
+                }
+                return 0
+            }
+            if pty == PAGE_INTERNAL {
+                let cidx = page_internal_child_idx(fp[0], key)
+                cur = page_child_at(fp[0], cidx)
+            } else {
+                return -1
+            }
+        }
+        depth += 1
+    }
+    return -1
+}
+
+pub fn btree_get(
+    pool: inout BufferPool,
+    dev: u64,
+    root_id: u64,
+    key: u64,
+    out_val: inout u64,
+    out_found: inout bool,
+) -> IoError / BlockDevice {
+    let fast = btree_get_cached(pool, root_id, key, inout out_val)
+    if fast == 1 {
+        out_found = true
+        return IoError.Ok
+    }
+    if fast == 0 {
+        out_found = false
+        return IoError.Ok
+    }
+    var cur = root_id
+    var depth: u32 = 0
+    while depth < 16 {
+        var g = guard_empty()
+        let ferr = pool_fetch_page(inout pool, dev, cur, true, inout g)
+        if not io_is_ok(ferr) {
+            return ferr
+        }
+        var next_id: u64 = 0
+        var done = false
+        unsafe {
+            let fp = pool_frame_ptr(pool, g.frame_id)
+            let pty = page_get_type(fp[0])
+            if pty == PAGE_LEAF {
+                let nk = page_get_num_keys(fp[0])
+                let idx = page_binary_search(fp[0], key)
+                if idx < nk and page_key_at(fp[0], idx) == key {
+                    out_val = page_val_at(fp[0], idx)
+                    out_found = true
+                } else {
+                    out_found = false
+                }
+                done = true
+            } else if pty == PAGE_INTERNAL {
+                let cidx = page_internal_child_idx(fp[0], key)
+                next_id = page_child_at(fp[0], cidx)
+            } else {
+                guard_unpin(inout g)
+                return IoError.Corrupt
+            }
+        }
+        guard_unpin(inout g)
+        if done {
+            return IoError.Ok
+        }
+        cur = next_id
+        depth += 1
+    }
+    return IoError.Corrupt
+}
+
+// Ensures page `orig_id` is mutable in the current epoch (CoW-shadows committed pages).
+// Returns the resulting page ID in `out_pid` and leaves it pinned in `out_g`.
+fn ensure_writable(
+    pool: inout BufferPool,
+    alloc: inout PageAllocator,
+    dev: u64,
+    orig_id: u64,
+    checkpoint_lsn: u64,
+    cur_lsn: u64,
+    out_pid: inout u64,
+    out_g: inout PageGuard,
+) -> IoError / BlockDevice {
+    var g = guard_empty()
+    let ferr = pool_fetch_page(inout pool, dev, orig_id, true, inout g)
+    if not io_is_ok(ferr) {
+        return ferr
+    }
+    var needs_shadow = false
+    unsafe {
+        let fp = pool_frame_ptr(pool, g.frame_id)
+        if page_get_lsn(fp[0]) <= checkpoint_lsn {
+            needs_shadow = true
+        }
+    }
+    if not needs_shadow {
+        unsafe {
+            var fp = pool_frame_ptr(pool, g.frame_id)
+            page_set_lsn(inout fp[0], cur_lsn)
+        }
+        pool_mark_dirty(inout pool, g.frame_id)
+        guard_unpin(inout out_g)
+        out_pid = orig_id
+        out_g.pins = g.pins
+        out_g.frame_id = g.frame_id
+        out_g.active = g.active
+        g.active = false
+        return IoError.Ok
+    }
+    let shadow_id = alloc_page(inout alloc)
+    var ng = guard_empty()
+    let nerr = pool_new_page(inout pool, dev, shadow_id, inout ng)
+    if not io_is_ok(nerr) {
+        guard_unpin(inout g)
+        return nerr
+    }
+    unsafe {
+        let src_p = pool_frame_ptr(pool, g.frame_id)
+        var dst_p = pool_frame_ptr(pool, ng.frame_id)
+        copy_page_buf(inout dst_p[0], src_p[0])
+        page_set_id(inout dst_p[0], shadow_id)
+        page_set_lsn(inout dst_p[0], cur_lsn)
+    }
+    pool_mark_dirty(inout pool, ng.frame_id)
+    guard_unpin(inout g)
+    retire_page(inout alloc, orig_id)
+    guard_unpin(inout out_g)
+    out_pid = shadow_id
+    out_g.pins = ng.pins
+    out_g.frame_id = ng.frame_id
+    out_g.active = ng.active
+    ng.active = false
+    return IoError.Ok
+}
+
+pub fn btree_put(
+    pool: inout BufferPool,
+    alloc: inout PageAllocator,
+    dev: u64,
+    root_id: inout u64,
+    key_count: inout u64,
+    checkpoint_lsn: u64,
+    cur_lsn: u64,
+    key: u64,
+    val: u64,
+) -> IoError / BlockDevice {
+    var path_pids: [u64; 16] = [0; 16]
+    var path_cidx: [u16; 16] = [0; 16]
+    var depth: usize = 0
+    var cur = root_id
+
+    // Step 1: descend to target leaf keeping zero pinned frames between levels.
+    while true {
+        if depth >= 16 { return IoError.Corrupt }
+        path_pids[depth] = cur
+        var g = guard_empty()
+        let ferr = pool_fetch_page(inout pool, dev, cur, true, inout g)
+        if not io_is_ok(ferr) {
+            return ferr
+        }
+        var is_leaf = false
+        var cidx: u16 = 0
+        var next_id: u64 = 0
+        unsafe {
+            let fp = pool_frame_ptr(pool, g.frame_id)
+            let pty = page_get_type(fp[0])
+            if pty == PAGE_LEAF {
+                is_leaf = true
+            } else if pty == PAGE_INTERNAL {
+                cidx = page_internal_child_idx(fp[0], key)
+                next_id = page_child_at(fp[0], cidx)
+            } else {
+                guard_unpin(inout g)
+                return IoError.Corrupt
+            }
+        }
+        guard_unpin(inout g)
+        if is_leaf {
+            break
+        }
+        path_cidx[depth] = cidx
+        depth += 1
+        cur = next_id
+    }
+
+    // Step 2: CoW-shadow target leaf and insert / update / split.
+    let old_leaf_id = path_pids[depth]
+    var left_id: u64 = 0
+    var lg = guard_empty()
+    let lerr = ensure_writable(inout pool, inout alloc, dev, old_leaf_id, checkpoint_lsn, cur_lsn, inout left_id, inout lg)
+    if not io_is_ok(lerr) {
+        return lerr
+    }
+
+    var has_split = false
+    var sep_key: u64 = 0
+    var right_id: u64 = 0
+    var inserted_new = false
+
+    unsafe {
+        var lp = pool_frame_ptr(pool, lg.frame_id)
+        let nk = page_get_num_keys(lp[0])
+        let pos = page_binary_search(lp[0], key)
+        if pos < nk and page_key_at(lp[0], pos) == key {
+            page_set_val_at(inout lp[0], pos, val)
+            pool_mark_dirty(inout pool, lg.frame_id)
+            guard_unpin(inout lg)
+        } else if nk < LEAF_MAX_KEYS {
+            var j = nk
+            while j > pos {
+                page_set_key_at(inout lp[0], j, page_key_at(lp[0], j - 1))
+                page_set_val_at(inout lp[0], j, page_val_at(lp[0], j - 1))
+                j -= 1
+            }
+            page_set_key_at(inout lp[0], pos, key)
+            page_set_val_at(inout lp[0], pos, val)
+            page_set_num_keys(inout lp[0], nk + 1)
+            pool_mark_dirty(inout pool, lg.frame_id)
+            guard_unpin(inout lg)
+            inserted_new = true
+        } else {
+            // Leaf split: 251 items -> left gets 125 [0..124], right gets 126 [125..250].
+            var tk: [u64; 251] = [0; 251]
+            var tv: [u64; 251] = [0; 251]
+            var i: u16 = 0
+            while i < pos {
+                tk[usize(i)] = page_key_at(lp[0], i)
+                tv[usize(i)] = page_val_at(lp[0], i)
+                i += 1
+            }
+            tk[usize(pos)] = key
+            tv[usize(pos)] = val
+            i = pos
+            while i < nk {
+                tk[usize(i + 1)] = page_key_at(lp[0], i)
+                tv[usize(i + 1)] = page_val_at(lp[0], i)
+                i += 1
+            }
+            let mid: u16 = 125
+            let right_nk: u16 = 126
+            page_set_num_keys(inout lp[0], mid)
+            i = 0
+            while i < mid {
+                page_set_key_at(inout lp[0], i, tk[usize(i)])
+                page_set_val_at(inout lp[0], i, tv[usize(i)])
+                i += 1
+            }
+            pool_mark_dirty(inout pool, lg.frame_id)
+            guard_unpin(inout lg)
+
+            right_id = alloc_page(inout alloc)
+            var rg = guard_empty()
+            let rerr = pool_new_page(inout pool, dev, right_id, inout rg)
+            if not io_is_ok(rerr) {
+                return rerr
+            }
+            var rp = pool_frame_ptr(pool, rg.frame_id)
+            page_init_leaf(inout rp[0], right_id, cur_lsn)
+            page_set_num_keys(inout rp[0], right_nk)
+            i = 0
+            while i < right_nk {
+                page_set_key_at(inout rp[0], i, tk[usize(mid + i)])
+                page_set_val_at(inout rp[0], i, tv[usize(mid + i)])
+                i += 1
+            }
+            pool_mark_dirty(inout pool, rg.frame_id)
+            guard_unpin(inout rg)
+            sep_key = tk[usize(mid)]
+            has_split = true
+            inserted_new = true
+        }
+    }
+
+    if inserted_new {
+        key_count += 1
+    }
+
+    // Step 3: propagate CoW shadow pointers and splits up to the root.
+    var old_child_id = old_leaf_id
+    var new_child_id = left_id
+    var lvl = depth
+    while lvl > 0 {
+        lvl -= 1
+        let child_changed = new_child_id != old_child_id
+        if not child_changed and not has_split {
+            break
+        }
+        let orig_parent_id = path_pids[lvl]
+        let cidx = path_cidx[lvl]
+        var np_id: u64 = 0
+        var pg = guard_empty()
+        let perr = ensure_writable(inout pool, inout alloc, dev, orig_parent_id, checkpoint_lsn, cur_lsn, inout np_id, inout pg)
+        if not io_is_ok(perr) {
+            return perr
+        }
+        unsafe {
+            var pp = pool_frame_ptr(pool, pg.frame_id)
+            page_set_child_at(inout pp[0], cidx, new_child_id)
+            if has_split {
+                let pnk = page_get_num_keys(pp[0])
+                if pnk < INTERNAL_MAX_KEYS {
+                    var j = pnk
+                    while j > cidx {
+                        page_set_key_at(inout pp[0], j, page_key_at(pp[0], j - 1))
+                        page_set_child_at(inout pp[0], j + 1, page_child_at(pp[0], j))
+                        j -= 1
+                    }
+                    page_set_key_at(inout pp[0], cidx, sep_key)
+                    page_set_child_at(inout pp[0], cidx + 1, right_id)
+                    page_set_num_keys(inout pp[0], pnk + 1)
+                    pool_mark_dirty(inout pool, pg.frame_id)
+                    guard_unpin(inout pg)
+                    has_split = false
+                } else {
+                    // Internal split: 251 keys / 252 children -> left 125/126, promote tk[125], right 125/126.
+                    var tk: [u64; 251] = [0; 251]
+                    var tc: [u64; 252] = [0; 252]
+                    var i: u16 = 0
+                    while i < cidx {
+                        tk[usize(i)] = page_key_at(pp[0], i)
+                        tc[usize(i)] = page_child_at(pp[0], i)
+                        i += 1
+                    }
+                    tc[usize(cidx)] = new_child_id
+                    tk[usize(cidx)] = sep_key
+                    tc[usize(cidx + 1)] = right_id
+                    i = cidx
+                    while i < pnk {
+                        tk[usize(i + 1)] = page_key_at(pp[0], i)
+                        tc[usize(i + 2)] = page_child_at(pp[0], i + 1)
+                        i += 1
+                    }
+                    let mid: u16 = 125
+                    page_set_num_keys(inout pp[0], mid)
+                    i = 0
+                    while i < mid {
+                        page_set_key_at(inout pp[0], i, tk[usize(i)])
+                        page_set_child_at(inout pp[0], i, tc[usize(i)])
+                        i += 1
+                    }
+                    page_set_child_at(inout pp[0], mid, tc[usize(mid)])
+                    pool_mark_dirty(inout pool, pg.frame_id)
+                    guard_unpin(inout pg)
+
+                    let new_right_id = alloc_page(inout alloc)
+                    var rg = guard_empty()
+                    let rerr = pool_new_page(inout pool, dev, new_right_id, inout rg)
+                    if not io_is_ok(rerr) {
+                        return rerr
+                    }
+                    var rp = pool_frame_ptr(pool, rg.frame_id)
+                    page_init_internal(inout rp[0], new_right_id, cur_lsn)
+                    page_set_num_keys(inout rp[0], 125)
+                    i = 0
+                    while i < 125 {
+                        page_set_key_at(inout rp[0], i, tk[usize(mid + 1 + i)])
+                        page_set_child_at(inout rp[0], i, tc[usize(mid + 1 + i)])
+                        i += 1
+                    }
+                    page_set_child_at(inout rp[0], 125, tc[usize(251)])
+                    pool_mark_dirty(inout pool, rg.frame_id)
+                    guard_unpin(inout rg)
+
+                    sep_key = tk[usize(mid)]
+                    right_id = new_right_id
+                    has_split = true
+                }
+            } else {
+                pool_mark_dirty(inout pool, pg.frame_id)
+                guard_unpin(inout pg)
+            }
+        }
+        old_child_id = orig_parent_id
+        new_child_id = np_id
+    }
+
+    if has_split {
+        let new_root_id = alloc_page(inout alloc)
+        var rg = guard_empty()
+        let rerr = pool_new_page(inout pool, dev, new_root_id, inout rg)
+        if not io_is_ok(rerr) {
+            return rerr
+        }
+        unsafe {
+            var rp = pool_frame_ptr(pool, rg.frame_id)
+            page_init_internal(inout rp[0], new_root_id, cur_lsn)
+            page_set_num_keys(inout rp[0], 1)
+            page_set_key_at(inout rp[0], 0, sep_key)
+            page_set_child_at(inout rp[0], 0, new_child_id)
+            page_set_child_at(inout rp[0], 1, right_id)
+        }
+        pool_mark_dirty(inout pool, rg.frame_id)
+        guard_unpin(inout rg)
+        root_id = new_root_id
+    } else if depth == 0 {
+        root_id = new_child_id
+    } else if new_child_id != old_child_id {
+        root_id = new_child_id
+    }
+    return IoError.Ok
+}
+
+pub fn btree_delete(
+    pool: inout BufferPool,
+    alloc: inout PageAllocator,
+    dev: u64,
+    root_id: inout u64,
+    key_count: inout u64,
+    checkpoint_lsn: u64,
+    cur_lsn: u64,
+    key: u64,
+    out_deleted: inout bool,
+) -> IoError / BlockDevice {
+    out_deleted = false
+    var path_pids: [u64; 16] = [0; 16]
+    var path_cidx: [u16; 16] = [0; 16]
+    var depth: usize = 0
+    var cur = root_id
+
+    while true {
+        if depth >= 16 { return IoError.Corrupt }
+        path_pids[depth] = cur
+        var g = guard_empty()
+        let ferr = pool_fetch_page(inout pool, dev, cur, true, inout g)
+        if not io_is_ok(ferr) {
+            return ferr
+        }
+        var is_leaf = false
+        var cidx: u16 = 0
+        var next_id: u64 = 0
+        var found_in_leaf = false
+        unsafe {
+            let fp = pool_frame_ptr(pool, g.frame_id)
+            let pty = page_get_type(fp[0])
+            if pty == PAGE_LEAF {
+                is_leaf = true
+                let nk = page_get_num_keys(fp[0])
+                let pos = page_binary_search(fp[0], key)
+                if pos < nk and page_key_at(fp[0], pos) == key {
+                    found_in_leaf = true
+                }
+            } else if pty == PAGE_INTERNAL {
+                cidx = page_internal_child_idx(fp[0], key)
+                next_id = page_child_at(fp[0], cidx)
+            } else {
+                guard_unpin(inout g)
+                return IoError.Corrupt
+            }
+        }
+        guard_unpin(inout g)
+        if is_leaf {
+            if not found_in_leaf {
+                return IoError.Ok
+            }
+            break
+        }
+        path_cidx[depth] = cidx
+        depth += 1
+        cur = next_id
+    }
+
+    let old_leaf_id = path_pids[depth]
+    var new_leaf_id: u64 = 0
+    var lg = guard_empty()
+    let lerr = ensure_writable(inout pool, inout alloc, dev, old_leaf_id, checkpoint_lsn, cur_lsn, inout new_leaf_id, inout lg)
+    if not io_is_ok(lerr) {
+        return lerr
+    }
+    unsafe {
+        var lp = pool_frame_ptr(pool, lg.frame_id)
+        let nk = page_get_num_keys(lp[0])
+        let pos = page_binary_search(lp[0], key)
+        if pos < nk and page_key_at(lp[0], pos) == key {
+            var j = pos
+            while j + 1 < nk {
+                page_set_key_at(inout lp[0], j, page_key_at(lp[0], j + 1))
+                page_set_val_at(inout lp[0], j, page_val_at(lp[0], j + 1))
+                j += 1
+            }
+            page_set_num_keys(inout lp[0], nk - 1)
+            pool_mark_dirty(inout pool, lg.frame_id)
+            out_deleted = true
+            if key_count > 0 { key_count -= 1 }
+        }
+    }
+    guard_unpin(inout lg)
+
+    var old_child_id = old_leaf_id
+    var new_child_id = new_leaf_id
+    var lvl = depth
+    while lvl > 0 and new_child_id != old_child_id {
+        lvl -= 1
+        let orig_parent_id = path_pids[lvl]
+        let cidx = path_cidx[lvl]
+        var np_id: u64 = 0
+        var pg = guard_empty()
+        let perr = ensure_writable(inout pool, inout alloc, dev, orig_parent_id, checkpoint_lsn, cur_lsn, inout np_id, inout pg)
+        if not io_is_ok(perr) {
+            return perr
+        }
+        unsafe {
+            var pp = pool_frame_ptr(pool, pg.frame_id)
+            page_set_child_at(inout pp[0], cidx, new_child_id)
+            pool_mark_dirty(inout pool, pg.frame_id)
+        }
+        guard_unpin(inout pg)
+        old_child_id = orig_parent_id
+        new_child_id = np_id
+    }
+    if depth == 0 or new_child_id != old_child_id {
+        root_id = new_child_id
+    }
+    return IoError.Ok
+}
+
+// Structural integrity check across all reachable pages: CRC32C, page_id match,
+// strict key ordering, separator bounds [lo, hi), uniform leaf depth, and exact key count.
+struct VerifyFrame {
+    pid: u64,
+    depth: u32,
+    has_lo: u8,
+    has_hi: u8,
+    lo: u64,
+    hi: u64,
+}
+
+fn verify_subtree(
+    pool: inout BufferPool,
+    dev: u64,
+    root_id: u64,
+    expected_keys: u64,
+) -> bool / BlockDevice {
+    let cap: usize = 256
+    let stk = unsafe { pill_alloc_zeroed(cap * usize(@size_of(VerifyFrame)), 8) as *mut VerifyFrame }
+    if (stk as usize) == 0 { return false }
+    var sp: usize = 0
+    unsafe {
+        stk[0] = VerifyFrame { pid: root_id, depth: 0, has_lo: 0, has_hi: 0, lo: 0, hi: 0 }
+        sp = 1
+    }
+    var leaf_depth: i32 = -1
+    var total_keys: u64 = 0
+    var ok = true
+    var visited: u64 = 0
+
+    while sp > 0 and ok {
+        sp -= 1
+        let vf = unsafe { stk[sp] }
+        visited += 1
+        if visited > 1000000 or vf.depth >= 16 {
+            ok = false
+            break
+        }
+        var g = guard_empty()
+        let ferr = pool_fetch_page(inout pool, dev, vf.pid, true, inout g)
+        if not io_is_ok(ferr) {
+            ok = false
+            break
+        }
+        unsafe {
+            let fp = pool_frame_ptr(pool, g.frame_id)
+            if page_get_id(fp[0]) != vf.pid {
+                ok = false
+            } else {
+                let pty = page_get_type(fp[0])
+                let nk = page_get_num_keys(fp[0])
+                var i: u16 = 0
+                while i + 1 < nk {
+                    if page_key_at(fp[0], i) >= page_key_at(fp[0], i + 1) {
+                        ok = false
+                        break
+                    }
+                    i += 1
+                }
+                if ok and nk > 0 {
+                    if vf.has_lo != 0 and page_key_at(fp[0], 0) < vf.lo { ok = false }
+                    if vf.has_hi != 0 and page_key_at(fp[0], nk - 1) >= vf.hi { ok = false }
+                }
+                if ok and pty == PAGE_LEAF {
+                    if leaf_depth < 0 {
+                        leaf_depth = i32(vf.depth)
+                    } else if leaf_depth != i32(vf.depth) {
+                        ok = false
+                    }
+                    total_keys += u64(nk)
+                } else if ok and pty == PAGE_INTERNAL {
+                    if nk == 0 or sp + usize(nk) + 1 >= cap {
+                        ok = false
+                    } else {
+                        var ci: u16 = 0
+                        while ci <= nk {
+                            let child_pid = page_child_at(fp[0], ci)
+                            var hlo = vf.has_lo
+                            var lo = vf.lo
+                            if ci > 0 {
+                                hlo = 1
+                                lo = page_key_at(fp[0], ci - 1)
+                            }
+                            var hhi = vf.has_hi
+                            var hi = vf.hi
+                            if ci < nk {
+                                hhi = 1
+                                hi = page_key_at(fp[0], ci)
+                            }
+                            stk[sp] = VerifyFrame {
+                                pid: child_pid,
+                                depth: vf.depth + 1,
+                                has_lo: hlo,
+                                has_hi: hhi,
+                                lo: lo,
+                                hi: hi,
+                            }
+                            sp += 1
+                            ci += 1
+                        }
+                    }
+                } else {
+                    ok = false
+                }
+            }
+        }
+        guard_unpin(inout g)
+    }
+    unsafe { pill_alloc_free(stk as *mut u8, cap * usize(@size_of(VerifyFrame)), 8) }
+    return ok and total_keys == expected_keys
+}
+
+pub fn btree_verify(
+    pool: inout BufferPool,
+    dev: u64,
+    root_id: u64,
+    expected_keys: u64,
+) -> bool / BlockDevice {
+    return verify_subtree(inout pool, dev, root_id, expected_keys)
+}

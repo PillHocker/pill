@@ -1,0 +1,226 @@
+// benchmarks/db/oltp/oltp_mt_bench.pill — Multi-core OLC OLTP benchmark (1, 2, 4, 8 threads)
+// Usage: oltp_mt_bench <read|mixed> <threads> <ops_per_thread>
+
+import std.core.alloc { * }
+import std.core.io { * }
+import std.core.os { os_monotonic_ns }
+import std.env { env_args }
+import std.io.block { io_is_ok }
+import std.sync.atomic { * }
+import std.sync.mutex { SharedAtomicI64 }
+import std.thread { * }
+import std.db.concurrency.olc_tree { * }
+
+fn parse_u64(s: [u8]) -> u64 {
+    var v: u64 = 0
+    var i: usize = 0
+    while i < s.len {
+        let b = s[i]
+        if b >= b'0' and b <= b'9' { v = v * 10 + u64(b - b'0') }
+        i += 1
+    }
+    return v
+}
+
+fn str_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn sort_u64(arr: *mut u64, n: usize) {
+    unsafe {
+        var gap = n / 2
+        while gap > 0 {
+            var i = gap
+            while i < n {
+                let tmp = arr[i]
+                var j = i
+                while j >= gap and arr[j - gap] > tmp {
+                    arr[j] = arr[j - gap]
+                    j -= gap
+                }
+                arr[j] = tmp
+                i += 1
+            }
+            gap = gap / 2
+        }
+    }
+}
+
+@unsafe_send
+@unsafe_sync
+struct BenchBufs {
+    samples: *mut u64,
+    sample_counts: *mut usize,
+    errors: *mut i64,
+}
+
+fn main() -> i32 {
+    var args = env_args()
+    if args.len() < 4 {
+        println("usage: oltp_mt_bench <read|mixed> <threads> <ops_per_thread>")
+        return 1
+    }
+    let sl = args.as_slice()
+    let mixed = str_eq(sl[1].as_bytes(), "mixed")
+    var nthreads = usize(parse_u64(sl[2].as_bytes()))
+    if nthreads < 1 { nthreads = 1 }
+    if nthreads > 16 { nthreads = 16 }
+    let ops_per_t = parse_u64(sl[3].as_bytes())
+    let num_keys: u64 = 100000
+    let max_samples_per_t: usize = 4096
+
+    var db = cdb_new(4096, 16384)
+    if not db.is_valid() { return 2 }
+    let h = db.handle()
+    var k: u64 = 0
+    while k < num_keys {
+        if not io_is_ok(cdb_put(h, k, (k << 32) | 1)) { return 3 }
+        k += 1
+    }
+
+    let samples = unsafe { pill_alloc_zeroed(nthreads * max_samples_per_t * 8, 8) as *mut u64 }
+    let scounts = unsafe { pill_alloc_zeroed(nthreads * 8, 8) as *mut usize }
+    let errs = unsafe { pill_alloc_zeroed(nthreads * 8, 8) as *mut i64 }
+    let bb = BenchBufs { samples: samples, sample_counts: scounts, errors: errs }
+
+    let next_tid = SharedAtomicI64.new(0)
+    let ready_cnt = SharedAtomicI64.new(0)
+    let go_flag = SharedAtomicI64.new(0)
+    let total_chk = SharedAtomicI64.new(0)
+    let nt_i = i64(nthreads)
+
+    var t0: u64 = 0
+    var t1: u64 = 0
+    let t_start_ref = unsafe { &t0 }
+    let t_end_ref = unsafe { &t1 }
+
+    // Wait: spawn workers and coordinate start via atomic barrier in main-owned closure.
+    scope(|s: sink Scope| {
+        var wi: usize = 0
+        while wi < nthreads {
+            s.spawn(|| {
+                let tid = usize(next_tid.fetch_add(1, ORDER_ACQ_REL()))
+                let _r = ready_cnt.fetch_add(1, ORDER_ACQ_REL())
+                while go_flag.load(ORDER_ACQUIRE()) == 0 {
+                    spin_hint()
+                }
+                var x: u64 = 0x9E3779B97F4A7C15 ^ (u64(tid + 1) * 0xBF58476D1CE4E5B9)
+                var chk: u64 = 0
+                var sc: usize = 0
+                var err: i64 = 0
+                let base_s = tid * max_samples_per_t
+                var i: u64 = 0
+                while i < ops_per_t {
+                    x = x * 6364136223846793005 + 1442695040888963407
+                    let key = (x >> 32) % num_keys
+                    let do_sample = (i & 63) == 0 and sc < max_samples_per_t
+                    var op_t0: u64 = 0
+                    if do_sample { op_t0 = os_monotonic_ns() }
+                    if mixed and ((x >> 16) % 10) == 0 {
+                        let tag = 2 + (i & 0xFFFF)
+                        if not io_is_ok(cdb_put(h, key, (key << 32) | tag)) {
+                            err += 1
+                        }
+                    } else {
+                        var v: u64 = 0
+                        let rc = cdb_get_cached(h, key, inout v)
+                        if rc != 1 or (v >> 32) != key or (v & 0xFFFFFFFF) == 0 {
+                            err += 1
+                        } else {
+                            chk = chk ^ v
+                        }
+                    }
+                    if do_sample {
+                        let op_t1 = os_monotonic_ns()
+                        unsafe {
+                            let sp = bb.samples
+                            sp[base_s + sc] = op_t1 - op_t0
+                        }
+                        sc += 1
+                    }
+                    i += 1
+                }
+                unsafe {
+                    let scp = bb.sample_counts
+                    let erp = bb.errors
+                    scp[tid] = sc
+                    erp[tid] = err
+                }
+                let _c = total_chk.fetch_add(i64(chk & 0x7FFFFFFF), ORDER_ACQ_REL())
+            })
+            wi += 1
+        }
+        while ready_cnt.load(ORDER_ACQUIRE()) < nt_i {
+            spin_hint()
+        }
+        let s_ns = os_monotonic_ns()
+        unsafe { t_start_ref[0] = s_ns }
+        go_flag.store(1, ORDER_RELEASE())
+    })
+    let e_ns = os_monotonic_ns()
+    unsafe { t_end_ref[0] = e_ns }
+
+    let elapsed = t1 - t0
+    var tot_err: i64 = 0
+    var tot_samples: usize = 0
+    unsafe {
+        var ti: usize = 0
+        while ti < nthreads {
+            tot_err += errs[ti]
+            tot_samples += scounts[ti]
+            ti += 1
+        }
+    }
+    let all_s = unsafe { pill_alloc_zeroed(tot_samples * 8 + 8, 8) as *mut u64 }
+    var off: usize = 0
+    unsafe {
+        var ti: usize = 0
+        while ti < nthreads {
+            let sc = scounts[ti]
+            var j: usize = 0
+            while j < sc {
+                all_s[off] = samples[ti * max_samples_per_t + j]
+                off += 1
+                j += 1
+            }
+            ti += 1
+        }
+    }
+    sort_u64(all_s, tot_samples)
+    var p99: u64 = 0
+    if tot_samples > 0 {
+        let p99_i = (tot_samples * 99) / 100
+        unsafe { p99 = all_s[p99_i] }
+    }
+    let total_ops = u64(nthreads) * ops_per_t
+    var ops_per_s: u64 = 0
+    if elapsed > 0 {
+        ops_per_s = (total_ops * 1000000000) / elapsed
+    }
+    print("ops=")
+    print_u64_digits(total_ops)
+    print(" ns=")
+    print_u64_digits(elapsed)
+    print(" ops_per_s=")
+    print_u64_digits(ops_per_s)
+    print(" p99_ns=")
+    print_u64_digits(p99)
+    print(" errors=")
+    print_i64(tot_err)
+    println("")
+
+    unsafe {
+        pill_alloc_free(all_s as *mut u8, tot_samples * 8 + 8, 8)
+        pill_alloc_free(samples as *mut u8, nthreads * max_samples_per_t * 8, 8)
+        pill_alloc_free(scounts as *mut u8, nthreads * 8, 8)
+        pill_alloc_free(errs as *mut u8, nthreads * 8, 8)
+    }
+    if tot_err != 0 { return 4 }
+    return 0
+}

@@ -1,0 +1,849 @@
+// stdlib/db/mvcc/tx.pill — 64-shard cache-line-isolated MVCC store with FCW, WAL durability & epoch GC
+// Shards are locked in strictly ascending order (0..63) after optional wal_mtx for deadlock-freedom.
+
+import std.core.alloc { * }
+import std.core.os { os_panic, os_monotonic_ns }
+import std.sync.atomic { * }
+import std.sync.os_sync { * }
+import std.ds.swisstable { SwissTable, swiss_hash_u64, swiss_init, swiss_empty, swiss_get, swiss_put }
+import std.io.block { IoError, BlockDevice, io_is_ok, page_buf_zero }
+import std.db.format { WAL_OP_PUT, WAL_OP_DEL, WAL_OP_COMMIT, WAL_FRAME_SIZE }
+import std.db.wal { WalWriter, wal_append_frame, wal_flush_and_sync, wal_scan_committed }
+import std.db.metrics { * }
+import std.db.mvcc.version { VersionNode, TS_LIVE, version_is_visible, version_node_alloc, version_node_free }
+import std.db.mvcc.epoch { EpochTable, epoch_table_new, epoch_table_destroy, epoch_register, epoch_update_ts, epoch_unregister, epoch_min_active_ts }
+import std.db.mvcc.gc { mvcc_gc_reclaim }
+
+const MVCC_MAGIC: u64 = 0x50494C4C4D564332
+pub const MVCC_SHARDS: usize = 64
+
+pub enum TxMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+pub enum CommitResult {
+    Ok(u64),
+    Conflict,
+    IoErr,
+}
+
+@align(64)
+struct MvccShard {
+    rwlock: *mut u8,
+    index: SwissTable,
+    keys: *mut u64,
+    keys_len: usize,
+    keys_cap: usize,
+}
+
+struct MvccStoreInner {
+    magic: u64,
+    wal_mtx: *mut u8,
+    shards: *mut MvccShard,
+    next_tx_id: i64,
+    commit_ts: i64,
+    epochs: EpochTable,
+    metrics: DbMetricsHandle,
+}
+
+@unsafe_send
+@unsafe_sync
+pub struct MvccHandle {
+    priv addr: usize,
+}
+
+pub pea fn mvcc_handle_valid(h: MvccHandle) -> bool {
+    return h.addr != 0
+}
+
+pub pea fn mvcc_handle_none() -> MvccHandle {
+    return MvccHandle { addr: 0 }
+}
+
+pub struct MvccStore {
+    priv inner: *mut MvccStoreInner,
+}
+
+pea fn mvcc_key_shard(key: u64) -> usize {
+    return usize((swiss_hash_u64(key) >> 32) & u64(MVCC_SHARDS - 1))
+}
+
+pub fn mvcc_new(init_cap: u64, metrics: DbMetricsHandle) -> MvccStore {
+    var per_shard = (init_cap + u64(MVCC_SHARDS) - 1) / u64(MVCC_SHARDS)
+    if per_shard < 16 { per_shard = 16 }
+    unsafe {
+        let isz = @size_of(MvccStoreInner)
+        let ssz = @size_of(MvccShard)
+        let p = pill_alloc_zeroed(usize(isz), 8) as *mut MvccStoreInner
+        if (p as usize) == 0 {
+            os_panic("panic: MvccStore OOM (inner)\n")
+        }
+        let wm = os_mutex_new()
+        let shards = pill_alloc_zeroed(MVCC_SHARDS * usize(ssz), 64) as *mut MvccShard
+        if (wm as usize) == 0 or (shards as usize) == 0 {
+            if (wm as usize) != 0 { os_mutex_free(wm) }
+            if (shards as usize) != 0 { pill_alloc_free(shards as *mut u8, MVCC_SHARDS * usize(ssz), 64) }
+            pill_alloc_free(p as *mut u8, usize(isz), 8)
+            os_panic("panic: MvccStore OOM (shards)\n")
+        }
+        var si: usize = 0
+        while si < MVCC_SHARDS {
+            let rw = os_rwlock_new()
+            let ks = pill_alloc_zeroed(usize(per_shard) * 8, 8) as *mut u64
+            if (rw as usize) == 0 or (ks as usize) == 0 {
+                os_panic("panic: MvccShard OOM\n")
+            }
+            shards[si] = MvccShard {
+                rwlock: rw,
+                index: swiss_init(per_shard * 2),
+                keys: ks,
+                keys_len: 0,
+                keys_cap: usize(per_shard),
+            }
+            si += 1
+        }
+        p[0] = MvccStoreInner {
+            magic: MVCC_MAGIC,
+            wal_mtx: wm,
+            shards: shards,
+            next_tx_id: 0,
+            commit_ts: 0,
+            epochs: epoch_table_new(),
+            metrics: metrics,
+        }
+        return MvccStore { inner: p }
+    }
+}
+
+impl MvccStore {
+    pub fn handle(self) -> MvccHandle {
+        return MvccHandle { addr: self.inner as usize }
+    }
+
+    pub fn is_valid(self) -> bool {
+        if (self.inner as usize) == 0 { return false }
+        unsafe { return self.inner[0].magic == MVCC_MAGIC }
+    }
+}
+
+impl Drop for MvccStore {
+    fn drop(sink self) {
+        if (self.inner as usize) == 0 { return }
+        unsafe {
+            var p = self.inner
+            if p[0].magic == MVCC_MAGIC {
+                p[0].magic = 0
+                let ssz = @size_of(MvccShard)
+                var si: usize = 0
+                while si < MVCC_SHARDS {
+                    var sh = &p[0].shards[si]
+                    var i: usize = 0
+                    while i < sh[0].keys_len {
+                        let k = sh[0].keys[i]
+                        var head_u: u64 = 0
+                        if swiss_get(sh[0].index, k, inout head_u) {
+                            var cur_u = head_u
+                            while cur_u != 0 {
+                                let n = cur_u as *mut VersionNode
+                                let prev_u = n[0].hdr.prev_version_ptr
+                                version_node_free(n)
+                                cur_u = prev_u
+                            }
+                        }
+                        i += 1
+                    }
+                    if (sh[0].keys as usize) != 0 and sh[0].keys_cap > 0 {
+                        pill_alloc_free(sh[0].keys as *mut u8, sh[0].keys_cap * 8, 8)
+                    }
+                    if (sh[0].rwlock as usize) != 0 {
+                        os_rwlock_free(sh[0].rwlock)
+                    }
+                    let tbl = sh[0].index
+                    sh[0].index = swiss_empty()
+                    let _drop_tbl = tbl
+                    si += 1
+                }
+                pill_alloc_free(p[0].shards as *mut u8, MVCC_SHARDS * usize(ssz), 64)
+                epoch_table_destroy(inout p[0].epochs)
+                if (p[0].wal_mtx as usize) != 0 {
+                    os_mutex_free(p[0].wal_mtx)
+                }
+            }
+            let isz = @size_of(MvccStoreInner)
+            pill_alloc_free(p as *mut u8, usize(isz), 8)
+        }
+    }
+}
+
+pub struct TxHandle {
+    priv store: *mut MvccStoreInner,
+    pub tx_id: u64,
+    pub read_ts: u64,
+    pub mode: TxMode,
+    priv epoch_slot: i32,
+    pub active: bool,
+    priv w_keys: *mut u64,
+    priv w_vals: *mut u64,
+    priv w_del: *mut u8,
+    priv w_len: usize,
+    priv w_cap: usize,
+}
+
+fn tx_is_rw(m: TxMode) -> bool {
+    match m {
+        TxMode.ReadWrite => true,
+        TxMode.ReadOnly => false,
+    }
+}
+
+fn tx_write_set_free(tx: inout TxHandle) {
+    unsafe {
+        if (tx.w_keys as usize) != 0 and tx.w_cap > 0 {
+            pill_alloc_free(tx.w_keys as *mut u8, tx.w_cap * 8, 8)
+            pill_alloc_free(tx.w_vals as *mut u8, tx.w_cap * 8, 8)
+            pill_alloc_free(tx.w_del, tx.w_cap, 1)
+        }
+        tx.w_keys = 0 as *mut u64
+        tx.w_vals = 0 as *mut u64
+        tx.w_del = 0 as *mut u8
+        tx.w_len = 0
+        tx.w_cap = 0
+    }
+}
+
+fn tx_write_set_put(tx: inout TxHandle, key: u64, val: u64, deleted: u8) {
+    unsafe {
+        var i: usize = 0
+        while i < tx.w_len {
+            if tx.w_keys[i] == key {
+                tx.w_vals[i] = val
+                tx.w_del[i] = deleted
+                return
+            }
+            i += 1
+        }
+        if tx.w_len >= tx.w_cap {
+            var ncap = tx.w_cap * 2
+            if ncap < 16 { ncap = 16 }
+            let nk = pill_alloc_zeroed(ncap * 8, 8) as *mut u64
+            let nv = pill_alloc_zeroed(ncap * 8, 8) as *mut u64
+            let nd = pill_alloc_zeroed(ncap, 1)
+            if (nk as usize) == 0 or (nv as usize) == 0 or (nd as usize) == 0 {
+                os_panic("panic: TxHandle write-set OOM\n")
+            }
+            var j: usize = 0
+            while j < tx.w_len {
+                nk[j] = tx.w_keys[j]
+                nv[j] = tx.w_vals[j]
+                nd[j] = tx.w_del[j]
+                j += 1
+            }
+            if (tx.w_keys as usize) != 0 and tx.w_cap > 0 {
+                pill_alloc_free(tx.w_keys as *mut u8, tx.w_cap * 8, 8)
+                pill_alloc_free(tx.w_vals as *mut u8, tx.w_cap * 8, 8)
+                pill_alloc_free(tx.w_del, tx.w_cap, 1)
+            }
+            tx.w_keys = nk
+            tx.w_vals = nv
+            tx.w_del = nd
+            tx.w_cap = ncap
+        }
+        let pos = tx.w_len
+        tx.w_keys[pos] = key
+        tx.w_vals[pos] = val
+        tx.w_del[pos] = deleted
+        tx.w_len = pos + 1
+    }
+}
+
+fn tx_deactivate(tx: inout TxHandle) {
+    if not tx.active { return }
+    tx.active = false
+    if (tx.store as usize) != 0 {
+        unsafe {
+            let ep = &tx.store[0].epochs
+            epoch_unregister(ep, tx.epoch_slot)
+            tx.epoch_slot = -1
+            metrics_dec(tx.store[0].metrics, MET_MVCC_ACTIVE_TX)
+        }
+    }
+}
+
+impl Drop for TxHandle {
+    fn drop(sink self) {
+        if self.active {
+            tx_deactivate(inout self)
+        }
+        tx_write_set_free(inout self)
+    }
+}
+
+pub fn mvcc_tx_begin(h: MvccHandle, mode: TxMode) -> TxHandle {
+    if h.addr == 0 {
+        os_panic("panic: mvcc_tx_begin on null handle\n")
+    }
+    let p = unsafe { h.addr as *mut MvccStoreInner }
+    unsafe {
+        let tid = u64(atomic_i64_ptr_fetch_add(&p[0].next_tx_id, 1, ORDER_ACQ_REL())) + 1
+        var rts = u64(atomic_i64_ptr_load(&p[0].commit_ts, ORDER_SEQ_CST()))
+        let slot = epoch_register(&p[0].epochs, rts)
+        while true {
+            let check = u64(atomic_i64_ptr_load(&p[0].commit_ts, ORDER_SEQ_CST()))
+            if check == rts {
+                break
+            }
+            rts = check
+            epoch_update_ts(&p[0].epochs, slot, rts)
+        }
+        metrics_inc(p[0].metrics, MET_MVCC_ACTIVE_TX)
+        return TxHandle {
+            store: p,
+            tx_id: tid,
+            read_ts: rts,
+            mode: mode,
+            epoch_slot: slot,
+            active: true,
+            w_keys: 0 as *mut u64,
+            w_vals: 0 as *mut u64,
+            w_del: 0 as *mut u8,
+            w_len: 0,
+            w_cap: 0,
+        }
+    }
+}
+
+pub fn mvcc_tx_get(tx: inout TxHandle, key: u64, out_val: inout u64) -> bool {
+    if not tx.active or (tx.store as usize) == 0 { return false }
+    unsafe {
+        var i: usize = 0
+        while i < tx.w_len {
+            if tx.w_keys[i] == key {
+                if tx.w_del[i] != 0 { return false }
+                out_val = tx.w_vals[i]
+                return true
+            }
+            i += 1
+        }
+        let p = tx.store
+        let sid = mvcc_key_shard(key)
+        let sh = &p[0].shards[sid]
+        os_rwlock_rdlock(sh[0].rwlock)
+        var head_u: u64 = 0
+        var found = false
+        if swiss_get(sh[0].index, key, inout head_u) {
+            var cur_u = head_u
+            while cur_u != 0 {
+                let n = cur_u as *mut VersionNode
+                if version_is_visible(n[0].hdr, tx.read_ts) {
+                    if n[0].deleted == 0 {
+                        out_val = n[0].val
+                        found = true
+                    }
+                    break
+                }
+                cur_u = n[0].hdr.prev_version_ptr
+            }
+        }
+        os_rwlock_rdunlock(sh[0].rwlock)
+        return found
+    }
+}
+
+pub fn mvcc_tx_put(tx: inout TxHandle, key: u64, val: u64) -> IoError {
+    if not tx.active or not tx_is_rw(tx.mode) {
+        return IoError.Unknown
+    }
+    tx_write_set_put(inout tx, key, val, 0)
+    return IoError.Ok
+}
+
+pub fn mvcc_tx_delete(tx: inout TxHandle, key: u64) -> IoError {
+    if not tx.active or not tx_is_rw(tx.mode) {
+        return IoError.Unknown
+    }
+    tx_write_set_put(inout tx, key, 0, 1)
+    return IoError.Ok
+}
+
+pub fn mvcc_tx_rollback(tx: inout TxHandle) {
+    tx_deactivate(inout tx)
+    tx_write_set_free(inout tx)
+}
+
+fn mvcc_shard_record_new_key(sh: *mut MvccShard, key: u64) {
+    unsafe {
+        if sh[0].keys_len >= sh[0].keys_cap {
+            let old_cap = sh[0].keys_cap
+            var ncap = old_cap * 2
+            if ncap < 16 { ncap = 16 }
+            let nk = pill_alloc_zeroed(ncap * 8, 8) as *mut u64
+            if (nk as usize) == 0 {
+                os_panic("panic: MvccShard keys OOM\n")
+            }
+            var i: usize = 0
+            while i < sh[0].keys_len {
+                nk[i] = sh[0].keys[i]
+                i += 1
+            }
+            if (sh[0].keys as usize) != 0 and old_cap > 0 {
+                pill_alloc_free(sh[0].keys as *mut u8, old_cap * 8, 8)
+            }
+            sh[0].keys = nk
+            sh[0].keys_cap = ncap
+        }
+        let pos = sh[0].keys_len
+        sh[0].keys[pos] = key
+        sh[0].keys_len = pos + 1
+    }
+}
+
+fn mvcc_lock_touched(p: *mut MvccStoreInner, tx: let TxHandle, touched: inout [u8; 64]) {
+    var i: usize = 0
+    unsafe {
+        while i < tx.w_len {
+            let sid = mvcc_key_shard(tx.w_keys[i])
+            touched[sid] = 1
+            i += 1
+        }
+        var s: usize = 0
+        while s < MVCC_SHARDS {
+            if touched[s] != 0 {
+                os_rwlock_wrlock(p[0].shards[s].rwlock)
+            }
+            s += 1
+        }
+    }
+}
+
+fn mvcc_unlock_touched(p: *mut MvccStoreInner, touched: let [u8; 64]) {
+    var s: i32 = i32(MVCC_SHARDS) - 1
+    unsafe {
+        while s >= 0 {
+            if touched[usize(s)] != 0 {
+                os_rwlock_wrunlock(p[0].shards[usize(s)].rwlock)
+            }
+            s -= 1
+        }
+    }
+}
+
+fn mvcc_check_conflicts_locked(p: *mut MvccStoreInner, tx: let TxHandle) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < tx.w_len {
+            let k = tx.w_keys[i]
+            let sh = &p[0].shards[mvcc_key_shard(k)]
+            var head_u: u64 = 0
+            if swiss_get(sh[0].index, k, inout head_u) and head_u != 0 {
+                let head = head_u as *mut VersionNode
+                if head[0].hdr.create_ts > tx.read_ts {
+                    return true
+                }
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn mvcc_publish_locked(p_in: *mut MvccStoreInner, tx: let TxHandle) -> u64 {
+    var p = p_in
+    unsafe {
+        let cts = u64(atomic_i64_ptr_fetch_add(&p[0].commit_ts, 1, ORDER_SEQ_CST())) + 1
+        var i: usize = 0
+        while i < tx.w_len {
+            let k = tx.w_keys[i]
+            let v = tx.w_vals[i]
+            let del = tx.w_del[i]
+            var sh = &p[0].shards[mvcc_key_shard(k)]
+            var head_u: u64 = 0
+            let had_key = swiss_get(sh[0].index, k, inout head_u)
+            let prev = head_u as *mut VersionNode
+            let nn = version_node_alloc(k, v, del, cts, TS_LIVE, prev)
+            if had_key and head_u != 0 {
+                prev[0].hdr.expire_ts = cts
+            } else {
+                mvcc_shard_record_new_key(sh, k)
+            }
+            let _ok = swiss_put(inout sh[0].index, k, u64(nn as usize))
+            i += 1
+        }
+        return cts
+    }
+}
+
+pub fn mvcc_tx_commit(tx: inout TxHandle) -> CommitResult {
+    if not tx.active or (tx.store as usize) == 0 {
+        return CommitResult.Conflict
+    }
+    if not tx_is_rw(tx.mode) or tx.w_len == 0 {
+        let rts = tx.read_ts
+        tx_deactivate(inout tx)
+        tx_write_set_free(inout tx)
+        return CommitResult.Ok(rts)
+    }
+    let p = tx.store
+    var touched: [u8; 64] = [0; 64]
+    unsafe {
+        mvcc_lock_touched(p, tx, inout touched)
+        if mvcc_check_conflicts_locked(p, tx) {
+            mvcc_unlock_touched(p, touched)
+            metrics_inc(p[0].metrics, MET_MVCC_CONFLICTS)
+            tx_deactivate(inout tx)
+            tx_write_set_free(inout tx)
+            return CommitResult.Conflict
+        }
+        let cts = mvcc_publish_locked(p, tx)
+        mvcc_unlock_touched(p, touched)
+        metrics_inc(p[0].metrics, MET_MVCC_COMMITS)
+        tx_deactivate(inout tx)
+        tx_write_set_free(inout tx)
+        return CommitResult.Ok(cts)
+    }
+}
+
+// Durable MVCC commit: locks wal_mtx -> sorted shards -> FCW check -> WAL sync -> publish.
+pub fn mvcc_tx_commit_durable(tx: inout TxHandle, wal: inout WalWriter, dev: u64) -> CommitResult / BlockDevice {
+    if not tx.active or (tx.store as usize) == 0 {
+        return CommitResult.Conflict
+    }
+    if not tx_is_rw(tx.mode) or tx.w_len == 0 {
+        let rts = tx.read_ts
+        tx_deactivate(inout tx)
+        tx_write_set_free(inout tx)
+        return CommitResult.Ok(rts)
+    }
+    let p = tx.store
+    var touched: [u8; 64] = [0; 64]
+    unsafe {
+        os_mutex_lock(p[0].wal_mtx)
+        mvcc_lock_touched(p, tx, inout touched)
+        if mvcc_check_conflicts_locked(p, tx) {
+            mvcc_unlock_touched(p, touched)
+            os_mutex_unlock(p[0].wal_mtx)
+            metrics_inc(p[0].metrics, MET_MVCC_CONFLICTS)
+            tx_deactivate(inout tx)
+            tx_write_set_free(inout tx)
+            return CommitResult.Conflict
+        }
+        var i: usize = 0
+        var io_failed = false
+        while i < tx.w_len {
+            var op = WAL_OP_PUT
+            if tx.w_del[i] != 0 { op = WAL_OP_DEL }
+            let err = wal_append_frame(inout wal, dev, op, tx.w_keys[i], tx.w_vals[i])
+            if not io_is_ok(err) {
+                io_failed = true
+                break
+            }
+            i += 1
+        }
+        if not io_failed {
+            let cerr = wal_append_frame(inout wal, dev, WAL_OP_COMMIT, tx.tx_id, 0)
+            if not io_is_ok(cerr) { io_failed = true }
+        }
+        if not io_failed {
+            let t0 = os_monotonic_ns()
+            let serr = wal_flush_and_sync(inout wal, dev)
+            let t1 = os_monotonic_ns()
+            if not io_is_ok(serr) {
+                io_failed = true
+            } else {
+                metrics_add(p[0].metrics, MET_WAL_BYTES_FLUSHED, u64(tx.w_len + 1) * u64(WAL_FRAME_SIZE))
+                metrics_record_fsync_ns(p[0].metrics, t1 - t0)
+            }
+        }
+        if io_failed {
+            mvcc_unlock_touched(p, touched)
+            os_mutex_unlock(p[0].wal_mtx)
+            tx_deactivate(inout tx)
+            tx_write_set_free(inout tx)
+            return CommitResult.IoErr
+        }
+        let cts = mvcc_publish_locked(p, tx)
+        mvcc_unlock_touched(p, touched)
+        os_mutex_unlock(p[0].wal_mtx)
+        metrics_inc(p[0].metrics, MET_MVCC_COMMITS)
+        tx_deactivate(inout tx)
+        tx_write_set_free(inout tx)
+        return CommitResult.Ok(cts)
+    }
+}
+
+pub fn mvcc_recover_from_wal(h: MvccHandle, dev: u64, checkpoint_lsn: u64, epoch: u64) -> u64 / BlockDevice {
+    var end_pg: u64 = 0
+    var end_slot: u64 = 0
+    var last_buf = page_buf_zero()
+    let batch = wal_scan_committed(dev, checkpoint_lsn, epoch, inout end_pg, inout end_slot, inout last_buf)
+    if h.addr == 0 or batch.len == 0 { return 0 }
+    var p = unsafe { h.addr as *mut MvccStoreInner }
+    var replayed_tx: u64 = 0
+    unsafe {
+        os_mutex_lock(p[0].wal_mtx)
+        var s: usize = 0
+        while s < MVCC_SHARDS { os_rwlock_wrlock(p[0].shards[s].rwlock); s += 1 }
+        var i: usize = 0
+        var cts = u64(atomic_i64_ptr_load(&p[0].commit_ts, ORDER_SEQ_CST()))
+        while i < batch.len {
+            let fr = batch.frames[i]
+            if fr.op == WAL_OP_COMMIT {
+                cts += 1
+                atomic_i64_ptr_store(&p[0].commit_ts, i64(cts), ORDER_SEQ_CST())
+                replayed_tx += 1
+            } else if fr.op == WAL_OP_PUT or fr.op == WAL_OP_DEL {
+                let next_cts = cts + 1
+                var del: u8 = 0
+                if fr.op == WAL_OP_DEL { del = 1 }
+                var sh = &p[0].shards[mvcc_key_shard(fr.key)]
+                var head_u: u64 = 0
+                let had = swiss_get(sh[0].index, fr.key, inout head_u)
+                let prev = head_u as *mut VersionNode
+                let nn = version_node_alloc(fr.key, fr.val, del, next_cts, TS_LIVE, prev)
+                if had and head_u != 0 {
+                    prev[0].hdr.expire_ts = next_cts
+                } else {
+                    mvcc_shard_record_new_key(sh, fr.key)
+                }
+                let _ok = swiss_put(inout sh[0].index, fr.key, u64(nn as usize))
+            }
+            i += 1
+        }
+        var sr: i32 = i32(MVCC_SHARDS) - 1
+        while sr >= 0 { os_rwlock_wrunlock(p[0].shards[usize(sr)].rwlock); sr -= 1 }
+        os_mutex_unlock(p[0].wal_mtx)
+    }
+    return replayed_tx
+}
+
+// Reclaims dead versions per shard so concurrent readers/writers on other shards never stall.
+pub fn mvcc_gc(h: MvccHandle) -> u64 {
+    if h.addr == 0 { return 0 }
+    let p = unsafe { h.addr as *mut MvccStoreInner }
+    var total_rec: u64 = 0
+    unsafe {
+        var si: usize = 0
+        while si < MVCC_SHARDS {
+            var sh = &p[0].shards[si]
+            os_rwlock_wrlock(sh[0].rwlock)
+            let cur_cts = u64(atomic_i64_ptr_load(&p[0].commit_ts, ORDER_SEQ_CST()))
+            let min_ts = epoch_min_active_ts(&p[0].epochs, cur_cts + 1)
+            let rec = mvcc_gc_reclaim(sh[0].index, sh[0].keys, sh[0].keys_len, min_ts)
+            os_rwlock_wrunlock(sh[0].rwlock)
+            total_rec += rec
+            si += 1
+        }
+        if total_rec > 0 {
+            metrics_add(p[0].metrics, MET_MVCC_GC_RECLAIMED, total_rec)
+        }
+    }
+    return total_rec
+}
+
+pub fn mvcc_bump_commit_ts(h: MvccHandle) -> u64 {
+    if h.addr == 0 { return 0 }
+    let p = unsafe { h.addr as *mut MvccStoreInner }
+    unsafe {
+        let cts = u64(atomic_i64_ptr_fetch_add(&p[0].commit_ts, 1, ORDER_SEQ_CST())) + 1
+        metrics_inc(p[0].metrics, MET_MVCC_COMMITS)
+        return cts
+    }
+}
+
+pub pea fn mvcc_commit_ts(h: MvccHandle) -> u64 {
+    if h.addr == 0 { return 0 }
+    unsafe {
+        let p = h.addr as *mut MvccStoreInner
+        return u64(atomic_i64_ptr_load(&p[0].commit_ts, ORDER_ACQUIRE()))
+    }
+}
+
+pub pea fn mvcc_min_active_read_ts(h: MvccHandle) -> u64 {
+    if h.addr == 0 { return 0 }
+    unsafe {
+        let p = h.addr as *mut MvccStoreInner
+        let cur = u64(atomic_i64_ptr_load(&p[0].commit_ts, ORDER_SEQ_CST()))
+        return epoch_min_active_ts(&p[0].epochs, cur + 1)
+    }
+}
+
+pub fn mvcc_version_count(h: MvccHandle, key: u64) -> u64 {
+    if h.addr == 0 { return 0 }
+    let p = unsafe { h.addr as *mut MvccStoreInner }
+    var cnt: u64 = 0
+    unsafe {
+        let sh = &p[0].shards[mvcc_key_shard(key)]
+        os_rwlock_rdlock(sh[0].rwlock)
+        var head_u: u64 = 0
+        if swiss_get(sh[0].index, key, inout head_u) {
+            var cur_u = head_u
+            while cur_u != 0 {
+                cnt += 1
+                cur_u = (cur_u as *mut VersionNode)[0].hdr.prev_version_ptr
+            }
+        }
+        os_rwlock_rdunlock(sh[0].rwlock)
+    }
+    return cnt
+}
+
+pub fn mvcc_total_versions(h: MvccHandle) -> u64 {
+    if h.addr == 0 { return 0 }
+    let p = unsafe { h.addr as *mut MvccStoreInner }
+    var total: u64 = 0
+    unsafe {
+        var si: usize = 0
+        while si < MVCC_SHARDS {
+            let sh = &p[0].shards[si]
+            os_rwlock_rdlock(sh[0].rwlock)
+            var i: usize = 0
+            while i < sh[0].keys_len {
+                let k = sh[0].keys[i]
+                var head_u: u64 = 0
+                if swiss_get(sh[0].index, k, inout head_u) {
+                    var cur_u = head_u
+                    while cur_u != 0 {
+                        total += 1
+                        cur_u = (cur_u as *mut VersionNode)[0].hdr.prev_version_ptr
+                    }
+                }
+                i += 1
+            }
+            os_rwlock_rdunlock(sh[0].rwlock)
+            si += 1
+        }
+    }
+    return total
+}
+
+// Counts all live non-deleted keys across all 64 shards under a consistent read snapshot.
+pub fn mvcc_live_count(h: MvccHandle) -> usize {
+    if h.addr == 0 { return 0 }
+    let p = unsafe { h.addr as *mut MvccStoreInner }
+    var count: usize = 0
+    unsafe {
+        var s: usize = 0
+        while s < MVCC_SHARDS { os_rwlock_rdlock(p[0].shards[s].rwlock); s += 1 }
+        let rts = u64(atomic_i64_ptr_load(&p[0].commit_ts, ORDER_SEQ_CST()))
+        var si: usize = 0
+        while si < MVCC_SHARDS {
+            let sh = &p[0].shards[si]
+            var i: usize = 0
+            while i < sh[0].keys_len {
+                let k = sh[0].keys[i]
+                var head_u: u64 = 0
+                if swiss_get(sh[0].index, k, inout head_u) {
+                    var cur_u = head_u
+                    while cur_u != 0 {
+                        let n = cur_u as *mut VersionNode
+                        if version_is_visible(n[0].hdr, rts) {
+                            if n[0].deleted == 0 { count += 1 }
+                            break
+                        }
+                        cur_u = n[0].hdr.prev_version_ptr
+                    }
+                }
+                i += 1
+            }
+            si += 1
+        }
+        var sr: i32 = i32(MVCC_SHARDS) - 1
+        while sr >= 0 { os_rwlock_rdunlock(p[0].shards[usize(sr)].rwlock); sr -= 1 }
+    }
+    return count
+}
+
+// Captures a consistent snapshot of all live non-deleted (key, val) pairs across all 64 shards.
+pub fn mvcc_snapshot_live_kv(h: MvccHandle, out_keys: *mut u64, out_vals: *mut u64, max_n: usize) -> usize {
+    if h.addr == 0 or max_n == 0 { return 0 }
+    let p = unsafe { h.addr as *mut MvccStoreInner }
+    var written: usize = 0
+    unsafe {
+        var s: usize = 0
+        while s < MVCC_SHARDS { os_rwlock_rdlock(p[0].shards[s].rwlock); s += 1 }
+        let rts = u64(atomic_i64_ptr_load(&p[0].commit_ts, ORDER_SEQ_CST()))
+        var si: usize = 0
+        while si < MVCC_SHARDS and written < max_n {
+            let sh = &p[0].shards[si]
+            var i: usize = 0
+            while i < sh[0].keys_len and written < max_n {
+                let k = sh[0].keys[i]
+                var head_u: u64 = 0
+                if swiss_get(sh[0].index, k, inout head_u) {
+                    var cur_u = head_u
+                    while cur_u != 0 {
+                        let n = cur_u as *mut VersionNode
+                        if version_is_visible(n[0].hdr, rts) {
+                            if n[0].deleted == 0 {
+                                out_keys[written] = k
+                                out_vals[written] = n[0].val
+                                written += 1
+                            }
+                            break
+                        }
+                        cur_u = n[0].hdr.prev_version_ptr
+                    }
+                }
+                i += 1
+            }
+            si += 1
+        }
+        var sr: i32 = i32(MVCC_SHARDS) - 1
+        while sr >= 0 { os_rwlock_rdunlock(p[0].shards[usize(sr)].rwlock); sr -= 1 }
+    }
+    return written
+}
+
+// Replaces all shard contents atomically with a snapshot's live (key, val) pairs (used by InstallSnapshot).
+pub fn mvcc_restore_snapshot_kv(h: MvccHandle, keys: *u64, vals: *u64, count: usize) {
+    if h.addr == 0 { return }
+    var p = unsafe { h.addr as *mut MvccStoreInner }
+    unsafe {
+        var s: usize = 0
+        while s < MVCC_SHARDS { os_rwlock_wrlock(p[0].shards[s].rwlock); s += 1 }
+        var si: usize = 0
+        while si < MVCC_SHARDS {
+            var sh = &p[0].shards[si]
+            var i: usize = 0
+            while i < sh[0].keys_len {
+                let k = sh[0].keys[i]
+                var head_u: u64 = 0
+                if swiss_get(sh[0].index, k, inout head_u) {
+                    var cur_u = head_u
+                    while cur_u != 0 {
+                        let n = cur_u as *mut VersionNode
+                        let prev_u = n[0].hdr.prev_version_ptr
+                        version_node_free(n)
+                        cur_u = prev_u
+                    }
+                }
+                i += 1
+            }
+            sh[0].keys_len = 0
+            let old_tbl = sh[0].index
+            sh[0].index = swiss_init(32)
+            let _dt = old_tbl
+            si += 1
+        }
+        let cts = u64(atomic_i64_ptr_fetch_add(&p[0].commit_ts, 1, ORDER_SEQ_CST())) + 1
+        var j: usize = 0
+        while j < count {
+            let k = keys[j]
+            let v = vals[j]
+            var sh = &p[0].shards[mvcc_key_shard(k)]
+            var head_u: u64 = 0
+            let had = swiss_get(sh[0].index, k, inout head_u)
+            let prev = head_u as *mut VersionNode
+            let nn = version_node_alloc(k, v, 0, cts, TS_LIVE, prev)
+            if had and head_u != 0 {
+                prev[0].hdr.expire_ts = cts
+            } else {
+                mvcc_shard_record_new_key(sh, k)
+            }
+            let _ok = swiss_put(inout sh[0].index, k, u64(nn as usize))
+            j += 1
+        }
+        var sr: i32 = i32(MVCC_SHARDS) - 1
+        while sr >= 0 { os_rwlock_wrunlock(p[0].shards[usize(sr)].rwlock); sr -= 1 }
+    }
+}

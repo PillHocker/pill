@@ -6,6 +6,7 @@
 
 import mir.ir { * }
 import mir.loops { * }
+import mir.vec_filter { mir_try_vectorize_filter_loop }
 import sema.types { * }
 import support.core { * }
 
@@ -934,6 +935,9 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
             if mir_try_vectorize_byte_pred_loop(inout m, fi, li, lidx, explain, inout done_hdrs) {
                 return true
             }
+            if mir_try_vectorize_filter_loop(inout m, fi, li, lidx, explain, inout done_hdrs) {
+                return true
+            }
             if explain { vec_explain_skip(fe.name, hdr_id, "multi-block body") }
             return false
         }
@@ -1029,7 +1033,7 @@ fn mir_try_vectorize_loop(m: inout MirModule, fi: usize, li: let MirLoopInfo, li
             if ins.dead != 0 { continue }
             body_live += 1
             let op = ins.op
-            if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_AVX2() or mir_is_atomic_op(op) {
+            if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_AVX2() or op == MOP_PREFETCH_T0() or op == MOP_SIMD_EQ_U8X16() or op == MOP_SIMD_MSB_U8X16() or mir_is_crc32_op(op) or mir_is_atomic_op(op) {
                 ok = false; skip_reason = "contains call"
             } else if op == MOP_ALLOCA() or op == MOP_MEMCOPY() or op == MOP_MEMZERO() or mir_is_vec_op(op) {
                 ok = false; skip_reason = "unsupported op in body"

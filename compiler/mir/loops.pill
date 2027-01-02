@@ -928,10 +928,10 @@ fn mir_gvn_rewrite_inst(m: inout MirModule, idx: usize, rep: *mut i32, nv: i32) 
     unsafe {
         let ins = m.insts[idx]
         let op = ins.op
-        if op == MOP_LOAD() or mir_is_unary_pure(op) or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
+        if op == MOP_LOAD() or mir_is_unary_pure(op) or op == MOP_PREFETCH_T0() or op == MOP_SIMD_MSB_U8X16() or op == MOP_CAST() or op == MOP_COPY() or op == MOP_RET() or op == MOP_RET_HI() or op == MOP_EV_LOAD() or op == MOP_BR_COND() or op == MOP_MEMZERO() {
             if ins.a >= 0 and ins.a < nv { m.insts[idx].a = rep[usize(ins.a)] }
             if op == MOP_RET() and ins.c == 1 and ins.b >= 0 and ins.b < nv { m.insts[idx].b = rep[usize(ins.b)] }
-        } else if op == MOP_STORE() or op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) {
+        } else if op == MOP_STORE() or op == MOP_MEMCOPY() or op == MOP_BOUNDS_CHECK() or mir_is_binop(op) or mir_is_crc32_op(op) or op == MOP_SIMD_EQ_U8X16() {
             if ins.a >= 0 and ins.a < nv { m.insts[idx].a = rep[usize(ins.a)] }
             if ins.b >= 0 and ins.b < nv { m.insts[idx].b = rep[usize(ins.b)] }
         } else if op == MOP_GEP() {
@@ -1220,7 +1220,7 @@ fn mir_licm_for_fn(m: inout MirModule, fi: usize, li: let MirLoopInfo) {
                                 } else {
                                     has_mem_write = true
                                 }
-                            } else if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_MEMCOPY() or op == MOP_MEMZERO() or op == MOP_AVX2() or mir_is_atomic_op(op) {
+                            } else if op == MOP_CALL() or op == MOP_CALL_INDIRECT() or op == MOP_MEMCOPY() or op == MOP_MEMZERO() or op == MOP_AVX2() or op == MOP_PREFETCH_T0() or mir_is_atomic_op(op) {
                                 has_mem_write = true
                             }
                         }

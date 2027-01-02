@@ -1,0 +1,218 @@
+// stdlib/db/raft/storage.pill — Dual ping-pong Raft metadata superblock & CRC32C log pages
+// Pages 0..1 metadata (`RAFTMET4`); copy-on-write snapshot & log regions occupy disjoint ranges in pages >= 2.
+
+import std.crypto.crc32c { crc32c_bytes, crc32c_mask }
+import std.io.block { IoError, BlockDevice, PageBuf, page_buf_zero, page_buf_clear, io_is_ok }
+import std.io.wire { read_u32_le, write_u32_le, read_u64_le, write_u64_le }
+import std.db.raft.wire { RaftLogEntry, RAFT_ENTRY_SIZE, raft_encode_entry, raft_decode_entry }
+
+pub const RAFT_META_MAGIC: u64 = 0x524146544D455434 // "RAFTMET4"
+pub const RAFT_LOG_START_PAGE: u64 = 6
+pub const RAFT_ENTRIES_PER_PAGE: u64 = 128
+
+@packed
+@page(4096)
+pub struct RaftMetaPage {
+    pub magic: u64,
+    pub generation: u64,
+    pub current_term: u64,
+    pub voted_for: i64,
+    pub log_len: u64,
+    pub snapshot_index: u64,
+    pub snapshot_term: u64,
+    pub config_mask: u64,
+    pub log_start_page: u64,
+    pub snap_start_page: u64,
+    pub snap_page_count: u64,
+    pub crc32c: u32,
+    pub reserved: [u8; 4004],
+}
+
+pub const RAFT_META_SZ_CHK: usize = @size_of(RaftMetaPage)
+pub const RAFT_META_AL_CHK: usize = @align_of(RaftMetaPage)
+const A_RMETA_SZ1: [u8; RAFT_META_SZ_CHK - 4096] = [0; 0]
+const A_RMETA_SZ2: [u8; 4096 - RAFT_META_SZ_CHK] = [0; 0]
+const A_RMETA_AL1: [u8; RAFT_META_AL_CHK - 4096] = [0; 0]
+const A_RMETA_AL2: [u8; 4096 - RAFT_META_AL_CHK] = [0; 0]
+
+pub struct RaftMetaState {
+    pub gen: u64,
+    pub current_term: u64,
+    pub voted_for: i64,
+    pub log_len: u64,
+    pub snapshot_index: u64,
+    pub snapshot_term: u64,
+    pub config_mask: u64,
+    pub log_start_page: u64,
+    pub snap_start_page: u64,
+    pub snap_page_count: u64,
+}
+
+pub pea fn raft_meta_empty() -> RaftMetaState {
+    return RaftMetaState {
+        gen: 0,
+        current_term: 0,
+        voted_for: -1,
+        log_len: 0,
+        snapshot_index: 0,
+        snapshot_term: 0,
+        config_mask: 0,
+        log_start_page: RAFT_LOG_START_PAGE,
+        snap_start_page: 2,
+        snap_page_count: 0,
+    }
+}
+
+fn raft_meta_decode(pg: let PageBuf, out: inout RaftMetaState) -> bool {
+    unsafe {
+        let p = (&pg.data[0]) as *u8
+        if read_u64_le(p) != RAFT_META_MAGIC { return false }
+        let want = read_u32_le(((p as usize) + 88) as *u8)
+        let got = crc32c_mask(crc32c_bytes(p, 88))
+        if got != want { return false }
+        var lsp = read_u64_le(((p as usize) + 64) as *u8)
+        if lsp < 2 { lsp = RAFT_LOG_START_PAGE }
+        var ssp = read_u64_le(((p as usize) + 72) as *u8)
+        if ssp < 2 { ssp = 2 }
+        let spc = read_u64_le(((p as usize) + 80) as *u8)
+        out = RaftMetaState {
+            gen: read_u64_le(((p as usize) + 8) as *u8),
+            current_term: read_u64_le(((p as usize) + 16) as *u8),
+            voted_for: i64(read_u64_le(((p as usize) + 24) as *u8)),
+            log_len: read_u64_le(((p as usize) + 32) as *u8),
+            snapshot_index: read_u64_le(((p as usize) + 40) as *u8),
+            snapshot_term: read_u64_le(((p as usize) + 48) as *u8),
+            config_mask: read_u64_le(((p as usize) + 56) as *u8),
+            log_start_page: lsp,
+            snap_start_page: ssp,
+            snap_page_count: spc,
+        }
+        return true
+    }
+}
+
+pub fn raft_storage_load_meta(dev: u64, out: inout RaftMetaState) -> bool / BlockDevice {
+    var pg = page_buf_zero()
+    var m0 = raft_meta_empty()
+    var m1 = raft_meta_empty()
+    let ok0 = io_is_ok(BlockDevice.read_page(dev, 0, inout pg)) and raft_meta_decode(pg, inout m0)
+    let ok1 = io_is_ok(BlockDevice.read_page(dev, 1, inout pg)) and raft_meta_decode(pg, inout m1)
+
+    if ok0 and ok1 {
+        if m1.gen >= m0.gen { out = m1 } else { out = m0 }
+        return true
+    }
+    if ok0 { out = m0; return true }
+    if ok1 { out = m1; return true }
+    out = raft_meta_empty()
+    return false
+}
+
+pub fn raft_storage_save_meta(dev: u64, m: let RaftMetaState) -> IoError / BlockDevice {
+    var lsp = m.log_start_page
+    if lsp < 2 { lsp = RAFT_LOG_START_PAGE }
+    var ssp = m.snap_start_page
+    if ssp < 2 { ssp = 2 }
+    var pg = page_buf_zero()
+    unsafe {
+        let p = (&pg.data[0]) as *mut u8
+        write_u64_le(p, RAFT_META_MAGIC)
+        write_u64_le(((p as usize) + 8) as *mut u8, m.gen)
+        write_u64_le(((p as usize) + 16) as *mut u8, m.current_term)
+        write_u64_le(((p as usize) + 24) as *mut u8, u64(m.voted_for))
+        write_u64_le(((p as usize) + 32) as *mut u8, m.log_len)
+        write_u64_le(((p as usize) + 40) as *mut u8, m.snapshot_index)
+        write_u64_le(((p as usize) + 48) as *mut u8, m.snapshot_term)
+        write_u64_le(((p as usize) + 56) as *mut u8, m.config_mask)
+        write_u64_le(((p as usize) + 64) as *mut u8, lsp)
+        write_u64_le(((p as usize) + 72) as *mut u8, ssp)
+        write_u64_le(((p as usize) + 80) as *mut u8, m.snap_page_count)
+        let crc = crc32c_mask(crc32c_bytes(p as *u8, 88))
+        write_u32_le(((p as usize) + 88) as *mut u8, crc)
+    }
+    let slot = m.gen & 1
+    let werr = BlockDevice.write_page(dev, slot, pg)
+    if not io_is_ok(werr) { return werr }
+    return BlockDevice.sync(dev)
+}
+
+// Writes log entries `[start_idx ..= end_idx]` (logical indices > snapshot_index) using relative offset `idx - snapshot_index`.
+pub fn raft_storage_sync_range(
+    dev: u64,
+    log_start_page: u64,
+    log: *RaftLogEntry,
+    snapshot_index: u64,
+    log_len: u64,
+    start_idx: u64,
+    end_idx: u64,
+) -> IoError / BlockDevice {
+    if end_idx <= snapshot_index or end_idx < start_idx or end_idx > log_len {
+        return IoError.Ok
+    }
+    var base_pg = log_start_page
+    if base_pg < 2 { base_pg = RAFT_LOG_START_PAGE }
+    var s_idx = start_idx
+    if s_idx <= snapshot_index { s_idx = snapshot_index + 1 }
+    let first_pg = (s_idx - snapshot_index - 1) / RAFT_ENTRIES_PER_PAGE
+    let last_pg = (end_idx - snapshot_index - 1) / RAFT_ENTRIES_PER_PAGE
+    var pg_buf = page_buf_zero()
+    var p = first_pg
+    while p <= last_pg {
+        page_buf_clear(inout pg_buf)
+        let base_rel = p * RAFT_ENTRIES_PER_PAGE + 1
+        var s: u64 = 0
+        while s < RAFT_ENTRIES_PER_PAGE {
+            let rel = base_rel + s
+            let idx = snapshot_index + rel
+            if idx > log_len { break }
+            let off = usize(s) * RAFT_ENTRY_SIZE
+            unsafe {
+                raft_encode_entry(&pg_buf.data[off], log[usize(rel)])
+            }
+            s += 1
+        }
+        let werr = BlockDevice.write_page(dev, base_pg + p, pg_buf)
+        if not io_is_ok(werr) { return werr }
+        p += 1
+    }
+    return BlockDevice.sync(dev)
+}
+
+// Loads valid CRC32C-verified suffix `(snapshot_index ..= meta_log_len]` into relative slots `out_log[1..]`.
+// Returns recovered logical `log_len` (`>= snapshot_index`).
+pub fn raft_storage_load_log(
+    dev: u64,
+    log_start_page: u64,
+    snapshot_index: u64,
+    meta_log_len: u64,
+    out_log: *mut RaftLogEntry,
+    max_cap: u64,
+) -> u64 / BlockDevice {
+    if meta_log_len <= snapshot_index { return snapshot_index }
+    var base_pg = log_start_page
+    if base_pg < 2 { base_pg = RAFT_LOG_START_PAGE }
+    var limit_rel = meta_log_len - snapshot_index
+    if limit_rel >= max_cap { limit_rel = max_cap - 1 }
+    var pg_buf = page_buf_zero()
+    var rel: u64 = 1
+    var cur_pg: u64 = 0xFFFFFFFFFFFFFFFF
+    while rel <= limit_rel {
+        let need_pg = (rel - 1) / RAFT_ENTRIES_PER_PAGE
+        if need_pg != cur_pg {
+            if not io_is_ok(BlockDevice.read_page(dev, base_pg + need_pg, inout pg_buf)) {
+                return snapshot_index + rel - 1
+            }
+            cur_pg = need_pg
+        }
+        let slot = (rel - 1) % RAFT_ENTRIES_PER_PAGE
+        let off = usize(slot) * RAFT_ENTRY_SIZE
+        var e = RaftLogEntry { term: 0, key: 0, val: 0, op: 0, pad0: 0, pad1: 0, crc32c: 0 }
+        let ok = unsafe { raft_decode_entry((&pg_buf.data[off]) as *u8, inout e) }
+        if not ok {
+            return snapshot_index + rel - 1
+        }
+        unsafe { out_log[usize(rel)] = e }
+        rel += 1
+    }
+    return snapshot_index + limit_rel
+}

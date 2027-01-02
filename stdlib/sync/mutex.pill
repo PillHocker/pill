@@ -162,6 +162,145 @@ impl[T: Send] Mutex[T] {
     }
 }
 
+struct RwLockHdr {
+    os_rw: *mut u8,
+    refcnt: i64,
+}
+
+@unsafe_send
+@unsafe_sync_send
+pub struct RwLock[T] {
+    priv inner: *mut u8,
+}
+
+impl[T: Send + Sync] RwLock[T] {
+    pub fn new(v: sink T) -> RwLock[T] {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        let total = val_off + @size_of(T)
+        unsafe {
+            let raw = pill_alloc_zeroed(total, 8)
+            if (raw as usize) == 0 { os_panic("RwLock::new out of memory\n") }
+            let hdr = raw as *mut RwLockHdr
+            hdr[0].os_rw = os_rwlock_new()
+            hdr[0].refcnt = 1
+            let vp = ((raw as usize) + val_off) as *mut T
+            mtx_write_at(vp, sink v)
+            return Self { inner: raw }
+        }
+    }
+
+    pub fn share(self) -> RwLock[T] {
+        unsafe {
+            let hdr = self.inner as *mut RwLockHdr
+            if (hdr as usize) != 0 {
+                let _o = atomic_i64_ptr_fetch_add(&hdr[0].refcnt, 1, ORDER_RELAXED())
+            }
+            return Self { inner: self.inner }
+        }
+    }
+
+    pub fn with_read(self, f: fn(let T)) {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        unsafe {
+            let hdr = self.inner as *mut RwLockHdr
+            let rw = hdr[0].os_rw
+            os_rwlock_rdlock(rw)
+            let vp = ((self.inner as usize) + val_off) as *mut T
+            f(vp[0])
+            os_rwlock_rdunlock(rw)
+        }
+    }
+
+    pub fn with_read_ret[R](self, f: fn(let T) -> R) -> R {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        unsafe {
+            let hdr = self.inner as *mut RwLockHdr
+            let rw = hdr[0].os_rw
+            os_rwlock_rdlock(rw)
+            let vp = ((self.inner as usize) + val_off) as *mut T
+            let res = f(vp[0])
+            os_rwlock_rdunlock(rw)
+            return res
+        }
+    }
+
+    pub fn with_write(self, f: fn(inout T)) {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        unsafe {
+            let hdr = self.inner as *mut RwLockHdr
+            let rw = hdr[0].os_rw
+            os_rwlock_wrlock(rw)
+            var vp = ((self.inner as usize) + val_off) as *mut T
+            f(inout vp[0])
+            os_rwlock_wrunlock(rw)
+        }
+    }
+
+    pub fn with_write_ret[R](self, f: fn(inout T) -> R) -> R {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        unsafe {
+            let hdr = self.inner as *mut RwLockHdr
+            let rw = hdr[0].os_rw
+            os_rwlock_wrlock(rw)
+            var vp = ((self.inner as usize) + val_off) as *mut T
+            let res = f(inout vp[0])
+            os_rwlock_wrunlock(rw)
+            return res
+        }
+    }
+
+    pub fn into_inner(sink self) -> T {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        let total = val_off + @size_of(T)
+        unsafe {
+            let raw = self.inner
+            let hdr = raw as *mut RwLockHdr
+            if atomic_i64_ptr_load(&hdr[0].refcnt, ORDER_ACQUIRE()) != 1 {
+                os_panic("RwLock::into_inner called with multiple live handles\n")
+            }
+            let rw = hdr[0].os_rw
+            let vp = ((raw as usize) + val_off) as *mut T
+            let out = mtx_take_at(vp)
+            os_rwlock_free(rw)
+            pill_alloc_free(raw, total, 8)
+            self.inner = 0 as *mut u8
+            return out
+        }
+    }
+
+    @drop
+    pub fn destroy(sink self) {
+        var al = @align_of(T)
+        if al < 8 { al = 8 }
+        let val_off = mtx_align_up(16, al)
+        let total = val_off + @size_of(T)
+        unsafe {
+            let raw = self.inner
+            if (raw as usize) != 0 {
+                let hdr = raw as *mut RwLockHdr
+                if atomic_i64_ptr_fetch_add(&hdr[0].refcnt, -1, ORDER_ACQ_REL()) == 1 {
+                    let vp = ((raw as usize) + val_off) as *mut T
+                    mtx_drop_at(vp)
+                    os_rwlock_free(hdr[0].os_rw)
+                    pill_alloc_free(raw, total, 8)
+                }
+            }
+        }
+    }
+}
+
 struct CondInner {
     refcnt: i64,
     handle: *mut u8,

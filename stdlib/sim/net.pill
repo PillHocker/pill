@@ -1,0 +1,367 @@
+// stdlib/sim/net.pill — Deterministic fault-injecting cluster network simulator (ply Network)
+// Supports drops, duplicates, reordering, latency jitter, asymmetric partitions, and clock skew.
+
+import std.core.alloc { * }
+import std.core.os { os_panic }
+import std.io.block { IoError }
+
+pub const SIM_NET_MAX_NODES: usize = 16
+const SIM_NET_MAGIC: u64 = 0x50494C4C534E4531
+
+pub struct NetFaultConfig {
+    pub drop_ppm: u32,
+    pub dup_ppm: u32,
+    pub reorder_ppm: u32,
+    pub min_latency_ms: u64,
+    pub max_latency_ms: u64,
+}
+
+pub pea fn net_fault_none() -> NetFaultConfig {
+    return NetFaultConfig {
+        drop_ppm: 0,
+        dup_ppm: 0,
+        reorder_ppm: 0,
+        min_latency_ms: 1,
+        max_latency_ms: 1,
+    }
+}
+
+pub struct SimPacket {
+    pub from_node: u32,
+    pub to_node: u32,
+    pub deliver_at_ms: u64,
+    pub seq: u64,
+    pub data: *mut u8,
+    pub len: usize,
+}
+
+struct FaultSimNetInner {
+    magic: u64,
+    rng_state: u64,
+    base_time_ms: u64,
+    cur_node: u32,
+    num_nodes: u32,
+    next_seq: u64,
+    cfg: NetFaultConfig,
+    blocked: [u8; 256], // [from * 16 + to]
+    skew_ms: [i64; 16],
+    queue: *mut SimPacket,
+    q_len: usize,
+    q_cap: usize,
+    pub sent_count: u64,
+    pub dropped_count: u64,
+    pub dup_count: u64,
+    pub delivered_count: u64,
+    pub trace_hash: u64,
+}
+
+pub struct FaultSimNetwork {
+    priv inner: *mut FaultSimNetInner,
+}
+
+fn snet_next_u64(p: *mut FaultSimNetInner) -> u64 {
+    unsafe {
+        p[0].rng_state = p[0].rng_state + 0x9E3779B97F4A7C15
+        var z = p[0].rng_state
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+        return z ^ (z >> 31)
+    }
+}
+
+fn snet_hash(p: *mut FaultSimNetInner, tag: u64, v1: u64, v2: u64) {
+    unsafe {
+        var h = p[0].trace_hash
+        h = (h ^ tag) * 0x100000001b3
+        h = (h ^ v1) * 0x100000001b3
+        h = (h ^ v2) * 0x100000001b3
+        h = (h ^ p[0].base_time_ms) * 0x100000001b3
+        p[0].trace_hash = h
+    }
+}
+
+fn snet_roll_ppm(p: *mut FaultSimNetInner, ppm: u32) -> bool {
+    if ppm == 0 { return false }
+    if ppm >= 1000000 { return true }
+    return (snet_next_u64(p) % 1000000) < u64(ppm)
+}
+
+fn snet_enqueue(p: *mut FaultSimNetInner, from_n: u32, to_n: u32, deliver_at: u64, src: *u8, len: usize) {
+    unsafe {
+        if p[0].q_len >= p[0].q_cap {
+            let old_cap = p[0].q_cap
+            var ncap = old_cap * 2
+            if ncap < 64 { ncap = 64 }
+            let psz = @size_of(SimPacket)
+            let nq = pill_alloc_zeroed(ncap * usize(psz), 8) as *mut SimPacket
+            if (nq as usize) == 0 { os_panic("panic: FaultSimNetwork queue OOM\n") }
+            var i: usize = 0
+            while i < p[0].q_len {
+                nq[i] = p[0].queue[i]
+                i += 1
+            }
+            if (p[0].queue as usize) != 0 and old_cap > 0 {
+                pill_alloc_free(p[0].queue as *mut u8, old_cap * usize(psz), 8)
+            }
+            p[0].queue = nq
+            p[0].q_cap = ncap
+        }
+        var copy_buf = 0 as *mut u8
+        if len > 0 {
+            copy_buf = pill_alloc_zeroed(len, 8)
+            if (copy_buf as usize) == 0 { os_panic("panic: FaultSimNetwork pkt OOM\n") }
+            var i: usize = 0
+            while i < len {
+                copy_buf[i] = src[i]
+                i += 1
+            }
+        }
+        let seq = p[0].next_seq
+        p[0].next_seq = seq + 1
+        let pos = p[0].q_len
+        p[0].queue[pos] = SimPacket {
+            from_node: from_n,
+            to_node: to_n,
+            deliver_at_ms: deliver_at,
+            seq: seq,
+            data: copy_buf,
+            len: len,
+        }
+        p[0].q_len = pos + 1
+    }
+}
+
+pub fn sim_net_new(seed: u64, num_nodes: u32, cfg: NetFaultConfig) -> FaultSimNetwork {
+    var nn = num_nodes
+    if nn < 1 { nn = 1 }
+    if usize(nn) > SIM_NET_MAX_NODES { nn = u32(SIM_NET_MAX_NODES) }
+    unsafe {
+        let sz = @size_of(FaultSimNetInner)
+        let p = pill_alloc_zeroed(usize(sz), 8) as *mut FaultSimNetInner
+        if (p as usize) == 0 { os_panic("panic: FaultSimNetwork OOM\n") }
+        p[0].magic = SIM_NET_MAGIC
+        p[0].rng_state = seed ^ 0xA5A5A5A5A5A5A5A5
+        p[0].base_time_ms = 0
+        p[0].cur_node = 0
+        p[0].num_nodes = nn
+        p[0].next_seq = 1
+        p[0].cfg = cfg
+        p[0].trace_hash = 0xcbf29ce484222325
+        return FaultSimNetwork { inner: p }
+    }
+}
+
+impl FaultSimNetwork {
+    pub fn handle(self) -> u64 {
+        return u64(self.inner as usize)
+    }
+}
+
+impl Drop for FaultSimNetwork {
+    fn drop(sink self) {
+        if (self.inner as usize) == 0 { return }
+        unsafe {
+            let p = self.inner
+            if p[0].magic == SIM_NET_MAGIC {
+                p[0].magic = 0
+                var i: usize = 0
+                while i < p[0].q_len {
+                    let pkt = p[0].queue[i]
+                    if (pkt.data as usize) != 0 and pkt.len > 0 {
+                        pill_alloc_free(pkt.data, pkt.len, 8)
+                    }
+                    i += 1
+                }
+                if (p[0].queue as usize) != 0 and p[0].q_cap > 0 {
+                    let psz = @size_of(SimPacket)
+                    pill_alloc_free(p[0].queue as *mut u8, p[0].q_cap * usize(psz), 8)
+                }
+            }
+            let sz = @size_of(FaultSimNetInner)
+            pill_alloc_free(p as *mut u8, usize(sz), 8)
+        }
+    }
+}
+
+pub fn sim_net_set_node(net_id: u64, node_id: u32) {
+    unsafe { (net_id as *mut FaultSimNetInner)[0].cur_node = node_id }
+}
+
+pub fn sim_net_set_skew(net_id: u64, node_id: u32, skew_ms: i64) {
+    if usize(node_id) >= SIM_NET_MAX_NODES { return }
+    unsafe { (net_id as *mut FaultSimNetInner)[0].skew_ms[usize(node_id)] = skew_ms }
+}
+
+pub fn sim_net_advance_ms(net_id: u64, delta_ms: u64) {
+    unsafe {
+        let p = net_id as *mut FaultSimNetInner
+        p[0].base_time_ms = p[0].base_time_ms + delta_ms
+        snet_hash(p, 1, delta_ms, p[0].base_time_ms)
+    }
+}
+
+pub fn sim_net_base_ms(net_id: u64) -> u64 {
+    unsafe { return (net_id as *mut FaultSimNetInner)[0].base_time_ms }
+}
+
+pub fn sim_net_block_link(net_id: u64, from_n: u32, to_n: u32, blocked: bool) {
+    if usize(from_n) >= SIM_NET_MAX_NODES or usize(to_n) >= SIM_NET_MAX_NODES { return }
+    unsafe {
+        let p = net_id as *mut FaultSimNetInner
+        var b: u8 = 0
+        if blocked { b = 1 }
+        p[0].blocked[usize(from_n) * SIM_NET_MAX_NODES + usize(to_n)] = b
+        snet_hash(p, 2, (u64(from_n) << 16) | u64(to_n), u64(b))
+    }
+}
+
+pub fn sim_net_partition_node(net_id: u64, node_id: u32) {
+    unsafe {
+        let p = net_id as *mut FaultSimNetInner
+        var i: u32 = 0
+        while i < p[0].num_nodes {
+            if i != node_id {
+                p[0].blocked[usize(node_id) * SIM_NET_MAX_NODES + usize(i)] = 1
+                p[0].blocked[usize(i) * SIM_NET_MAX_NODES + usize(node_id)] = 1
+            }
+            i += 1
+        }
+        snet_hash(p, 3, u64(node_id), 1)
+    }
+}
+
+pub fn sim_net_heal_all(net_id: u64) {
+    unsafe {
+        let p = net_id as *mut FaultSimNetInner
+        var i: usize = 0
+        while i < 256 {
+            p[0].blocked[i] = 0
+            i += 1
+        }
+        snet_hash(p, 4, 0, 0)
+    }
+}
+
+pub fn sim_net_trace_hash(net_id: u64) -> u64 {
+    unsafe { return (net_id as *mut FaultSimNetInner)[0].trace_hash }
+}
+
+pub fn sim_net_sent_count(net_id: u64) -> u64 {
+    unsafe { return (net_id as *mut FaultSimNetInner)[0].sent_count }
+}
+
+pub fn sim_net_dropped_count(net_id: u64) -> u64 {
+    unsafe { return (net_id as *mut FaultSimNetInner)[0].dropped_count }
+}
+
+pub fn sim_net_delivered_count(net_id: u64) -> u64 {
+    unsafe { return (net_id as *mut FaultSimNetInner)[0].delivered_count }
+}
+
+pub fn sim_net_dup_count(net_id: u64) -> u64 {
+    unsafe { return (net_id as *mut FaultSimNetInner)[0].dup_count }
+}
+
+// `effect Network` handler implementations
+pub fn sim_net_send(net_id: u64, to_node: u32, msg: *u8, len: u64) -> IoError {
+    if net_id == 0 { return IoError.Unknown }
+    unsafe {
+        let p = net_id as *mut FaultSimNetInner
+        if p[0].magic != SIM_NET_MAGIC { return IoError.Eof }
+        let from_n = p[0].cur_node
+        if usize(from_n) >= SIM_NET_MAX_NODES or usize(to_node) >= SIM_NET_MAX_NODES {
+            return IoError.Unknown
+        }
+        p[0].sent_count += 1
+        if p[0].blocked[usize(from_n) * SIM_NET_MAX_NODES + usize(to_node)] != 0 {
+            p[0].dropped_count += 1
+            snet_hash(p, 10, (u64(from_n) << 16) | u64(to_node), len)
+            return IoError.Ok
+        }
+        if snet_roll_ppm(p, p[0].cfg.drop_ppm) {
+            p[0].dropped_count += 1
+            snet_hash(p, 11, (u64(from_n) << 16) | u64(to_node), len)
+            return IoError.Ok
+        }
+        let min_l = p[0].cfg.min_latency_ms
+        var max_l = p[0].cfg.max_latency_ms
+        if max_l < min_l { max_l = min_l }
+        var lat = min_l
+        if max_l > min_l {
+            lat = min_l + (snet_next_u64(p) % (max_l - min_l + 1))
+        }
+        if snet_roll_ppm(p, p[0].cfg.reorder_ppm) {
+            lat = lat + 1 + (snet_next_u64(p) % 25)
+        }
+        snet_enqueue(p, from_n, to_node, p[0].base_time_ms + lat, msg, usize(len))
+        snet_hash(p, 12, (u64(from_n) << 16) | u64(to_node), lat)
+        if snet_roll_ppm(p, p[0].cfg.dup_ppm) {
+            let lat2 = lat + (snet_next_u64(p) % 10)
+            snet_enqueue(p, from_n, to_node, p[0].base_time_ms + lat2, msg, usize(len))
+            p[0].dup_count += 1
+            snet_hash(p, 13, (u64(from_n) << 16) | u64(to_node), lat2)
+        }
+        return IoError.Ok
+    }
+}
+
+pub fn sim_net_now_ms(net_id: u64) -> u64 {
+    unsafe {
+        let p = net_id as *mut FaultSimNetInner
+        let cn = usize(p[0].cur_node)
+        var skew: i64 = 0
+        if cn < SIM_NET_MAX_NODES { skew = p[0].skew_ms[cn] }
+        let t = i64(p[0].base_time_ms) + skew
+        if t < 0 { return 0 }
+        return u64(t)
+    }
+}
+
+pub fn sim_net_random_u64(net_id: u64) -> u64 {
+    return snet_next_u64(unsafe { net_id as *mut FaultSimNetInner })
+}
+
+// Pops the earliest due packet (deliver_at_ms <= base_time_ms), breaking ties by seq.
+// Caller owns returned `out_pkt.data` and must free via `sim_packet_free`.
+pub fn sim_net_pop_due(net_id: u64, out_pkt: inout SimPacket) -> bool {
+    unsafe {
+        let p = net_id as *mut FaultSimNetInner
+        if p[0].q_len == 0 { return false }
+        let now = p[0].base_time_ms
+        var best: i64 = -1
+        var i: usize = 0
+        while i < p[0].q_len {
+            let pkt = p[0].queue[i]
+            if pkt.deliver_at_ms <= now {
+                if best < 0 {
+                    best = i64(i)
+                } else {
+                    let bp = p[0].queue[usize(best)]
+                    if pkt.deliver_at_ms < bp.deliver_at_ms or (pkt.deliver_at_ms == bp.deliver_at_ms and pkt.seq < bp.seq) {
+                        best = i64(i)
+                    }
+                }
+            }
+            i += 1
+        }
+        if best < 0 { return false }
+        let bi = usize(best)
+        let chosen = p[0].queue[bi]
+        p[0].q_len -= 1
+        if bi < p[0].q_len {
+            p[0].queue[bi] = p[0].queue[p[0].q_len]
+        }
+        out_pkt = chosen
+        p[0].delivered_count += 1
+        snet_hash(p, 20, (u64(chosen.from_node) << 16) | u64(chosen.to_node), chosen.seq)
+        return true
+    }
+}
+
+pub fn sim_packet_free(pkt: inout SimPacket) {
+    if (pkt.data as usize) != 0 and pkt.len > 0 {
+        unsafe { pill_alloc_free(pkt.data, pkt.len, 8) }
+    }
+    pkt.data = unsafe { 0 as *mut u8 }
+    pkt.len = 0
+}

@@ -76,7 +76,7 @@ bash .github/scripts/bootstrap.sh -o ./pillc
 
 ### Linux x86-64: Pill vs C (GCC/Clang), C++ (G++), Rust, Blood, and Go
 
-Across all 25 public benchmarks (20-run interleaved medians on AMD Ryzen 5 5500GT, process startup included, all exit codes verified identical), Pill's zero-dependency native compiler (no LLVM) achieves a geometric mean speedup of **1.04× vs C (GCC)**, **1.04× vs Rust**, **1.39× vs Blood**, and **2.05× vs Go**, while trailing **C++ (G++) by 4.5%** and **C (Clang) by 11.9%** across the full 25-program set (and leading all 6 languages on the 9-program main suite).
+Across all 25 public benchmarks (20-run interleaved medians on Linux x86-64, process startup included, all exit codes verified identical), Pill's zero-dependency native compiler (no LLVM) achieves a geometric mean speedup of **1.04× vs C (GCC)**, **1.04× vs Rust**, **1.39× vs Blood**, and **2.05× vs Go**, while trailing **C++ (G++) by 4.5%** and **C (Clang) by 11.9%** across the full 25-program set (and leading all 6 languages on the 9-program main suite).
 
 ![Pill vs C, C++, Rust, Blood and Go on 8 featured Linux benchmarks (Fibonacci, byte counting, matrix integer loops, 2D f64 matrix multiply, dot product, f64 SAXPY, HTTP request parsing, and arena graph traversal).](benchmarks/images/linux-suite.png)
 
@@ -88,7 +88,7 @@ Across all 25 public benchmarks (20-run interleaved medians on AMD Ryzen 5 5500G
 
 ![On Windows x64, Pill compiles each benchmark in 7-19 ms (10-35x faster than Rust at ~200 ms and Go at ~245 ms) into 2.5-3.1 KB native PE32+ executables (vs ~125 KB for Rust and ~2.2 MB for Go), while matching or beating both on run time.](benchmarks/images/windows.png)
 
-Full data: [Linux](benchmarks/results/linux.json), [Windows](benchmarks/results/windows.json). To reproduce or regenerate the charts, see [Contributing](CONTRIBUTING.md#updating-the-benchmark-images).
+Full data: [Linux](benchmarks/results/linux.json), [Windows](benchmarks/results/windows.json), and [`pilldb` embedded storage engine vs SQLite 3.46.1](benchmarks/db/README.md). To reproduce or regenerate the charts, see [Contributing](CONTRIBUTING.md#updating-the-benchmark-images).
 
 ---
 

@@ -202,6 +202,8 @@ pub struct MvsChecker {
     pub move_checks: i32,
     pub sync_borrows: ArgList,
     pub sync_depths: IntPool,
+    pub defer_nids: IntPool,
+    pub defer_scopes: IntPool,
 }
 
 // sizeof(MvsLocal) = 56 bytes (16 + 4*1 + 3*4 + 16 + 2*4 -> 56)
@@ -228,6 +230,8 @@ pub fn mvs_new() -> MvsChecker {
             move_checks: 0,
             sync_borrows: ArgList { ptr: 0 as *mut [u8], len: 0, cap: 0 },
             sync_depths: intpool_new(16),
+            defer_nids: intpool_new(8),
+            defer_scopes: intpool_new(8),
         }
     }
 }
@@ -707,7 +711,10 @@ fn mvs_consume_owned_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstAren
             return
         }
         let lid = mvs_find_local(m, p.root)
-        if lid >= 0 and (m.locals[usize(lid)].is_let_param or m.locals[usize(lid)].is_inout_param) {
+        if lid < 0 {
+            return
+        }
+        if m.locals[usize(lid)].is_let_param or m.locals[usize(lid)].is_inout_param {
             diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot move owned value out of borrowed parameter")
             return
         }
@@ -768,6 +775,10 @@ fn mvs_pop_scope(m: inout MvsChecker) {
         while m.sync_depths.len > 0 and m.sync_depths.ptr[m.sync_depths.len - 1] == m.scope_depth {
             m.sync_depths.len -= 1
             m.sync_borrows.len -= 1
+        }
+        while m.defer_scopes.len > 0 and m.defer_scopes.ptr[m.defer_scopes.len - 1] == m.scope_depth {
+            m.defer_nids.len -= 1
+            m.defer_scopes.len -= 1
         }
         m.scope_depth -= 1
     }
@@ -988,6 +999,17 @@ fn mvs_check_block(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, blk_
     mvs_check_block_ex(inout m, env, ar, blk_id, false, inout diag)
 }
 
+fn mvs_check_defers_for_scope(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, diag: inout DiagBuf) {
+    unsafe {
+        while m.defer_scopes.len > 0 and m.defer_scopes.ptr[m.defer_scopes.len - 1] == m.scope_depth {
+            let dnid = m.defer_nids.ptr[m.defer_nids.len - 1]
+            m.defer_nids.len -= 1
+            m.defer_scopes.len -= 1
+            mvs_check_stmt(inout m, env, ar, dnid, inout diag)
+        }
+    }
+}
+
 fn mvs_check_block_ex(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, blk_id: i32, is_fn_body: bool, diag: inout DiagBuf) {
     unsafe {
         if blk_id <= 0 {
@@ -1018,6 +1040,7 @@ fn mvs_check_block_ex(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, b
                 mvs_consume_owned_expr(inout m, env, ar, blk.c, inout diag)
             }
         }
+        mvs_check_defers_for_scope(inout m, env, ar, inout diag)
         mvs_pop_scope(inout m)
     }
 }
@@ -1189,11 +1212,17 @@ fn mvs_check_stmt(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, sid: 
                 mvs_check_block(inout m, env, ar, s.b, inout diag)
             }
             snap_free(snap)
+            mvs_check_defers_for_scope(inout m, env, ar, inout diag)
             mvs_pop_scope(inout m)
             return
         }
         if s.kind == NK_EXPR_STMT() {
             mvs_check_expr(inout m, env, ar, s.a, inout diag)
+            return
+        }
+        if s.kind == NK_DEFER() {
+            intpool_push(inout m.defer_nids, s.a)
+            intpool_push(inout m.defer_scopes, m.scope_depth)
             return
         }
         if s.kind == NK_WITH() {
@@ -1327,11 +1356,11 @@ fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: 
                         let lid = mvs_find_local(m, p.root)
                         if lid >= 0 and (m.locals[usize(lid)].is_let_param or m.locals[usize(lid)].is_inout_param) {
                             diag_error(inout diag, ast_file(ar, eid), e.line, e.col, "cannot move owned value out of borrowed parameter")
-                        } else {
+                        } else if lid >= 0 {
                             mvs_mark_moved_ex(inout m, p, 0)
                             mvs_invalidate_views_of(inout m, env, p.root)
                         }
-                    } else if not ty_is_copy(env, e.ty_id) {
+                    } else if not ty_is_copy(env, e.ty_id) and mvs_find_local(m, p.root) >= 0 {
                         mvs_mark_moved_ex(inout m, p, 0)
                     }
                 }
@@ -1498,6 +1527,42 @@ fn mvs_check_expr(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, eid: 
 }
 
 // Core O(1)-local Exclusivity & Move Check (Section 6.3)
+fn mvs_is_packed_underaligned_field(env: let TypeEnv, ar: let AstArena, eid: i32) -> bool {
+    unsafe {
+        var cur = eid
+        while cur > 0 and ar.ptr[usize(cur)].kind == NK_UNARY() and ar.ptr[usize(cur)].a == TK_INOUT() {
+            cur = ar.ptr[usize(cur)].b
+        }
+        if cur <= 0 or ar.ptr[usize(cur)].kind != NK_FIELD_EXPR() {
+            return false
+        }
+        var max_need_align: i32 = 1
+        let leaf_tid = ar.ptr[usize(cur)].ty_id
+        if leaf_tid >= 0 and usize(leaf_tid) < env.types_len {
+            let la = env.types[usize(leaf_tid)].align
+            if la > max_need_align { max_need_align = la }
+        }
+        while cur > 0 and ar.ptr[usize(cur)].kind == NK_FIELD_EXPR() {
+            let base_id = ar.ptr[usize(cur)].a
+            let btid = ar.ptr[usize(base_id)].ty_id
+            if btid >= 0 and usize(btid) < env.types_len {
+                let bt = env.types[usize(btid)]
+                if bt.kind == TY_STRUCT() {
+                    let did = env.structs[usize(bt.elem_or_sym)].decl_id
+                    if did > 0 and (ar.ptr[usize(did)].pad & 4096) != 0 and max_need_align > 1 {
+                        return true
+                    }
+                }
+                if bt.align > max_need_align {
+                    max_need_align = bt.align
+                }
+            }
+            cur = base_id
+        }
+        return false
+    }
+}
+
 fn mvs_check_call(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, cid: i32, diag: inout DiagBuf) {
     unsafe {
         m.call_checks += 1
@@ -1538,6 +1603,9 @@ fn mvs_check_call(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, cid: 
                     let lid = mvs_find_local(m, path.root)
                     if lid >= 0 and not m.locals[usize(lid)].is_mut {
                         diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "exclusivity violation: cannot pass immutable binding as inout")
+                    }
+                    if mvs_is_packed_underaligned_field(env, ar, arg_n.b) {
+                        diag_error(inout diag, ast_file(ar, aid), arg_n.line, arg_n.col, "cannot pass under-aligned field of @packed struct as 'inout'; copy to a local variable first")
                     }
                 }
 
@@ -1649,11 +1717,11 @@ fn mvs_check_call(m: inout MvsChecker, env: let TypeEnv, ar: let AstArena, cid: 
                     let lid = mvs_find_local(m, act.path.root)
                     if lid >= 0 and (m.locals[usize(lid)].is_let_param or m.locals[usize(lid)].is_inout_param) {
                         diag_error(inout diag, ast_file(ar, cid), act.line, act.col, "cannot move owned value out of borrowed parameter")
-                    } else {
+                    } else if lid >= 0 {
                         mvs_mark_moved_ex(inout m, act.path, 0)
                         mvs_invalidate_views_of(inout m, env, act.path.root)
                     }
-                } else if not ty_is_copy(env, act.ty_id) {
+                } else if not ty_is_copy(env, act.ty_id) and mvs_find_local(m, act.path.root) >= 0 {
                     mvs_mark_moved_ex(inout m, act.path, 0)
                 }
             } else if act.mode == MODE_INOUT() {

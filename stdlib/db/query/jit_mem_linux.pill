@@ -1,0 +1,82 @@
+// stdlib/db/query/jit_mem_linux.pill — Strict W^X executable code buffer for Linux x86-64
+// Automatically selected for `import std.db.query.jit_mem` when building with --target=linux.
+
+extern "C" fn mmap(addr: i64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8
+extern "C" fn mprotect(addr: *mut u8, len: u64, prot: i32) -> i32
+extern "C" fn munmap(addr: *mut u8, len: u64) -> i32
+
+extern "C" fn open(path: *u8, flags: i32, mode: i32) -> i32
+extern "C" fn read(fd: i32, buf: *mut u8, len: usize) -> i64
+extern "C" fn close(fd: i32) -> i32
+
+pub pea fn jit_is_linux() -> bool {
+    return true
+}
+
+// Inspects ELF e_machine (offset 18) from /proc/self/exe: 0x3E = x86-64, 0xB7 = AArch64.
+// Falls back cleanly to interpreter on non-x86-64 Linux targets (e.g. arm64-linux).
+pub fn jit_arch_is_x86_64() -> bool {
+    var hdr: [u8; 20] = [0; 20]
+    let path = "/proc/self/exe\0"
+    unsafe {
+        let fd = open(path.ptr, 0, 0)
+        if fd < 0 { return false }
+        let n = read(fd, (&hdr[0]) as *mut u8, 20)
+        let _cl = close(fd)
+        if n < 20 { return false }
+        return hdr[18] == 0x3E and hdr[19] == 0x00
+    }
+}
+
+pub struct JitCodeBuf {
+    pub ptr: *mut u8,
+    pub len: usize,
+    pub cap: usize,
+    pub sealed: bool,
+}
+
+pub fn jit_buf_new(min_cap: usize) -> JitCodeBuf {
+    var cap = min_cap
+    if cap < 4096 { cap = 4096 }
+    let rem = cap & 4095
+    if rem != 0 { cap = cap + (4096 - rem) }
+    // PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 34 (strictly non-executable while emitting).
+    let p = unsafe { mmap(0, u64(cap), 3, 34, -1, 0) }
+    if i64(p as usize) < 0 {
+        return JitCodeBuf { ptr: unsafe { 0 as *mut u8 }, len: 0, cap: 0, sealed: false }
+    }
+    return JitCodeBuf { ptr: p, len: 0, cap: cap, sealed: false }
+}
+
+pub fn jit_buf_seal(b: inout JitCodeBuf) -> bool {
+    if (b.ptr as usize) == 0 or b.sealed { return false }
+    // PROT_READ|PROT_EXEC = 5 (strict W^X: writable removed before executable granted).
+    if unsafe { mprotect(b.ptr, u64(b.cap), 5) } != 0 {
+        return false
+    }
+    b.sealed = true
+    return true
+}
+
+// Invokes sealed JIT function using Pill's 16-byte closure ABI { code_p, env_p }.
+// On Linux SysV AMD64, env_p (`ctx`) arrives in RDI; return value is RAX.
+pub fn jit_buf_invoke(b: let JitCodeBuf, ctx: *mut u8) -> i64 {
+    if not b.sealed or (b.ptr as usize) == 0 { return -1 }
+    unsafe {
+        var fat: [u64; 2] = [u64(b.ptr as usize), u64(ctx as usize)]
+        let fp = (&fat[0]) as *fn() -> i64
+        let f = fp[0]
+        return f()
+    }
+}
+
+impl Drop for JitCodeBuf {
+    fn drop(sink self) {
+        if (self.ptr as usize) != 0 and self.cap > 0 {
+            let _fr = unsafe { munmap(self.ptr, u64(self.cap)) }
+        }
+        self.ptr = unsafe { 0 as *mut u8 }
+        self.cap = 0
+        self.len = 0
+    }
+}
